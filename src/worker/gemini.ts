@@ -10,7 +10,11 @@ interface GeminiApiResponse {
     content?: {
       parts?: Array<{ text?: string; thought?: boolean }>;
     };
+    finishReason?: string;
   }>;
+  promptFeedback?: {
+    blockReason?: string;
+  };
   usageMetadata?: {
     promptTokenCount?: number;
     candidatesTokenCount?: number;
@@ -102,7 +106,7 @@ export function createDefaultGeminiClient(): GeminiClient {
           ],
           generationConfig: {
             temperature: params.expectJson ? 0.1 : 0.6,
-            maxOutputTokens: params.expectJson ? 2048 : 1024,
+            maxOutputTokens: params.expectJson ? 2048 : 4096,
             ...(params.expectJson
               ? { responseMimeType: 'application/json' }
               : {}),
@@ -164,7 +168,19 @@ export function createDefaultGeminiClient(): GeminiClient {
           .trim() ?? '';
 
       if (!text) {
-        throw new Error('Gemini 未回傳有效內容');
+        const candidate = attempt.data.candidates?.[0];
+        const finishReason = candidate?.finishReason ?? 'UNKNOWN';
+        const blockReason = attempt.data.promptFeedback?.blockReason;
+        const thoughtsTokens = attempt.data.usageMetadata?.thoughtsTokenCount;
+        console.error('Gemini empty text:', {
+          model: params.model,
+          finishReason,
+          blockReason,
+          thoughtsTokens,
+        });
+        throw new Error(
+          `Gemini 未回傳有效內容 (model=${params.model}, finishReason=${finishReason}${blockReason ? `, block=${blockReason}` : ''})`
+        );
       }
 
       return {
