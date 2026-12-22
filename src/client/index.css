@@ -1,0 +1,203 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --bg: #eceef2;
+    --card: #f7f8fa;
+    --subtle: #e5e9f0;
+    --border: rgba(24, 34, 53, 0.08);
+    --ink: #182235;
+    --muted: #5b667a;
+    --brand: #2b5cd9;
+    --brand-soft: rgba(43, 92, 217, 0.11);
+    --hero-from: #2448b0;
+    --hero-to: #3366db;
+    --pos: #047857;
+    --pos-text: #047857;
+    --pos-soft: rgba(4, 120, 87, 0.12);
+    --warn: #c86a14;
+    --warn-soft: rgba(200, 106, 20, 0.11);
+    --danger: #c82c3a;
+    --danger-soft: rgba(200, 44, 58, 0.1);
+    --nav: rgba(247, 248, 250, 0.94);
+  }
+
+  :root.dark {
+    --bg: #0b0f17;
+    --card: #141a26;
+    --subtle: #1d2637;
+    --border: rgba(255, 255, 255, 0.09);
+    --ink: #f8fafc;
+    --muted: #94a3b8;
+    --brand: #3b82f6;
+    --brand-soft: rgba(59, 130, 246, 0.18);
+    --hero-from: #1e3a8a;
+    --hero-to: #2563eb;
+    --pos: #059669;
+    --pos-text: #34d399;
+    --pos-soft: rgba(5, 150, 105, 0.18);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.14);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.15);
+    --nav: rgba(20, 26, 38, 0.92);
+  }
+
+  html,
+  body {
+    background-color: var(--bg);
+    color: var(--ink);
+    min-height: 100dvh;
+    touch-action: manipulation;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+
+  /* Prevent iPhone / iPad Safari auto-zoom when focusing inputs, textareas, or selects */
+  @media (hover: none) and (pointer: coarse) {
+    input:not([type="checkbox"]):not([type="radio"]),
+    textarea,
+    select {
+      font-size: 16px !important;
+    }
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    color: inherit;
+  }
+}
+
+.safe-bottom-nav {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+.safe-main-pad {
+  padding-bottom: calc(7.5rem + env(safe-area-inset-bottom));
+}
+
+:root {
+  --chat-surface: transparent;
+  --chat-border: none;
+}
+
+@media (min-width: 768px) {
+  .safe-main-pad {
+    padding-bottom: 1.5rem;
+  }
+
+  :root {
+    --chat-surface: var(--card);
+    --chat-border: 1px solid var(--border);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@property --ai-glow-angle {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@keyframes aiRainbowSpin {
+  to {
+    --ai-glow-angle: 360deg;
+  }
+}
+
+@keyframes aiShimmerSweep {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+@keyframes aiStepFade {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Apple Intelligence rainbow edge glow: strictly surrounds border, NEVER covers inner text */
+.ai-rainbow-frame {
+  position: relative;
+  isolation: isolate;
+}
+
+.ai-rainbow-frame::before {
+  content: '';
+  position: absolute;
+  inset: -1.5px;
+  border-radius: inherit;
+  padding: 2px;
+  background: conic-gradient(
+    from var(--ai-glow-angle),
+    #38bdf8,
+    #6366f1,
+    #c084fc,
+    #f472b6,
+    #fb923c,
+    #38bdf8
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: aiRainbowSpin 2.4s linear infinite;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.ai-rainbow-frame::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  background: conic-gradient(
+    from var(--ai-glow-angle),
+    rgba(56, 189, 248, 0.5),
+    rgba(99, 102, 241, 0.5),
+    rgba(192, 132, 252, 0.5),
+    rgba(244, 114, 182, 0.5),
+    rgba(251, 146, 60, 0.45),
+    rgba(56, 189, 248, 0.5)
+  );
+  filter: blur(10px);
+  opacity: 0.65;
+  animation: aiRainbowSpin 2.4s linear infinite;
+  pointer-events: none;
+  z-index: -1;
+}
+
+.ai-shimmer-text {
+  background: linear-gradient(
+    110deg,
+    var(--muted) 22%,
+    var(--ink) 50%,
+    var(--muted) 78%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: aiShimmerSweep 1.85s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.ai-step-fade {
+  animation: aiStepFade 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}

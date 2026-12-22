@@ -1,0 +1,18 @@
+{
+  "name": "家族旅遊翻譯與分帳助手",
+  "short_name": "家族旅遊",
+  "description": "安全私人家庭旅遊翻譯、AI 助手、收據辨識與多幣別分帳 PWA",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f6f9",
+  "theme_color": "#2563eb",
+  "lang": "zh-Hant",
+  "icons": [
+    {
+      "src": "/icon.svg?v=2",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
