@@ -1361,12 +1361,9 @@ export function PersonalSettingsModal({
   const totalBoundDeviceCount =
     boundSessionRows.length + unmatchedPushSubs.length;
   const hasSwipeableBoundDevice =
-    boundSessionRows.some(
-      ({ session: s, matchedPush }) =>
-        (!s.is_current && (currentIsPrimary || !s.is_primary)) ||
-        Boolean(matchedPush && (matchedPush.can_remove ?? matchedPush.is_current))
-    ) ||
-    unmatchedPushSubs.some((ps) => ps.can_remove ?? ps.is_current);
+    currentIsPrimary &&
+    (boundSessionRows.some(({ session: s }) => !s.is_current) ||
+      unmatchedPushSubs.some((ps) => !ps.is_current));
   const hasRevocablePasskey =
     activeMyDevices.length > 1 &&
     activeMyDevices.some((d) => currentIsPrimary || !d.is_primary);
@@ -3002,12 +2999,12 @@ export function PersonalSettingsModal({
                               Boolean(matchedPush) ||
                               (s.is_current && pushSubscribed);
                             const canLogout =
-                              !s.is_current &&
-                              (currentIsPrimary || !s.is_primary);
+                              !s.is_current && currentIsPrimary;
                             const canRemovePush = Boolean(
-                              matchedPush &&
-                                (matchedPush.can_remove ??
-                                  matchedPush.is_current)
+                              !s.is_current &&
+                                currentIsPrimary &&
+                                matchedPush &&
+                                (matchedPush.can_remove ?? true)
                             );
                             const rowActions: SwipeActionItem[] = [];
                             if (canRemovePush && matchedPush) {
@@ -3019,20 +3016,13 @@ export function PersonalSettingsModal({
                                 disabled: pushBusy,
                                 onClick: () =>
                                   setConfirmState({
-                                    title: s.is_current
-                                      ? '停用此裝置的系統推播？'
-                                      : `移除「${deviceName}」的推播訂閱？`,
-                                    description: s.is_current
-                                      ? '停用後此裝置將不再收到系統推播通知，隨時可於上方重新開啟。'
-                                      : '移除後該裝置將不再收到系統推播通知，隨時可於該裝置重新開啟。',
-                                    confirmLabel: s.is_current
-                                      ? '確認停用'
-                                      : '確認移除',
+                                    title: `移除「${deviceName}」的推播訂閱？`,
+                                    description:
+                                      '移除後該裝置將不再收到系統推播通知，隨時可於該裝置重新開啟。',
+                                    confirmLabel: '確認移除',
                                     confirmTone: 'danger',
                                     onConfirm: () =>
-                                      s.is_current
-                                        ? handleToggleWebPush()
-                                        : handleDeletePushSub(matchedPush.id),
+                                      handleDeletePushSub(matchedPush.id),
                                   }),
                               });
                             }
@@ -3125,7 +3115,10 @@ export function PersonalSettingsModal({
                           })}
 
                           {unmatchedPushSubs.map((ps) => {
-                            const canRemove = ps.can_remove ?? ps.is_current;
+                            const canRemove =
+                              !ps.is_current &&
+                              currentIsPrimary &&
+                              (ps.can_remove ?? true);
                             const rowActions: SwipeActionItem[] = canRemove
                               ? [
                                   {
@@ -3190,7 +3183,7 @@ export function PersonalSettingsModal({
                                     </p>
                                   </div>
                                 </div>
-                                {!canRemove && (
+                                {!ps.is_current && !canRemove && (
                                   <span
                                     className="shrink-0 text-[11px] font-medium"
                                     style={{ color: 'var(--muted)' }}

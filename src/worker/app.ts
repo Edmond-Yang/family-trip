@@ -2768,13 +2768,10 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
     if (!targetSession) {
       return c.json({ error: '找不到指定的登入裝置' }, 404);
     }
-    if (
-      !primaryCtx.currentIsPrimary &&
-      primaryCtx.isSessionPrimary(targetSession)
-    ) {
+    if (!primaryCtx.currentIsPrimary) {
       return c.json(
         {
-          error: '次要裝置無法踢出主要裝置，僅主要裝置可遠端登出其他裝置',
+          error: '僅主要裝置可遠端登出其他裝置',
           code: 'PRIMARY_DEVICE_PROTECTED',
         },
         403

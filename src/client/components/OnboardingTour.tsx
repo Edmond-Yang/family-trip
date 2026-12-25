@@ -534,6 +534,22 @@ function findVisibleTarget(selector: string): HTMLElement | null {
   return null;
 }
 
+function findScrollableAncestor(el: HTMLElement): HTMLElement | null {
+  let node: HTMLElement | null = el.parentElement;
+  while (node && node !== document.body && node !== document.documentElement) {
+    const style = window.getComputedStyle(node);
+    const overflowY = style.overflowY;
+    if (
+      (overflowY === 'auto' || overflowY === 'scroll') &&
+      node.scrollHeight > node.clientHeight + 2
+    ) {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return null;
+}
+
 function isInsideFixedOrSticky(el: HTMLElement): boolean {
   let node: HTMLElement | null = el;
   while (node && node !== document.body) {
@@ -577,7 +593,8 @@ export function OnboardingTour({
   ]);
   const [rect, setRect] = useState<SpotlightRect | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const [measuredCardHeight, setMeasuredCardHeight] = useState(340);
+  const innerMeasureRef = useRef<HTMLDivElement | null>(null);
+  const [measuredCardHeight, setMeasuredCardHeight] = useState(420);
 
   const currentStep = steps[stepIdx];
   const isNavTarget = Boolean(
@@ -621,16 +638,25 @@ export function OnboardingTour({
 
   useLayoutEffect(() => {
     if (!open) return;
+    const inner = innerMeasureRef.current;
     const node = cardRef.current;
-    if (!node) return;
+    if (!inner && !node) return;
     const updateHeight = () => {
-      const h = Math.ceil(node.getBoundingClientRect().height);
-      if (h > 0) setMeasuredCardHeight(h);
+      const unclippedH = inner
+        ? Math.ceil(inner.getBoundingClientRect().height)
+        : node
+          ? Math.max(
+              Math.ceil(node.getBoundingClientRect().height),
+              Math.ceil(node.scrollHeight)
+            )
+          : 0;
+      if (unclippedH > 0) setMeasuredCardHeight(unclippedH);
     };
     updateHeight();
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(updateHeight);
-    ro.observe(node);
+    if (inner) ro.observe(inner);
+    else if (node) ro.observe(node);
     return () => ro.disconnect();
   }, [open, stepIdx]);
 
@@ -644,15 +670,28 @@ export function OnboardingTour({
     let rafId: number | null = null;
     let settleTimerId: number | null = null;
     if (el) {
-      if (!isInsideFixedOrSticky(el)) {
+      const scrollParent = findScrollableAncestor(el);
+      if (stepIdx === 0) {
+        if (scrollParent && scrollParent.scrollTop > 0) {
+          scrollParent.scrollTo({ top: 0, behavior: 'auto' });
+        }
+        if (window.scrollY > 0) {
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        }
+      } else if (!isInsideFixedOrSticky(el)) {
         const r = el.getBoundingClientRect();
-        const inView = r.top >= 68 && r.bottom <= window.innerHeight - 96;
+        const topHeaderSafe = 76;
+        const bottomBarSafe = 96;
+        const inView =
+          r.top >= topHeaderSafe && r.bottom <= window.innerHeight - bottomBarSafe;
         if (!inView) {
-          el.scrollIntoView({
-            behavior: 'auto',
-            block: 'center',
-            inline: 'nearest',
-          });
+          if (scrollParent) {
+            const nextTop = Math.max(0, scrollParent.scrollTop + r.top - topHeaderSafe - 12);
+            scrollParent.scrollTo({ top: nextTop, behavior: 'auto' });
+          } else {
+            const nextWinY = Math.max(0, window.scrollY + r.top - topHeaderSafe - 12);
+            window.scrollTo({ top: nextWinY, behavior: 'auto' });
+          }
         }
       }
       measure();
@@ -721,41 +760,70 @@ export function OnboardingTour({
     : margin;
   const isBottomNavTarget = Boolean(isNavTarget && rect && rect.top > vh * 0.5);
   const gap = isBottomNavTarget ? 18 : 14;
-  const cardWidth = Math.min(376, vw - margin * 2);
-  const clampedCardH = Math.min(measuredCardHeight, vh - margin - bottomSafe);
+  const topSafe = Math.max(margin, 16);
+  const usableH = Math.max(220, vh - topSafe - bottomSafe);
+  const cardWidth = Math.min(vw >= 640 ? 420 : 376, vw - margin * 2);
+  const clampedCardH = Math.min(measuredCardHeight, usableH);
 
   // Explicit numeric top/left keeps tooltip positioning steady with zero transform flips
+  // and places beside left/right column targets on iPad & Desktop whenever vertical room is tight.
   let cardTop: number;
   let cardLeft: number;
   let cardMaxH: number;
   if (!rect) {
-    const usableH = Math.max(220, vh - margin - bottomSafe);
-    cardTop = Math.max(margin, Math.round((usableH - clampedCardH) / 2) + margin);
+    cardTop = Math.max(topSafe, Math.round((usableH - clampedCardH) / 2) + topSafe);
     cardLeft = Math.max(margin, Math.round((vw - cardWidth) / 2));
     cardMaxH = usableH;
   } else {
     const spaceBelow = vh - (rect.top + rect.height) - bottomSafe - gap;
-    const spaceAbove = rect.top - margin - gap;
-    const placeBelow = isBottomNavTarget
-      ? false
-      : spaceBelow >= clampedCardH || spaceBelow >= spaceAbove;
-    const desiredLeft = rect.left + rect.width / 2 - cardWidth / 2;
-    cardLeft = Math.round(
-      Math.max(margin, Math.min(vw - cardWidth - margin, desiredLeft))
+    const spaceAbove = rect.top - topSafe - gap;
+    const spaceRight = vw - (rect.left + rect.width) - margin - gap;
+    const spaceLeft = rect.left - margin - gap;
+    const desiredCenteredLeft = Math.round(
+      Math.max(
+        margin,
+        Math.min(vw - cardWidth - margin, rect.left + rect.width / 2 - cardWidth / 2)
+      )
     );
+    const clampVerticalBeside = () => {
+      const idealTop = rect.top + rect.height / 2 - clampedCardH / 2;
+      const maxTop = Math.max(topSafe, vh - clampedCardH - bottomSafe);
+      return Math.round(Math.max(topSafe, Math.min(maxTop, idealTop)));
+    };
 
-    if (placeBelow) {
-      const desiredTop = rect.top + rect.height + gap;
-      const maxTop = Math.max(margin, vh - clampedCardH - bottomSafe);
-      cardTop = Math.round(Math.max(margin, Math.min(maxTop, desiredTop)));
-      cardMaxH = Math.max(220, vh - cardTop - bottomSafe);
-    } else {
-      const topSafe = Math.max(margin, 16);
+    if (isBottomNavTarget) {
       const availableAbove = Math.max(220, rect.top - gap - topSafe);
       const effectiveH = Math.min(clampedCardH, availableAbove);
-      const desiredTop = rect.top - gap - effectiveH;
-      cardTop = Math.round(Math.max(topSafe, desiredTop));
-      cardMaxH = availableAbove;
+      cardTop = Math.round(Math.max(topSafe, rect.top - gap - effectiveH));
+      cardLeft = desiredCenteredLeft;
+      cardMaxH = availableAbove >= clampedCardH ? availableAbove : usableH;
+    } else if (spaceBelow >= clampedCardH) {
+      cardTop = Math.round(Math.max(topSafe, rect.top + rect.height + gap));
+      cardLeft = desiredCenteredLeft;
+      cardMaxH = Math.max(clampedCardH, vh - cardTop - bottomSafe);
+    } else if (spaceRight >= cardWidth) {
+      cardLeft = Math.round(
+        Math.min(vw - cardWidth - margin, rect.left + rect.width + gap)
+      );
+      cardTop = clampVerticalBeside();
+      cardMaxH = usableH;
+    } else if (spaceLeft >= cardWidth) {
+      cardLeft = Math.round(Math.max(margin, rect.left - gap - cardWidth));
+      cardTop = clampVerticalBeside();
+      cardMaxH = usableH;
+    } else if (spaceAbove >= clampedCardH) {
+      cardTop = Math.round(Math.max(topSafe, rect.top - gap - clampedCardH));
+      cardLeft = desiredCenteredLeft;
+      cardMaxH = Math.max(clampedCardH, rect.top - gap - cardTop);
+    } else {
+      // Short full-width viewport fallback: shift card within usable viewport height so it never scrolls internally unless screen itself < card height
+      const preferBelow = spaceBelow >= spaceAbove;
+      const maxTop = Math.max(topSafe, vh - clampedCardH - bottomSafe);
+      cardTop = preferBelow
+        ? Math.round(Math.max(topSafe, Math.min(maxTop, rect.top + rect.height + gap)))
+        : Math.round(Math.max(topSafe, Math.min(maxTop, rect.top - gap - clampedCardH)));
+      cardLeft = desiredCenteredLeft;
+      cardMaxH = Math.max(220, vh - cardTop - bottomSafe);
     }
   }
 
@@ -766,7 +834,8 @@ export function OnboardingTour({
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: reducedMotion ? 0.01 : 0.2, ease: APPLE_EASE }}
-      className="fixed inset-0 z-[70]"
+      className="fixed inset-0 z-[70] touch-none overscroll-none"
+      onWheel={(e) => e.preventDefault()}
       role="dialog"
       aria-modal="true"
       aria-label="新手功能導覽"
@@ -814,14 +883,20 @@ export function OnboardingTour({
         }
         exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
         transition={reducedMotion ? { duration: 0.01 } : APPLE_SPRING}
-        className="apple-popover fixed z-[75] overflow-y-auto rounded-3xl p-4 space-y-3"
+        className="apple-popover fixed z-[75] flex flex-col overflow-hidden rounded-3xl"
         style={{
           width: `${cardWidth}px`,
           maxHeight: `${cardMaxH}px`,
           color: 'var(--ink)',
         }}
         onClick={(e) => e.stopPropagation()}
+        onWheel={(e) => e.stopPropagation()}
       >
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        <div
+          ref={innerMeasureRef}
+          className="p-4 space-y-3"
+        >
         <div className="flex items-center justify-between gap-2">
           <span
             className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold tabular-nums"
@@ -958,6 +1033,8 @@ export function OnboardingTour({
               {!isLast && <ChevronRight className="h-4 w-4" />}
             </motion.button>
           </div>
+        </div>
+        </div>
         </div>
       </motion.div>
     </motion.div>

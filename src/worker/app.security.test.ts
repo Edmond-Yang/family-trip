@@ -2628,7 +2628,7 @@ describe('M1 Security & Auth Foundation', () => {
     const earliestSession = primarySessions[0]!;
     expect(earliestSession.device_label).toBe('Owner iPhone');
 
-    // Later synced device (Mac, even with fresh step-up from login) CANNOT kick out the earliest primary device
+    // Later synced device (Mac, even with fresh step-up from login) CANNOT kick out the earliest primary device OR another device
     const kickPrimaryAttempt = await req(
       `/api/auth/sessions/${earliestSession.id}`,
       {
@@ -2638,6 +2638,18 @@ describe('M1 Security & Auth Foundation', () => {
     );
     expect(kickPrimaryAttempt.status).toBe(403);
     expect(await kickPrimaryAttempt.json()).toMatchObject({
+      code: 'PRIMARY_DEVICE_PROTECTED',
+    });
+
+    const pwaSession = macView.sessions.find(
+      (s) => s.device_label === 'iPhone PWA'
+    )!;
+    const kickPeerAttempt = await req(`/api/auth/sessions/${pwaSession.id}`, {
+      method: 'DELETE',
+      cookie: macCookie,
+    });
+    expect(kickPeerAttempt.status).toBe(403);
+    expect(await kickPeerAttempt.json()).toMatchObject({
       code: 'PRIMARY_DEVICE_PROTECTED',
     });
 
