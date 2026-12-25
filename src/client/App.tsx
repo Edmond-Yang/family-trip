@@ -3,10 +3,12 @@ import {
   lazy,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   startAuthentication,
   startRegistration,
@@ -17,35 +19,56 @@ import type {
 } from '@simplewebauthn/browser';
 import {
   AlertTriangle,
-  BarChart3,
+  Calculator,
   Camera,
   Check,
+  CheckCircle2,
   ChevronDown,
+  ChevronRight,
   Clock,
+  CloudOff,
   Copy,
+  Crown,
   Download,
-  FolderPlus,
   HelpCircle,
   KeyRound,
-  Lock,
+  Loader2,
   LogOut,
   Mic,
+  Monitor,
   Moon,
   PenLine,
   Plus,
+  QrCode,
   Receipt,
+  RotateCcw,
   Scale,
+  Search,
   Settings,
-  Shield,
+  ShoppingBag,
   Sparkles,
   Square,
+  SquarePlus,
+  Store,
   Sun,
+  Tag,
+  Trash2,
   Type,
+  User,
+  Wrench,
   X,
 } from 'lucide-react';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AiThinkingIndicator } from './components/AiThinkingIndicator';
+import { AppleSwitch } from './components/AppleSwitch';
+import { ConfirmDialog } from './components/ConfirmDialog';
+import { ExpenseQuickPeek } from './components/ExpenseQuickPeek';
+import { KairosLogo } from './components/KairosLogo';
+import {
+  LiquidGlassTabBar,
+  type LiquidGlassTabItem,
+} from './components/LiquidGlassTabBar';
 import { MemberAvatar } from './components/MemberAvatar';
-import { OnboardingTour } from './components/OnboardingTour';
 import { SwipeableExpenseRow } from './components/SwipeableExpenseRow';
 import {
   CreateTripModal,
@@ -54,10 +77,42 @@ import {
   tripSetupToApiPayload,
   type TripSetupValues,
 } from './components/TripSetupForm';
-import { detectClientEnv } from './lib/env-detect';
+import {
+  ENABLE_ONE_TIME_DEVICE_LABEL_REFRESH,
+} from '../shared/device-label-refresh';
+import {
+  clearDeviceLabelRefreshStorage,
+  runOneTimeDeviceLabelRefresh,
+} from './lib/device-label-refresh';
+import {
+  DESKTOP_LAYOUT_MEDIA_QUERY,
+  detectClientEnv,
+  detectDetailedDeviceLabel,
+} from './lib/env-detect';
+import {
+  createQueuedExpenseSaveJob,
+  executeExpenseSaveJob,
+  loadPendingExpenseSaves,
+  savePendingExpenseSaves,
+  type ExpenseSaveJobInput,
+  type QueuedExpenseSaveJob,
+} from './lib/expense-save-queue';
+import {
+  APPLE_EASE,
+  APPLE_SPRING,
+  RAIL_SPRING,
+  TAP_SPRING,
+  prefersReducedMotion,
+} from './lib/motion';
+import {
+  useSheetSwipeDismiss,
+  type SheetDetent,
+} from './lib/useSheetSwipeDismiss';
 import { blobToDataUrl, pickSupportedAudioMimeType } from './lib/speech';
 import {
   DEFAULT_SYNC_PREFS,
+  formatForeign,
+  formatShortVersionId,
   formatTwd,
   type AuthStatus,
   type BackgroundSyncPrefs,
@@ -68,43 +123,340 @@ import {
   type TripMember,
 } from './types';
 
-// Route- & Modal-level code splitting for faster mobile initial load
+const AI_INITIAL_SUB_MODE = 'chat' as const;
+const APP_BUILD_ID =
+  typeof __APP_BUILD_ID__ === 'string' && __APP_BUILD_ID__
+    ? __APP_BUILD_ID__
+    : 'dev';
+
+// Route- & Modal-level code splitting for faster mobile initial load,
+// paired with idle post-auth chunk prefetch so tabs and modals open with 0ms chunk wait.
+const loadAvatarPickerModal = () => import('./components/AvatarPickerModal');
+const loadBatchDraftsModal = () => import('./components/BatchDraftsModal');
+const loadExpenseDetailModal = () => import('./components/ExpenseDetailModal');
+const loadExpenseModal = () => import('./components/ExpenseModal');
+const loadFamilyTab = () => import('./components/FamilyTab');
+const loadJoinRoomQrModal = () => import('./components/JoinRoomQrModal');
+const loadOnboardingTour = () => import('./components/OnboardingTour');
+const loadPersonalSettingsModal = () =>
+  import('./components/PersonalSettingsModal');
+const loadPriceCalcModal = () => import('./components/PriceCalcModal');
+const loadReceiptCaptureModal = () =>
+  import('./components/ReceiptCaptureModal');
+const loadSettleTab = () => import('./components/SettleTab');
+const loadTranslateTab = () => import('./components/TranslateTab');
+
 const AvatarPickerModal = lazy(() =>
-  import('./components/AvatarPickerModal').then((m) => ({
+  loadAvatarPickerModal().then((m) => ({
     default: m.AvatarPickerModal,
   }))
 );
 const BatchDraftsModal = lazy(() =>
-  import('./components/BatchDraftsModal').then((m) => ({
+  loadBatchDraftsModal().then((m) => ({
     default: m.BatchDraftsModal,
   }))
 );
 const ExpenseDetailModal = lazy(() =>
-  import('./components/ExpenseDetailModal').then((m) => ({
+  loadExpenseDetailModal().then((m) => ({
     default: m.ExpenseDetailModal,
   }))
 );
 const ExpenseModal = lazy(() =>
-  import('./components/ExpenseModal').then((m) => ({
+  loadExpenseModal().then((m) => ({
     default: m.ExpenseModal,
   }))
 );
 const FamilyTab = lazy(() =>
-  import('./components/FamilyTab').then((m) => ({ default: m.FamilyTab }))
+  loadFamilyTab().then((m) => ({ default: m.FamilyTab }))
+);
+const JoinRoomQrModal = lazy(() =>
+  loadJoinRoomQrModal().then((m) => ({
+    default: m.JoinRoomQrModal,
+  }))
+);
+const OnboardingTour = lazy(() =>
+  loadOnboardingTour().then((m) => ({
+    default: m.OnboardingTour,
+  }))
+);
+const PersonalSettingsModal = lazy(() =>
+  loadPersonalSettingsModal().then((m) => ({
+    default: m.PersonalSettingsModal,
+  }))
+);
+import type { PersonalSettingsSection } from './components/PersonalSettingsModal';
+const PriceCalcModal = lazy(() =>
+  loadPriceCalcModal().then((m) => ({
+    default: m.PriceCalcModal,
+  }))
 );
 const ReceiptCaptureModal = lazy(() =>
-  import('./components/ReceiptCaptureModal').then((m) => ({
+  loadReceiptCaptureModal().then((m) => ({
     default: m.ReceiptCaptureModal,
   }))
 );
 const SettleTab = lazy(() =>
-  import('./components/SettleTab').then((m) => ({ default: m.SettleTab }))
+  loadSettleTab().then((m) => ({ default: m.SettleTab }))
 );
 const TranslateTab = lazy(() =>
-  import('./components/TranslateTab').then((m) => ({ default: m.TranslateTab }))
+  loadTranslateTab().then((m) => ({ default: m.TranslateTab }))
 );
+import { AiProviderBadge } from './components/AiProviderBadge';
+import { ServicePausedCard } from './components/ServicePausedCard';
 
 type ActiveTab = 'expenses' | 'ai' | 'settle' | 'family';
+type ThemeMode = 'system' | 'light' | 'dark';
+type ExpenseEditSection = 'overview' | 'split' | 'items';
+type LedgerSearchTag = {
+  id: string;
+  kind: 'member' | 'proxy' | 'category' | 'keyword';
+  label: string;
+  value: string;
+};
+type LedgerSearchSuggestion = LedgerSearchTag & {
+  subKind?: 'store' | 'item';
+  searchHaystack: string;
+  matchCount: number;
+};
+
+const NAV_ITEMS: ReadonlyArray<{
+  id: ActiveTab;
+  label: string;
+  Icon: typeof Receipt;
+}> = [
+  { id: 'expenses', label: '帳目', Icon: Receipt },
+  { id: 'ai', label: '助手', Icon: Sparkles },
+  { id: 'settle', label: '結算', Icon: Scale },
+  { id: 'family', label: '設定', Icon: Settings },
+];
+
+function getExpenseInvolvedUserIds(
+  exp: ExpenseRecord,
+  includePaidBy: boolean
+): Set<string> {
+  const ids = new Set<string>();
+  if (includePaidBy && exp.paidBy) {
+    ids.add(exp.paidBy);
+  }
+  // Personal/private expenses belong strictly to their owner — never match stale split arrays
+  if (exp.status === 'personal') {
+    return ids;
+  }
+
+  // Authoritative computed breakdown splits: only users with an actual non-zero share
+  if (exp.breakdown?.splits && exp.breakdown.splits.length > 0) {
+    const isZeroTotal = (exp.breakdown.finalBaseTotalMinor ?? 0) === 0;
+    for (const s of exp.breakdown.splits) {
+      if (s.owedBaseMinor > 0 || s.owedForeignMinor > 0) {
+        ids.add(s.userId);
+      } else if (
+        isZeroTotal &&
+        exp.splitMode === 'equal' &&
+        Array.isArray(exp.participantIds) &&
+        exp.participantIds.includes(s.userId)
+      ) {
+        ids.add(s.userId);
+      }
+    }
+    if (exp.splitMode === 'itemized' && Array.isArray(exp.items)) {
+      for (const item of exp.items) {
+        if (item.amountMinor > 0 && Array.isArray(item.participantIds)) {
+          for (const uid of item.participantIds) {
+            ids.add(uid);
+          }
+        }
+      }
+    }
+    return ids;
+  }
+
+  // Fallback when breakdown is absent (e.g. pending_split): strictly follow active splitMode
+  if (exp.splitMode === 'itemized') {
+    if (Array.isArray(exp.items) && exp.items.length > 0) {
+      for (const item of exp.items) {
+        if (item.amountMinor > 0 && Array.isArray(item.participantIds)) {
+          for (const uid of item.participantIds) {
+            ids.add(uid);
+          }
+        }
+      }
+    } else if (Array.isArray(exp.participantIds)) {
+      for (const uid of exp.participantIds) {
+        ids.add(uid);
+      }
+    }
+  } else if (exp.splitMode === 'shares') {
+    if (exp.shares) {
+      for (const [uid, weight] of Object.entries(exp.shares)) {
+        if (weight > 0) ids.add(uid);
+      }
+    }
+  } else if (exp.splitMode === 'exact') {
+    if (exp.exactForeignAmounts) {
+      for (const [uid, amt] of Object.entries(exp.exactForeignAmounts)) {
+        if (amt > 0) ids.add(uid);
+      }
+    }
+  } else if (Array.isArray(exp.participantIds)) {
+    for (const uid of exp.participantIds) {
+      ids.add(uid);
+    }
+  }
+
+  return ids;
+}
+
+function expenseInvolvesUser(
+  exp: ExpenseRecord,
+  userId: string,
+  includePaidBy: boolean
+): boolean {
+  return getExpenseInvolvedUserIds(exp, includePaidBy).has(userId);
+}
+
+const KANA_OR_HANGUL_RE =
+  /[\u3040-\u30ff\uff66-\uff9f\uac00-\ud7af\u1100-\u11ff]/;
+const HAN_CHAR_RE = /\p{Script=Han}/u;
+
+function normalizeChineseSearchText(raw: string): string {
+  return raw
+    .normalize('NFKC')
+    .trim()
+    .toLowerCase()
+    .replace(/薬/g, '藥')
+    .replace(/臺/g, '台')
+    .replace(/麪/g, '麵')
+    .replace(/裏/g, '裡')
+    .replace(/着/g, '著');
+}
+
+function isCleanChineseText(raw: string): boolean {
+  const s = raw.trim();
+  return Boolean(s) && HAN_CHAR_RE.test(s) && !KANA_OR_HANGUL_RE.test(s);
+}
+
+function pickChinesePrimaryLabel(
+  primary: string | null | undefined,
+  fallback: string | null | undefined
+): string {
+  const p = (primary ?? '').trim();
+  const f = (fallback ?? '').trim();
+  if (isCleanChineseText(p)) return p;
+  if (isCleanChineseText(f)) return f;
+  if (p && HAN_CHAR_RE.test(p)) return p;
+  if (f && HAN_CHAR_RE.test(f)) return f;
+  return p || f;
+}
+
+function expenseMatchesQueryText(
+  exp: ExpenseRecord,
+  normalizedQuery: string,
+  memberNameMap: Map<string, string>,
+  currentUserId?: string
+): boolean {
+  const q = normalizeChineseSearchText(normalizedQuery);
+  if (!q) return true;
+  const isChineseQuery = HAN_CHAR_RE.test(q) && !KANA_OR_HANGUL_RE.test(q);
+
+  if (normalizeChineseSearchText(exp.title).includes(q)) return true;
+  if (normalizeChineseSearchText(exp.category).includes(q)) return true;
+  if (normalizeChineseSearchText(exp.note || '').includes(q)) return true;
+
+  const merchantRaw = (exp.merchant || '').trim();
+  if (
+    merchantRaw &&
+    (!exp.title.trim() || !isChineseQuery) &&
+    normalizeChineseSearchText(merchantRaw).includes(q)
+  ) {
+    return true;
+  }
+
+  // Exact 3-letter currency code only (prevents 1-letter queries like "j" matching every JPY expense)
+  if (q.length === 3 && exp.currency.toLowerCase() === q) {
+    return true;
+  }
+  // Date-formatted query only (prevents digits like "2" matching every 2026 expense)
+  if (
+    q.length >= 4 &&
+    /^\d{2,4}[-/]/.test(q) &&
+    (exp.spentAt || '').toLowerCase().includes(q.replace(/\//g, '-'))
+  ) {
+    return true;
+  }
+  if (exp.visibility === 'private' && (q === '私帳' || q === '個人私帳')) {
+    return true;
+  }
+  if (exp.isPreTrip && (q === '行前' || q === '行前準備')) {
+    return true;
+  }
+  if (
+    exp.status === 'pending_split' &&
+    (q === '待補' || q === '待補齊' || q === '暫緩分攤')
+  ) {
+    return true;
+  }
+  if (Array.isArray(exp.items)) {
+    for (const item of exp.items) {
+      const zhItem = (item.translatedLabel || '').trim();
+      const rawItem = item.label.trim();
+      if (zhItem) {
+        if (normalizeChineseSearchText(zhItem).includes(q)) return true;
+        if (
+          !isChineseQuery &&
+          rawItem &&
+          normalizeChineseSearchText(rawItem).includes(q)
+        ) {
+          return true;
+        }
+      } else if (rawItem && normalizeChineseSearchText(rawItem).includes(q)) {
+        return true;
+      }
+    }
+  }
+  // Strictly match ONLY users who actually paid or participated (non-zero share) in this expense
+  const involvedUserIds = getExpenseInvolvedUserIds(exp, true);
+  for (const uid of involvedUserIds) {
+    const name = normalizeChineseSearchText(memberNameMap.get(uid) || '');
+    if (name && name.includes(q)) return true;
+    if (currentUserId && uid === currentUserId && q === '我') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function expenseMatchesTag(
+  exp: ExpenseRecord,
+  tag: LedgerSearchTag,
+  memberNameMap: Map<string, string>,
+  currentUserId?: string
+): boolean {
+  if (tag.kind === 'proxy') {
+    return expenseInvolvesUser(exp, tag.value, false);
+  }
+  if (tag.kind === 'member') {
+    return expenseInvolvesUser(exp, tag.value, true);
+  }
+  if (tag.kind === 'category') {
+    return exp.category.trim().toLowerCase() === tag.value.trim().toLowerCase();
+  }
+  return expenseMatchesQueryText(
+    exp,
+    tag.value.trim().toLowerCase(),
+    memberNameMap,
+    currentUserId
+  );
+}
+
+function searchTagKindPrefix(
+  kind: LedgerSearchTag['kind'],
+  subKind?: 'store' | 'item'
+): string {
+  if (kind === 'proxy') return '代購';
+  if (kind === 'member') return '成員';
+  if (kind === 'category') return '分類';
+  return subKind === 'item' ? '品項' : '商店';
+}
 
 interface InvitePreview {
   valid: boolean;
@@ -112,7 +464,854 @@ interface InvitePreview {
   tripName?: string;
   expiresAt?: string;
   requiresApproval?: boolean;
+  existingPlatforms?: Array<'apple' | 'android' | 'windows' | 'other'>;
   error?: string;
+}
+
+function formatDateGroupLabel(dateKey: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return dateKey;
+  const now = new Date();
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const todayKey = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+  const yest = new Date(now.getTime() - 86400000);
+  const yestKey = `${yest.getFullYear()}-${pad2(yest.getMonth() + 1)}-${pad2(yest.getDate())}`;
+  const weekdays = ['日', '一', '二', '三', '四', '五', '六'];
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const dt = new Date(y!, (m ?? 1) - 1, d ?? 1);
+  const base = `${pad2(m!)}/${pad2(d!)} 週${weekdays[dt.getDay()]}`;
+  if (dateKey === todayKey) return `今天 · ${base}`;
+  if (dateKey === yestKey) return `昨天 · ${base}`;
+  return base;
+}
+
+function currencyShortLabel(currency: string): string {
+  if (currency === 'JPY') return '日圓';
+  if (currency === 'KRW') return '韓元';
+  if (currency === 'TWD') return '新台幣';
+  if (currency === 'USD') return '美元';
+  if (currency === 'EUR') return '歐元';
+  if (currency === 'HKD') return '港幣';
+  if (currency === 'THB') return '泰銖';
+  if (currency === 'SGD') return '新幣';
+  return currency;
+}
+
+function useIsMobileViewport(): boolean {
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? !window.matchMedia('(min-width: 640px)').matches
+      : false
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mql = window.matchMedia('(min-width: 640px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(!e.matches);
+    setIsMobile(!mql.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
+  return isMobile;
+}
+
+const TEXT_INPUT_SELECTOR =
+  'input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="range"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="color"]), textarea, [contenteditable="true"]';
+
+function isElementActiveTextInput(el: Element | null): el is HTMLElement {
+  if (!(el instanceof HTMLElement)) return false;
+  if (!el.isConnected) return false;
+  if (!el.matches(TEXT_INPUT_SELECTOR)) return false;
+  if ('disabled' in el && Boolean((el as HTMLInputElement).disabled)) return false;
+  if (el.closest('[inert], [aria-hidden="true"]')) return false;
+  return true;
+}
+
+function useIsCompactNavViewport(): boolean {
+  const [isCompact, setIsCompact] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? !window.matchMedia(DESKTOP_LAYOUT_MEDIA_QUERY).matches
+      : false
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mql = window.matchMedia(DESKTOP_LAYOUT_MEDIA_QUERY);
+    const onChange = (e: MediaQueryListEvent) => setIsCompact(!e.matches);
+    setIsCompact(!mql.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
+  return isCompact;
+}
+
+function MobileProfileSheet({
+  user,
+  activeTripRole,
+  themeMode,
+  elderFont,
+  workerVersionId,
+  onChangeThemeMode,
+  onToggleElderFont,
+  onOpenPersonalSettings,
+  onOpenCreateTrip,
+  onOpenJoinRoom,
+  onStartTour,
+  onLogout,
+  onCopyVersion,
+  onDismissStart,
+  onClose,
+}: {
+  user: NonNullable<AuthStatus['user']>;
+  activeTripRole: TripDetail['role'];
+  themeMode: ThemeMode;
+  elderFont: boolean;
+  workerVersionId?: string | null;
+  onChangeThemeMode: (mode: ThemeMode) => void;
+  onToggleElderFont: () => void;
+  onOpenPersonalSettings: () => void;
+  onOpenCreateTrip: () => void;
+  onOpenJoinRoom: () => void;
+  onStartTour: () => void;
+  onLogout: () => void;
+  onCopyVersion: (fullId: string) => void;
+  onDismissStart?: () => void;
+  onClose: () => void;
+}) {
+  const reducedMotion = prefersReducedMotion();
+  const pendingActionRef = useRef<{
+    fn: () => void;
+    opensModal: boolean;
+  } | null>(null);
+
+  const { sheetRef, backdropRef, dismiss, handleTouchProps } =
+    useSheetSwipeDismiss({
+      onClose: () => {
+        onClose();
+        const act = pendingActionRef.current;
+        pendingActionRef.current = null;
+        act?.fn();
+      },
+      onDismissStart: () => {
+        if (!pendingActionRef.current?.opensModal) {
+          onDismissStart?.();
+        }
+      },
+    });
+
+  function closeThen(fn: () => void, opensModal = true) {
+    pendingActionRef.current = { fn, opensModal };
+    dismiss();
+  }
+
+  function handoffTo(fn: () => void) {
+    onClose();
+    fn();
+  }
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        dismiss();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [dismiss]);
+
+  const roleLabel = user.isOwner
+    ? '系統管理員'
+    : activeTripRole === 'owner'
+      ? '帳本建立者'
+      : '一般成員';
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center overscroll-contain sm:hidden"
+      onClick={(e) => e.stopPropagation()}
+    >
+      {/* Outer non-motion backdrop owned by useSheetSwipeDismiss */}
+      <div
+        ref={backdropRef}
+        className="absolute inset-x-0 -inset-y-24"
+        onClick={dismiss}
+      >
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          transition={{ duration: reducedMotion ? 0.01 : 0.2, ease: APPLE_EASE }}
+          className="h-full w-full apple-sheet-scrim"
+        />
+      </div>
+
+      {/* Outer non-motion sheet wrapper owned by useSheetSwipeDismiss */}
+      <div
+        ref={sheetRef}
+        className="relative z-10 flex w-full justify-center will-change-transform"
+      >
+        <motion.div
+          role="dialog"
+          aria-modal="true"
+          aria-label="個人與帳本選單"
+          initial={reducedMotion ? { opacity: 0 } : { y: '100%' }}
+          animate={reducedMotion ? { opacity: 1 } : { y: 0 }}
+          transition={{
+            duration: reducedMotion ? 0.01 : 0.28,
+            ease: APPLE_EASE,
+          }}
+          className="apple-sheet-elevated apple-bottom-sheet flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-[28px] border-t"
+          style={{
+            background: 'var(--sheet-surface)',
+            color: 'var(--ink)',
+            borderColor: 'var(--border)',
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div {...handleTouchProps} className="shrink-0 touch-none px-5 pt-2.5 pb-2.5">
+            <div className="flex justify-center pb-2.5" aria-hidden="true">
+              <div className="apple-sheet-grabber" />
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <MemberAvatar
+                  name={user.displayName}
+                  avatar={user.avatar}
+                  userId={user.id}
+                  size="lg"
+                />
+                <div className="min-w-0 space-y-1">
+                  <p className="truncate text-base font-bold leading-tight">
+                    {user.displayName}
+                  </p>
+                  <span
+                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+                    style={
+                      user.isOwner
+                        ? {
+                            background: 'var(--brand-soft)',
+                            color: 'var(--brand-text)',
+                          }
+                        : {
+                            background: 'var(--subtle)',
+                            color: 'var(--muted)',
+                          }
+                    }
+                  >
+                    {user.isOwner && <Crown className="h-3 w-3" />}
+                    {roleLabel}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="關閉"
+                onClick={dismiss}
+                className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                style={{ background: 'var(--subtle)', color: 'var(--muted)' }}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] space-y-2.5">
+            {/* Primary Actions Group */}
+            <div
+              className="overflow-hidden rounded-2xl divide-y divide-[var(--border)]"
+              style={{
+                background: 'var(--card)',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => handoffTo(onOpenPersonalSettings)}
+                className="flex min-h-[46px] w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-sm font-medium active:opacity-80 cursor-pointer"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <span className="inline-flex items-center gap-3">
+                  <Settings
+                    className="h-5 w-5 shrink-0"
+                    style={{ color: 'var(--brand-text)' }}
+                  />
+                  <span>個人設定</span>
+                </span>
+                <ChevronRight
+                  className="h-4 w-4"
+                  style={{ color: 'var(--muted)' }}
+                />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handoffTo(onOpenCreateTrip)}
+                className="flex min-h-[46px] w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-sm font-medium active:opacity-80 cursor-pointer"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <span className="inline-flex items-center gap-3">
+                  <SquarePlus
+                    className="h-5 w-5 shrink-0"
+                    style={{ color: 'var(--brand-text)' }}
+                  />
+                  <span>建立新帳本</span>
+                </span>
+                <ChevronRight
+                  className="h-4 w-4"
+                  style={{ color: 'var(--muted)' }}
+                />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handoffTo(onOpenJoinRoom)}
+                className="flex min-h-[46px] w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-sm font-medium active:opacity-80 cursor-pointer"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <span className="inline-flex items-center gap-3">
+                  <QrCode
+                    className="h-5 w-5 shrink-0"
+                    style={{ color: 'var(--brand-text)' }}
+                  />
+                  <span>加入帳本</span>
+                </span>
+                <ChevronRight
+                  className="h-4 w-4"
+                  style={{ color: 'var(--muted)' }}
+                />
+              </button>
+            </div>
+
+            {/* Display Preferences Group */}
+            <div
+              className="rounded-2xl p-3.5 space-y-3"
+              style={{
+                background: 'var(--card)',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <div className="space-y-1.5">
+                <p
+                  className="text-xs font-semibold"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  外觀模式
+                </p>
+                <div
+                  role="radiogroup"
+                  aria-label="外觀模式"
+                  className="grid grid-cols-3 gap-1 rounded-xl p-[3px]"
+                  style={{ background: 'var(--subtle)' }}
+                >
+                  {(
+                    [
+                      { id: 'system', label: '系統', Icon: Monitor },
+                      { id: 'light', label: '淺色', Icon: Sun },
+                      { id: 'dark', label: '深色', Icon: Moon },
+                    ] as const
+                  ).map(({ id, label, Icon }) => {
+                    const active = themeMode === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => onChangeThemeMode(id)}
+                        className="relative inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-semibold whitespace-nowrap transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
+                        style={
+                          active
+                            ? {
+                                background: 'var(--card)',
+                                color: 'var(--ink)',
+                                boxShadow: '0 1px 2px rgba(0,0,0,0.08)',
+                              }
+                            : { color: 'var(--muted)' }
+                        }
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0" />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div
+                className="flex min-h-[40px] items-center justify-between gap-3 border-t pt-2.5"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <span
+                  id="mobile-profile-elder-font-label"
+                  className="inline-flex items-center gap-2.5 text-sm font-medium"
+                >
+                  <Type
+                    className="h-4 w-4 shrink-0"
+                    style={{ color: 'var(--muted)' }}
+                  />
+                  <span>文字加大模式</span>
+                </span>
+                <AppleSwitch
+                  checked={elderFont}
+                  onChange={() => onToggleElderFont()}
+                  ariaLabelledBy="mobile-profile-elder-font-label"
+                />
+              </div>
+            </div>
+
+            {/* Tour & Sign Out */}
+            <div
+              className="overflow-hidden rounded-2xl divide-y divide-[var(--border)]"
+              style={{
+                background: 'var(--card)',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => closeThen(onStartTour, true)}
+                className="flex min-h-[46px] w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium active:opacity-80 cursor-pointer"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <HelpCircle
+                  className="h-5 w-5 shrink-0"
+                  style={{ color: 'var(--muted)' }}
+                />
+                <span>新手導覽</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => closeThen(onLogout, false)}
+                className="flex min-h-[46px] w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-semibold active:opacity-80 cursor-pointer"
+                style={{ color: 'var(--danger)', borderColor: 'var(--border)' }}
+              >
+                <LogOut className="h-5 w-5 shrink-0" />
+                <span>登出</span>
+              </button>
+            </div>
+
+            {/* Subtle Build & Worker Version Footer */}
+            <div
+              className="flex items-center justify-between gap-2 px-2 pt-0.5 text-[11px] tabular-nums"
+              style={{ color: 'var(--muted)' }}
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  onCopyVersion(workerVersionId || APP_BUILD_ID)
+                }
+                className="relative inline-flex min-w-0 items-center gap-1.5 font-mono transition active:opacity-70 cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1"
+                aria-label="複製版本代碼"
+              >
+                <span className="truncate">
+                  版本 {formatShortVersionId(workerVersionId)} · 建置 {APP_BUILD_ID}
+                </span>
+                <Copy className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="relative inline-flex shrink-0 items-center gap-1 font-semibold whitespace-nowrap transition active:opacity-70 cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1.5"
+                style={{ color: 'var(--brand-text, var(--brand))' }}
+              >
+                <RotateCcw className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>重新載入</span>
+              </button>
+            </div>
+          </div>
+        </motion.div>
+      </div>
+    </div>
+  );
+}
+
+function QuickTextExpenseSheet({
+  trip,
+  defaultCurrency,
+  inputText,
+  busy,
+  recording,
+  recordSeconds,
+  onChangeCurrency,
+  onChangeInputText,
+  onToggleVoice,
+  onSubmit,
+  onGoToAiSettings,
+  onDismissStart,
+  onClose,
+}: {
+  trip: TripDetail;
+  defaultCurrency: string;
+  inputText: string;
+  busy: boolean;
+  recording: boolean;
+  recordSeconds: number;
+  onChangeCurrency: (cur: string) => void;
+  onChangeInputText: (val: string) => void;
+  onToggleVoice: () => void;
+  onSubmit: () => void;
+  onGoToAiSettings: () => void;
+  onDismissStart?: () => void;
+  onClose: () => void;
+}) {
+  const reducedMotion = prefersReducedMotion();
+  const [isDesktop] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return false;
+    return window.matchMedia('(min-width: 640px)').matches;
+  });
+  const [waapiDismissed, setWaapiDismissed] = useState(false);
+  const pendingActionRef = useRef<(() => void) | null>(null);
+
+  const { sheetRef, backdropRef, dismiss, handleTouchProps } =
+    useSheetSwipeDismiss({
+      onClose: () => {
+        onClose();
+        const act = pendingActionRef.current;
+        pendingActionRef.current = null;
+        act?.();
+      },
+      onDismissStart: () => {
+        setWaapiDismissed(true);
+        if (!pendingActionRef.current) {
+          onDismissStart?.();
+        }
+      },
+    });
+
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (!busyRef.current) dismiss();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [dismiss]);
+
+  const aiAvailable = Boolean(trip.aiStatus?.available);
+  const exampleText =
+    trip.targetLanguage === 'ko'
+      ? '明洞烤肉爸爸刷 112000 韓元，阿嬤沒吃；咖啡廳我先付 18000 韓元大家平分'
+      : trip.targetLanguage === 'en'
+        ? '牛排館爸爸刷 145 美元，阿嬤沒吃；咖啡廳我先付 24 美元大家平分'
+        : '一蘭拉麵爸爸刷 9800 日幣，阿嬤沒吃；星巴克我先付 1200 日幣大家平分';
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center overscroll-contain sm:items-center sm:p-4"
+      onClick={(e) => e.stopPropagation()}
+    >
+      {/* Outer non-motion backdrop owned by useSheetSwipeDismiss */}
+      <div
+        ref={backdropRef}
+        className="absolute inset-x-0 -inset-y-24"
+        onClick={() => {
+          if (!busy) dismiss();
+        }}
+      >
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{
+            opacity: 0,
+            transition: {
+              duration: waapiDismissed || reducedMotion ? 0.01 : 0.18,
+              ease: APPLE_EASE,
+            },
+          }}
+          transition={{ duration: reducedMotion ? 0.01 : 0.2, ease: APPLE_EASE }}
+          className="h-full w-full apple-sheet-scrim"
+        />
+      </div>
+
+      {/* Outer non-motion sheet wrapper owned by useSheetSwipeDismiss */}
+      <div
+        ref={sheetRef}
+        className="relative z-10 flex w-full justify-center will-change-transform sm:max-w-md"
+      >
+        <motion.div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="quick-text-sheet-title"
+          initial={
+            reducedMotion
+              ? { opacity: 0 }
+              : isDesktop
+                ? { opacity: 0, scale: 0.96, y: 8 }
+                : { y: '100%' }
+          }
+          animate={
+            reducedMotion
+              ? { opacity: 1 }
+              : isDesktop
+                ? { opacity: 1, scale: 1, y: 0 }
+                : { y: 0 }
+          }
+          exit={
+            waapiDismissed || reducedMotion
+              ? { opacity: 0, transition: { duration: 0.01 } }
+              : isDesktop
+                ? {
+                    opacity: 0,
+                    scale: 0.96,
+                    y: 8,
+                    transition: { duration: 0.18, ease: APPLE_EASE },
+                  }
+                : {
+                    y: '100%',
+                    transition: { duration: 0.22, ease: APPLE_EASE },
+                  }
+          }
+          transition={{
+            duration: reducedMotion ? 0.01 : 0.28,
+            ease: APPLE_EASE,
+          }}
+          className="apple-sheet-elevated apple-bottom-sheet flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-[28px] border border-b-0 sm:rounded-3xl sm:border-b"
+          style={{
+            background: 'var(--sheet-surface)',
+            color: 'var(--ink)',
+            borderColor: 'var(--border)',
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {/* Drag-to-dismiss Grabber & Header */}
+          <div
+            {...handleTouchProps}
+            className="shrink-0 touch-none px-5 pt-2.5 pb-2 sm:pt-4"
+          >
+            <div
+              className="flex justify-center pb-2.5 sm:hidden"
+              aria-hidden="true"
+            >
+              <div className="apple-sheet-grabber" />
+            </div>
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex min-w-0 items-start gap-2.5">
+                <Sparkles
+                  className="mt-0.5 h-5 w-5 shrink-0"
+                  style={{ color: 'var(--brand-text)' }}
+                />
+                <div className="min-w-0 space-y-1">
+                  <h2
+                    id="quick-text-sheet-title"
+                    className="text-base font-bold"
+                  >
+                    一句話快記
+                  </h2>
+                  <p className="text-xs" style={{ color: 'var(--muted)' }}>
+                    打字或語音說出誰付、金額與誰分 · 一次多筆也行
+                  </p>
+                  <AiProviderBadge aiStatus={trip.aiStatus} />
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="關閉"
+                disabled={busy}
+                onClick={dismiss}
+                className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full disabled:opacity-45 cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                style={{ background: 'var(--subtle)', color: 'var(--muted)' }}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Scrollable Content */}
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pt-1.5 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] space-y-3 sm:pb-5">
+            {!aiAvailable ? (
+              <ServicePausedCard
+                kind="ai_unavailable"
+                compact
+                actionLabel="前往設定 AI 金鑰"
+                onAction={() => {
+                  pendingActionRef.current = onGoToAiSettings;
+                  dismiss();
+                }}
+              />
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span style={{ color: 'var(--muted)' }}>未說幣別時預設</span>
+                  <div
+                    className="inline-flex rounded-xl p-[3px] font-semibold"
+                    style={{ background: 'var(--subtle)' }}
+                  >
+                    {trip.defaultForeignCurrency !== 'TWD' && (
+                      <button
+                        type="button"
+                        disabled={busy || recording}
+                        onClick={() =>
+                          onChangeCurrency(trip.defaultForeignCurrency)
+                        }
+                        className="relative h-8 rounded-lg px-3 transition disabled:opacity-45 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                        style={
+                          defaultCurrency === trip.defaultForeignCurrency
+                            ? {
+                                background: 'var(--card)',
+                                color: 'var(--ink)',
+                                boxShadow: '0 1px 2px rgba(15, 23, 42, 0.06)',
+                              }
+                            : { color: 'var(--muted)' }
+                        }
+                      >
+                        {currencyShortLabel(trip.defaultForeignCurrency)}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy || recording}
+                      onClick={() => onChangeCurrency('TWD')}
+                      className="relative h-8 rounded-lg px-3 transition disabled:opacity-45 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                      style={
+                        defaultCurrency === 'TWD'
+                          ? {
+                              background: 'var(--card)',
+                              color: 'var(--ink)',
+                              boxShadow: '0 1px 2px rgba(15, 23, 42, 0.06)',
+                            }
+                          : { color: 'var(--muted)' }
+                      }
+                    >
+                      新台幣
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  className="rounded-2xl p-3 space-y-1.5"
+                  style={{
+                    background: 'var(--subtle)',
+                    border: '1px solid var(--border)',
+                  }}
+                >
+                  <label htmlFor="quick-text-input" className="sr-only">
+                    消費內容描述
+                  </label>
+                  <textarea
+                    id="quick-text-input"
+                    rows={3}
+                    value={inputText}
+                    disabled={busy || recording}
+                    onChange={(e) => onChangeInputText(e.target.value)}
+                    placeholder={
+                      recording
+                        ? '正在聽你說話，說完再點一次停止鍵…'
+                        : trip.targetLanguage === 'ko'
+                          ? '例：明洞烤肉爸爸刷 112000 韓元，阿嬤沒吃；咖啡廳 18000 韓元平分'
+                          : trip.targetLanguage === 'en'
+                            ? '例：牛排館爸爸刷 145 美元，阿嬤沒吃；咖啡廳 24 美元平分'
+                            : '例：一蘭拉麵爸爸刷 9800 日幣，阿嬤沒吃；星巴克 1200 日幣平分'
+                    }
+                    className="w-full resize-none bg-transparent text-sm leading-relaxed focus:outline-none disabled:opacity-60"
+                    style={{ color: 'var(--ink)' }}
+                  />
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={busy || recording}
+                      onClick={() => onChangeInputText(exampleText)}
+                      className="relative inline-flex h-7 items-center rounded-xl px-2 text-xs font-semibold transition hover:opacity-80 disabled:opacity-40 cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1"
+                      style={{ color: 'var(--brand-text)' }}
+                    >
+                      填入範例試試
+                    </button>
+                    {inputText.trim() && !busy && (
+                      <button
+                        type="button"
+                        onClick={() => onChangeInputText('')}
+                        className="relative inline-flex h-7 items-center rounded-xl px-2 text-xs font-medium cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1"
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        清除
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {busy && (
+                  <AiThinkingIndicator
+                    compactStage
+                    steps={[
+                      'AI 正在理解你的消費內容…',
+                      '自動辨識誰付錢與分攤對象…',
+                      '整理金額與分類草稿中…',
+                    ]}
+                  />
+                )}
+
+                <div className="flex items-center gap-2.5">
+                  <motion.button
+                    type="button"
+                    whileTap={TAP_SPRING}
+                    disabled={busy || trip.aiStatus?.supportsAudio === false}
+                    title={
+                      trip.aiStatus?.supportsAudio === false
+                        ? '目前 AI 供應商不支援語音輸入'
+                        : '語音快記'
+                    }
+                    onClick={onToggleVoice}
+                    className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-2xl px-4 text-sm font-semibold transition disabled:opacity-45 cursor-pointer"
+                    style={
+                      recording
+                        ? {
+                            background: 'var(--danger-soft)',
+                            color: 'var(--danger)',
+                          }
+                        : {
+                            background: 'var(--subtle)',
+                            color: 'var(--ink)',
+                            border: '1px solid var(--border)',
+                          }
+                    }
+                  >
+                    {recording ? (
+                      <>
+                        <Square className="h-4 w-4 fill-current" />
+                        <span className="tabular-nums">
+                          0:{String(recordSeconds).padStart(2, '0')} 停止
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Mic
+                          className="h-4 w-4"
+                          style={{ color: 'var(--brand-text)' }}
+                        />
+                        <span>語音</span>
+                      </>
+                    )}
+                  </motion.button>
+                  <motion.button
+                    type="button"
+                    whileTap={TAP_SPRING}
+                    disabled={busy || recording || !inputText.trim()}
+                    onClick={onSubmit}
+                    className="btn-soft-brand inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-2xl text-sm font-semibold transition disabled:opacity-45 cursor-pointer"
+                  >
+                    {busy ? (
+                      <span>解析中…</span>
+                    ) : (
+                      <>
+                        <Sparkles className="h-4 w-4" />
+                        <span>解析成草稿</span>
+                      </>
+                    )}
+                  </motion.button>
+                </div>
+              </>
+            )}
+          </div>
+        </motion.div>
+      </div>
+    </div>
+  );
 }
 
 export default function App() {
@@ -134,10 +1333,7 @@ export default function App() {
         return {
           enabled: parsed.enabled ?? DEFAULT_SYNC_PREFS.enabled,
           intervalSec:
-            parsed.intervalSec === 5 ||
-            parsed.intervalSec === 10 ||
-            parsed.intervalSec === 30 ||
-            parsed.intervalSec === 60
+            parsed.intervalSec === 30 || parsed.intervalSec === 60
               ? parsed.intervalSec
               : DEFAULT_SYNC_PREFS.intervalSec,
           notifyNewMember:
@@ -164,27 +1360,456 @@ export default function App() {
     }
   }
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('expenses');
-  const [aiInitialSubMode] = useState<'chat' | 'translate'>('chat');
-  const [settleInitialSubView, setSettleInitialSubView] = useState<
-    'settle' | 'review'
-  >('settle');
-
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
     try {
-      const saved = localStorage.getItem('ft_theme');
-      if (saved === 'dark' || saved === 'light') return saved;
+      const saved = sessionStorage.getItem('ft_active_tab_v1');
       if (
-        window.matchMedia &&
-        window.matchMedia('(prefers-color-scheme: dark)').matches
+        saved === 'expenses' ||
+        saved === 'ai' ||
+        saved === 'settle' ||
+        saved === 'family'
       ) {
-        return 'dark';
+        return saved;
       }
     } catch {
       // ignore
     }
-    return 'light';
+    return 'expenses';
   });
+  const [aiSubMode, setAiSubMode] = useState<'chat' | 'translate'>(
+    AI_INITIAL_SUB_MODE
+  );
+
+  const tabScrollPositionsRef = useRef<Partial<Record<ActiveTab, number>>>({});
+  const panelScrollRefs = useRef<Partial<Record<ActiveTab, HTMLDivElement | null>>>({});
+  const appShellRef = useRef<HTMLDivElement | null>(null);
+  const activeTabRef = useRef<ActiveTab>(activeTab);
+  const isRestoringTabScrollRef = useRef(false);
+  const isCompactNavViewport = useIsCompactNavViewport();
+  const isCompactNavViewportRef = useRef(isCompactNavViewport);
+  isCompactNavViewportRef.current = isCompactNavViewport;
+
+  // Synchronized horizontal page stage (idle <-> tap directional slide <-> live oval-lens scrub)
+  type TabStageState =
+    | { mode: 'idle' }
+    | {
+        mode: 'tap-slide';
+        fromIdx: number;
+        toIdx: number;
+        outgoingScrollY: number;
+        incomingScrollY: number;
+        seq: number;
+      }
+    | {
+        mode: 'scrub';
+        anchorIdx: number;
+        anchorScrollY: number;
+        settlingToIdx: number | null;
+      };
+
+  const [tabStage, setTabStage] = useState<TabStageState>({ mode: 'idle' });
+  const tabStageModeRef = useRef<TabStageState['mode']>('idle');
+  tabStageModeRef.current = tabStage.mode;
+  const tabTrackRef = useRef<HTMLDivElement | null>(null);
+  const tabStageTimerRef = useRef<number | null>(null);
+  const tabTrackSettleCleanupRef = useRef<(() => void) | null>(null);
+  const tabSlideSeqRef = useRef(0);
+  const scrubProgressRef = useRef(0);
+  const scrubSettlingRef = useRef(false);
+  const scrubTargetTabRef = useRef<ActiveTab | null>(null);
+  const ledgerSearchBoxRef = useRef<HTMLDivElement | null>(null);
+  const ledgerSearchToggleRef = useRef<HTMLButtonElement | null>(null);
+
+  const clearTabStageTimer = useCallback(() => {
+    if (tabStageTimerRef.current !== null) {
+      window.clearTimeout(tabStageTimerRef.current);
+      tabStageTimerRef.current = null;
+    }
+    if (tabTrackSettleCleanupRef.current) {
+      const cleanup = tabTrackSettleCleanupRef.current;
+      tabTrackSettleCleanupRef.current = null;
+      cleanup();
+    }
+  }, []);
+
+  const scheduleTrackSettle = useCallback(
+    (track: HTMLDivElement | null, onSettle: () => void, fallbackMs = 380) => {
+      clearTabStageTimer();
+      let settled = false;
+      let rafId: number | null = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTabStageTimer();
+        onSettle();
+      };
+      const onTransitionEnd = (e: TransitionEvent) => {
+        if (e.target !== track || e.propertyName !== 'transform') return;
+        // Wait 1 rAF so Safari commits the final composited transform before mode switches to idle
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          finish();
+        });
+      };
+      if (track) {
+        track.addEventListener('transitionend', onTransitionEnd);
+        tabTrackSettleCleanupRef.current = () => {
+          track.removeEventListener('transitionend', onTransitionEnd);
+          if (rafId !== null) {
+            window.cancelAnimationFrame(rafId);
+            rafId = null;
+          }
+        };
+      }
+      tabStageTimerRef.current = window.setTimeout(finish, fallbackMs);
+    },
+    [clearTabStageTimer]
+  );
+
+  useEffect(() => {
+    return () => clearTabStageTimer();
+  }, [clearTabStageTimer]);
+
+  useEffect(() => {
+    const onScroll = () => {
+      if (
+        isRestoringTabScrollRef.current ||
+        tabStageModeRef.current === 'scrub'
+      ) {
+        return;
+      }
+      tabScrollPositionsRef.current[activeTabRef.current] = window.scrollY;
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
+  const scrollTabPanelToTop = useCallback((tab: ActiveTab) => {
+    const behavior: ScrollBehavior = prefersReducedMotion() ? 'auto' : 'smooth';
+    tabScrollPositionsRef.current[tab] = 0;
+
+    const panelEl = panelScrollRefs.current[tab];
+    if (panelEl) {
+      if (panelEl.scrollTop > 0) {
+        panelEl.scrollTo({ top: 0, behavior });
+      }
+      const descendants = panelEl.querySelectorAll<HTMLElement>(
+        'div, section, main, ul'
+      );
+      for (const el of descendants) {
+        if (el.scrollTop > 0 && el.scrollHeight > el.clientHeight) {
+          const overflowY = window.getComputedStyle(el).overflowY;
+          if (overflowY === 'auto' || overflowY === 'scroll') {
+            el.scrollTo({ top: 0, behavior });
+          }
+        }
+      }
+    }
+
+    if (!isCompactNavViewportRef.current && tabStageModeRef.current === 'idle') {
+      if (window.scrollY > 0) {
+        window.scrollTo({ top: 0, behavior });
+      }
+    }
+  }, []);
+
+  const handleTabSelect = useCallback(
+    (nextTab: ActiveTab) => {
+      const currentTab = activeTabRef.current;
+      if (nextTab === currentTab) {
+        if (tabStageModeRef.current !== 'scrub' || scrubSettlingRef.current) {
+          scrollTabPanelToTop(nextTab);
+        }
+        return;
+      }
+
+      if (scrubSettlingRef.current) {
+        if (nextTab === scrubTargetTabRef.current) {
+          setActiveTab(nextTab);
+          return;
+        }
+        // User tapped/keyboard-switched to a different tab during scrub-settle: cancel stale settle
+        clearTabStageTimer();
+        scrubSettlingRef.current = false;
+        scrubTargetTabRef.current = null;
+      }
+
+      const isMobileShell = isCompactNavViewportRef.current;
+      const outgoingScrollY = isMobileShell
+        ? 0
+        : tabStageModeRef.current === 'scrub'
+          ? (tabScrollPositionsRef.current[currentTab] ?? 0)
+          : window.scrollY;
+      if (!isMobileShell) {
+        tabScrollPositionsRef.current[currentTab] = outgoingScrollY;
+      }
+      const incomingScrollY = isMobileShell
+        ? 0
+        : (tabScrollPositionsRef.current[nextTab] ?? 0);
+
+      if (prefersReducedMotion()) {
+        clearTabStageTimer();
+        setTabStage({ mode: 'idle' });
+        setActiveTab(nextTab);
+        return;
+      }
+
+      const fromIdx = Math.max(
+        0,
+        NAV_ITEMS.findIndex((item) => item.id === currentTab)
+      );
+      const toIdx = Math.max(
+        0,
+        NAV_ITEMS.findIndex((item) => item.id === nextTab)
+      );
+
+      clearTabStageTimer();
+      tabSlideSeqRef.current += 1;
+      setTabStage({
+        mode: 'tap-slide',
+        fromIdx,
+        toIdx,
+        outgoingScrollY,
+        incomingScrollY,
+        seq: tabSlideSeqRef.current,
+      });
+      setActiveTab(nextTab);
+    },
+    [clearTabStageTimer, scrollTabPanelToTop]
+  );
+
+  const handleTabScrubStart = useCallback(() => {
+    if (prefersReducedMotion()) return;
+    const wasSettling = scrubSettlingRef.current;
+    clearTabStageTimer();
+    scrubSettlingRef.current = false;
+    scrubTargetTabRef.current = null;
+    const currentTab = activeTabRef.current;
+    const anchorIdx = Math.max(
+      0,
+      NAV_ITEMS.findIndex((item) => item.id === currentTab)
+    );
+    let anchorScrollY = 0;
+    if (!isCompactNavViewportRef.current) {
+      if (wasSettling) {
+        // Sync scroll immediately to target tab's saved offset so rapid re-drag mid-settle
+        // never captures the previous tab's deferred window.scrollY and blanks short tabs (AI).
+        anchorScrollY = tabScrollPositionsRef.current[currentTab] ?? 0;
+        isRestoringTabScrollRef.current = true;
+        window.scrollTo({ top: anchorScrollY, behavior: 'auto' });
+        isRestoringTabScrollRef.current = false;
+      } else {
+        anchorScrollY = window.scrollY;
+        tabScrollPositionsRef.current[currentTab] = anchorScrollY;
+      }
+    }
+    scrubProgressRef.current = anchorIdx;
+    setTabStage({
+      mode: 'scrub',
+      anchorIdx,
+      anchorScrollY,
+      settlingToIdx: null,
+    });
+  }, [clearTabStageTimer]);
+
+  const handleTabScrubProgress = useCallback((progress: number) => {
+    if (prefersReducedMotion()) return;
+    scrubProgressRef.current = progress;
+    const track = tabTrackRef.current;
+    if (track && tabStageModeRef.current === 'scrub') {
+      track.style.transition = 'none';
+      track.style.transform = `translate3d(${(-progress * 100).toFixed(3)}%, 0, 0)`;
+    }
+  }, []);
+
+  const handleTabScrubEnd = useCallback(
+    (targetId: ActiveTab, targetIdx: number, committed: boolean) => {
+      if (prefersReducedMotion()) return;
+      clearTabStageTimer();
+      scrubSettlingRef.current = true;
+      scrubTargetTabRef.current = committed ? targetId : activeTabRef.current;
+      setTabStage((prev) =>
+        prev.mode === 'scrub' ? { ...prev, settlingToIdx: targetIdx } : prev
+      );
+
+      const track = tabTrackRef.current;
+      if (track) {
+        track.style.transition =
+          'transform 300ms cubic-bezier(0.32, 0.72, 0, 1)';
+        track.style.transform = `translate3d(${-targetIdx * 100}%, 0, 0)`;
+      }
+
+      scheduleTrackSettle(track, () => {
+        scrubSettlingRef.current = false;
+        scrubTargetTabRef.current = null;
+        const resolvedTab = committed ? targetId : activeTabRef.current;
+        setTabStage({ mode: 'idle' });
+        if (!isCompactNavViewportRef.current) {
+          const targetY = tabScrollPositionsRef.current[resolvedTab] ?? 0;
+          isRestoringTabScrollRef.current = true;
+          window.scrollTo({ top: targetY, behavior: 'auto' });
+          window.requestAnimationFrame(() => {
+            window.scrollTo({ top: targetY, behavior: 'auto' });
+            isRestoringTabScrollRef.current = false;
+          });
+        }
+      });
+    },
+    [clearTabStageTimer, scheduleTrackSettle]
+  );
+
+  // Imperatively drive 120Hz track positioning across tap-slide, live scrub, and idle rest
+  useLayoutEffect(() => {
+    const track = tabTrackRef.current;
+    if (!track) return;
+
+    const currentActiveIdx = Math.max(
+      0,
+      NAV_ITEMS.findIndex((item) => item.id === activeTab)
+    );
+
+    // Mobile (< md): permanent 4-slot horizontal flex track (0%, -100%, -200%, -300%).
+    // Track never switches layout modes or resets transform to 0%, eliminating previous-page button flashes.
+    if (isCompactNavViewport) {
+      if (tabStage.mode === 'idle') {
+        track.style.transition = 'none';
+        track.style.transform = `translate3d(${-currentActiveIdx * 100}%, 0, 0)`;
+        return;
+      }
+
+      if (tabStage.mode === 'scrub') {
+        if (tabStage.settlingToIdx === null) {
+          track.style.transition = 'none';
+          track.style.transform = `translate3d(${(-scrubProgressRef.current * 100).toFixed(3)}%, 0, 0)`;
+        } else {
+          track.style.transition =
+            'transform 300ms cubic-bezier(0.32, 0.72, 0, 1)';
+          track.style.transform = `translate3d(${-tabStage.settlingToIdx * 100}%, 0, 0)`;
+        }
+        return;
+      }
+
+      // tap-slide on permanent 4-slot mobile track: glide directly from current composited offset to toIdx
+      if (!track.style.transform) {
+        track.style.transition = 'none';
+        track.style.transform = `translate3d(${-tabStage.fromIdx * 100}%, 0, 0)`;
+        void track.getBoundingClientRect();
+      }
+      track.style.transition =
+        'transform 300ms cubic-bezier(0.32, 0.72, 0, 1)';
+      track.style.transform = `translate3d(${-tabStage.toIdx * 100}%, 0, 0)`;
+
+      scheduleTrackSettle(track, () => {
+        isRestoringTabScrollRef.current = false;
+        setTabStage({ mode: 'idle' });
+      });
+      return;
+    }
+
+    if (tabStage.mode === 'idle') {
+      track.style.transition = '';
+      track.style.transform = '';
+      return;
+    }
+
+    if (tabStage.mode === 'scrub') {
+      if (tabStage.settlingToIdx === null) {
+        track.style.transition = 'none';
+        track.style.transform = `translate3d(${(-scrubProgressRef.current * 100).toFixed(3)}%, 0, 0)`;
+      } else {
+        track.style.transition =
+          'transform 300ms cubic-bezier(0.32, 0.72, 0, 1)';
+        track.style.transform = `translate3d(${-tabStage.settlingToIdx * 100}%, 0, 0)`;
+      }
+      return;
+    }
+
+    // tap-slide (desktop): align window scroll pre-paint so marginTop matches viewport with 0-frame jump
+    isRestoringTabScrollRef.current = true;
+    window.scrollTo({ top: tabStage.incomingScrollY, behavior: 'auto' });
+    const movingForward = tabStage.toIdx > tabStage.fromIdx;
+    const startX = movingForward ? '0%' : '-100%';
+    const targetX = movingForward ? '-100%' : '0%';
+    track.style.transition = 'none';
+    track.style.transform = `translate3d(${startX}, 0, 0)`;
+    // Flush start frame before animating smoothly to target
+    void track.getBoundingClientRect();
+    track.style.transition = 'transform 300ms cubic-bezier(0.32, 0.72, 0, 1)';
+    track.style.transform = `translate3d(${targetX}, 0, 0)`;
+
+    scheduleTrackSettle(track, () => {
+      isRestoringTabScrollRef.current = false;
+      setTabStage({ mode: 'idle' });
+    });
+  }, [tabStage, activeTab, isCompactNavViewport, scheduleTrackSettle]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+    try {
+      sessionStorage.setItem('ft_active_tab_v1', activeTab);
+    } catch {
+      // ignore
+    }
+    if (tabStageModeRef.current === 'scrub' || isCompactNavViewportRef.current) {
+      return;
+    }
+    const targetY =
+      activeTab === 'ai' ? 0 : (tabScrollPositionsRef.current[activeTab] ?? 0);
+    isRestoringTabScrollRef.current = true;
+    window.scrollTo({ top: targetY, behavior: 'auto' });
+    const rafId = window.requestAnimationFrame(() => {
+      window.scrollTo({ top: targetY, behavior: 'auto' });
+      isRestoringTabScrollRef.current = false;
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      isRestoringTabScrollRef.current = false;
+    };
+  }, [activeTab]);
+  const settleInitialSubView = 'settle' as const;
+
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem('ft_theme_v2');
+      if (saved === 'dark' || saved === 'light' || saved === 'system') {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'system';
+  });
+
+  const [systemDark, setSystemDark] = useState<boolean>(() => {
+    try {
+      return Boolean(
+        window.matchMedia &&
+          window.matchMedia('(prefers-color-scheme: dark)').matches
+      );
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mql = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    setSystemDark(mql.matches);
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', onChange);
+      return () => mql.removeEventListener('change', onChange);
+    }
+    mql.addListener(onChange);
+    return () => mql.removeListener(onChange);
+  }, []);
+
+  const theme: 'light' | 'dark' =
+    themeMode === 'system' ? (systemDark ? 'dark' : 'light') : themeMode;
+
+  const isMobileViewport = useIsMobileViewport();
 
   const [elderFont, setElderFont] = useState<boolean>(() => {
     try {
@@ -196,12 +1821,31 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
+    const color = theme === 'dark' ? '#0b0f17' : '#eceef2';
+    document.querySelectorAll('meta[name="theme-color"]').forEach((m) => {
+      if (themeMode === 'system') {
+        const media = m.getAttribute('media') || '';
+        m.setAttribute(
+          'content',
+          media.includes('dark') ? '#0b0f17' : '#eceef2'
+        );
+      } else {
+        m.setAttribute('content', color);
+      }
+    });
+  }, [theme, themeMode]);
+
+  useEffect(() => {
     try {
-      localStorage.setItem('ft_theme', theme);
+      localStorage.setItem('ft_theme_v2', themeMode);
     } catch {
       // ignore
     }
-  }, [theme]);
+  }, [themeMode]);
+
+  useEffect(() => {
+    document.documentElement.dataset.fontScale = elderFont ? 'large' : 'normal';
+  }, [elderFont]);
 
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authLoadError, setAuthLoadError] = useState<string | null>(null);
@@ -209,22 +1853,50 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const isNoticeError = Boolean(
+    notice && /失敗|錯誤|無法|不支援|無效|逾時|中斷/.test(notice)
+  );
+
   useEffect(() => {
-    if (!notice) return;
-    const isErrorish = /失敗|錯誤|無法|不支援|無效/.test(notice);
-    const timer = window.setTimeout(
-      () => setNotice(null),
-      isErrorish ? 5000 : 3000
-    );
+    if (!notice || isNoticeError) return;
+    const timer = window.setTimeout(() => setNotice(null), 3200);
     return () => window.clearTimeout(timer);
-  }, [notice]);
+  }, [notice, isNoticeError]);
 
   // Auth / Init Forms
-  const [ownerName, setOwnerName] = useState('我');
+  const [ownerName, setOwnerName] = useState('');
   const [ownerAvatar, setOwnerAvatar] = useState('');
   const [initTripSetup, setInitTripSetup] =
     useState<TripSetupValues>(DEFAULT_TRIP_SETUP);
+  const [creatingFirstTrip, setCreatingFirstTrip] = useState(false);
   const [createTripOpen, setCreateTripOpen] = useState(false);
+  const [joinRoomOpen, setJoinRoomOpen] = useState(false);
+  const [pendingRoomJoin, setPendingRoomJoin] = useState<{
+    tripId: string;
+    tripName: string;
+  } | null>(null);
+  const [authGateTab, setAuthGateTab] = useState<'login' | 'register'>(() => {
+    try {
+      return localStorage.getItem('ft_known_device_user') === '1'
+        ? 'login'
+        : 'register';
+    } catch {
+      return 'register';
+    }
+  });
+
+  const markDeviceKnownUser = useCallback(() => {
+    try {
+      localStorage.setItem('ft_known_device_user', '1');
+    } catch {
+      // ignore
+    }
+  }, []);
+  const [registerName, setRegisterName] = useState('');
+  const [registerAvatar, setRegisterAvatar] = useState('');
+  const [zeroTripMode, setZeroTripMode] = useState<'choose' | 'create'>(
+    'choose'
+  );
   const [recoveryCodesOnce, setRecoveryCodesOnce] = useState<string[] | null>(
     null
   );
@@ -233,7 +1905,7 @@ export default function App() {
   const [inviteDisplayName, setInviteDisplayName] = useState('');
   const [inviteAvatar, setInviteAvatar] = useState('');
   const [avatarPickerMode, setAvatarPickerMode] = useState<
-    'owner_init' | 'invite' | 'self' | null
+    'owner_init' | 'register' | 'invite' | 'self' | null
   >(null);
   const [savingSelfAvatar, setSavingSelfAvatar] = useState(false);
   const [showRecoveryForm, setShowRecoveryForm] = useState(false);
@@ -241,27 +1913,97 @@ export default function App() {
 
   // Authenticated Trip Data
   const [trips, setTrips] = useState<TripDetail[]>([]);
-  const [activeTripId, setActiveTripId] = useState<string | null>(null);
+  const [tripsLoaded, setTripsLoaded] = useState(false);
+  const [activeTripId, setActiveTripId] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem('ft_active_trip_id_v1');
+    } catch {
+      return null;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      if (activeTripId) {
+        sessionStorage.setItem('ft_active_trip_id_v1', activeTripId);
+      }
+    } catch {
+      // ignore
+    }
+    tabScrollPositionsRef.current = {};
+    setLedgerSearchOpen(false);
+    setLedgerSearchQuery('');
+    setLedgerSearchTags([]);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    Object.values(panelScrollRefs.current).forEach((el) => {
+      el?.scrollTo({ top: 0, behavior: 'auto' });
+    });
+  }, [activeTripId]);
   const [members, setMembers] = useState<TripMember[]>([]);
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
   const [settlement, setSettlement] = useState<SettlementResponse | null>(null);
-  const [settleMode, setSettleMode] = useState<'minimal' | 'single_hub'>(
-    'minimal'
-  );
   const [latestInvite, setLatestInvite] = useState<{
+    id?: string;
     url: string;
     expiresAt: string;
     purpose: 'join_trip' | 'rebind_passkey';
+    maxUses?: number;
+    expiresInSeconds?: number;
   } | null>(null);
 
-  // Detail & Edit Modals + Quick Text Parse Modal
+  // Detail & Edit Modals + Long-Press Peek + Quick Text Parse Modal
+  const [peekExpense, setPeekExpense] = useState<ExpenseRecord | null>(null);
   const [detailExpense, setDetailExpense] = useState<ExpenseRecord | null>(
     null
   );
   const [expenseModalOpen, setExpenseModalOpen] = useState(false);
+  const [expenseEditFromHandoff, setExpenseEditFromHandoff] = useState(false);
+  const [expenseModalInitialSection, setExpenseModalInitialSection] = useState<
+    ExpenseEditSection | undefined
+  >(undefined);
+  const [expenseModalInitialDetent, setExpenseModalInitialDetent] = useState<
+    SheetDetent | undefined
+  >(undefined);
   const [editingExpense, setEditingExpense] = useState<ExpenseRecord | null>(
     null
   );
+
+  // Preload ExpenseDetailModal & ExpenseModal chunks on Peek/Detail open for 0ms handoff
+  useEffect(() => {
+    if (peekExpense) {
+      void loadExpenseDetailModal();
+      void import('./components/ExpenseModal');
+    }
+  }, [peekExpense]);
+
+  useEffect(() => {
+    if (detailExpense) {
+      void import('./components/ExpenseModal');
+    }
+  }, [detailExpense]);
+  const [pendingDeleteExpense, setPendingDeleteExpense] =
+    useState<ExpenseRecord | null>(null);
+  const [deletingExpenseBusy, setDeletingExpenseBusy] = useState(false);
+  const [bgReceiptParse, setBgReceiptParse] = useState<
+    | { status: 'parsing'; jobId: number; photoCount: number }
+    | {
+        status: 'ready';
+        jobId: number;
+        drafts: ExpenseDraftPrefill[];
+        label: string;
+        hasMismatch: boolean;
+      }
+    | { status: 'error'; jobId: number; message: string }
+    | null
+  >(null);
+  const bgReceiptJobIdRef = useRef(0);
+  const [ledgerSearchOpen, setLedgerSearchOpen] = useState(false);
+  const [ledgerSearchQuery, setLedgerSearchQuery] = useState('');
+  const [ledgerSearchTags, setLedgerSearchTags] = useState<LedgerSearchTag[]>(
+    []
+  );
+  const ledgerSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const resumePersonalSettingsAfterAvatarRef = useRef(false);
   const [prefillDraft, setPrefillDraft] = useState<ExpenseDraftPrefill | null>(
     null
   );
@@ -274,7 +2016,17 @@ export default function App() {
   const [editingBatchIndex, setEditingBatchIndex] = useState<number | null>(
     null
   );
+  const [saveJobs, setSaveJobs] = useState<QueuedExpenseSaveJob[]>(() =>
+    loadPendingExpenseSaves()
+  );
+  const saveJobsRef = useRef<QueuedExpenseSaveJob[]>(saveJobs);
+  saveJobsRef.current = saveJobs;
+
+  useEffect(() => {
+    savePendingExpenseSaves(saveJobs);
+  }, [saveJobs]);
   const [quickTextOpen, setQuickTextOpen] = useState(false);
+  const [quickDefaultCurrency, setQuickDefaultCurrency] = useState<string>('JPY');
   const [quickTextInput, setQuickTextInput] = useState('');
   const [quickTextBusy, setQuickTextBusy] = useState(false);
   const [quickRecording, setQuickRecording] = useState(false);
@@ -283,45 +2035,250 @@ export default function App() {
   const quickChunksRef = useRef<Blob[]>([]);
   const quickTimerRef = useRef<number | null>(null);
   const [receiptCaptureOpen, setReceiptCaptureOpen] = useState(false);
-  const [keyboardFocused, setKeyboardFocused] = useState(false);
+  const [priceCalcOpen, setPriceCalcOpen] = useState(false);
+  const [ledgerView, setLedgerView] = useState<'all' | 'my_paid'>('all');
+  const [myPaidFilter, setMyPaidFilter] = useState<
+    'all' | 'unreconciled' | 'pending'
+  >('all');
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [personalSettingsOpen, setPersonalSettingsOpen] = useState(false);
+  const [personalSettingsSection, setPersonalSettingsSection] =
+    useState<PersonalSettingsSection | null>(null);
+  const openPersonalSettings = useCallback(
+    (section: PersonalSettingsSection | null = null) => {
+      setPersonalSettingsSection(section);
+      setPersonalSettingsOpen(true);
+    },
+    []
+  );
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
+  const authUserId = authStatus?.user?.id ?? null;
+  const isUserAuthenticated = Boolean(authStatus?.authenticated && authUserId);
+  useEffect(() => {
+    if (!ENABLE_ONE_TIME_DEVICE_LABEL_REFRESH) {
+      clearDeviceLabelRefreshStorage();
+      return;
+    }
+    if (!isUserAuthenticated || !authUserId) return;
+    void runOneTimeDeviceLabelRefresh(authUserId, {
+      onRefreshed: () => {
+        void loadPersonalSettingsModal()
+          .then((m) => m.invalidatePersonalDeviceCache(authUserId))
+          .catch(() => {});
+      },
+    });
+  }, [isUserAuthenticated, authUserId]);
+  useEffect(() => {
+    if (!profileMenuOpen || !authUserId) return;
+    void loadPersonalSettingsModal()
+      .then((m) => m.prefetchPersonalSettingsData(authUserId))
+      .catch(() => {});
+    void loadJoinRoomQrModal().catch(() => {});
+  }, [profileMenuOpen, authUserId]);
+  useEffect(() => {
+    if (!profileMenuOpen || isMobileViewport) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        profileMenuRef.current &&
+        !profileMenuRef.current.contains(e.target as Node)
+      ) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setProfileMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [profileMenuOpen, isMobileViewport]);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
   const keyboardBlurTimerRef = useRef<number | null>(null);
-  const handleKeyboardFocusChange = useCallback((focused: boolean) => {
+  const focusedInputRef = useRef<HTMLElement | null>(null);
+
+  const clearKeyboardBlurTimer = useCallback(() => {
     if (keyboardBlurTimerRef.current !== null) {
       window.clearTimeout(keyboardBlurTimerRef.current);
       keyboardBlurTimerRef.current = null;
     }
-    if (focused) {
-      setKeyboardFocused(true);
-    } else {
-      keyboardBlurTimerRef.current = window.setTimeout(() => {
-        setKeyboardFocused(false);
-        keyboardBlurTimerRef.current = null;
-      }, 160);
-    }
   }, []);
+
+  const handleKeyboardFocusChange = useCallback(
+    (focused: boolean) => {
+      clearKeyboardBlurTimer();
+      if (focused) {
+        if (isCompactNavViewport) {
+          if (isElementActiveTextInput(document.activeElement)) {
+            focusedInputRef.current = document.activeElement;
+          }
+          setKeyboardOpen(true);
+        }
+        return;
+      }
+      keyboardBlurTimerRef.current = window.setTimeout(() => {
+        keyboardBlurTimerRef.current = null;
+        if (!isElementActiveTextInput(document.activeElement)) {
+          focusedInputRef.current = null;
+          setKeyboardOpen(false);
+        }
+      }, 150);
+    },
+    [clearKeyboardBlurTimer, isCompactNavViewport]
+  );
+
+  useEffect(() => {
+    if (!isCompactNavViewport) {
+      clearKeyboardBlurTimer();
+      focusedInputRef.current = null;
+      setKeyboardOpen(false);
+      return;
+    }
+
+    const onFocusIn = (e: FocusEvent) => {
+      const target = e.target;
+      if (target instanceof Element && isElementActiveTextInput(target)) {
+        clearKeyboardBlurTimer();
+        focusedInputRef.current = target;
+        setKeyboardOpen(true);
+      }
+    };
+
+    const onFocusOut = (e: FocusEvent) => {
+      const target = e.target;
+      if (target instanceof Element && target.matches(TEXT_INPUT_SELECTOR)) {
+        clearKeyboardBlurTimer();
+        keyboardBlurTimerRef.current = window.setTimeout(() => {
+          keyboardBlurTimerRef.current = null;
+          if (!isElementActiveTextInput(document.activeElement)) {
+            focusedInputRef.current = null;
+            setKeyboardOpen(false);
+          }
+        }, 150);
+      }
+    };
+
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('focusout', onFocusOut);
+    return () => {
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusout', onFocusOut);
+      clearKeyboardBlurTimer();
+    };
+  }, [clearKeyboardBlurTimer, isCompactNavViewport]);
+
+  // Guard against unmounted/disabled/inert inputs + snap iOS Safari root viewport cleanly
+  // back to top: 0 across ALL mobile tabs when keyboard closes (including post-dismiss settle at ~320ms)
+  // so the bottom menu bar never drifts vertically.
+  useEffect(() => {
+    if (keyboardOpen || !isCompactNavViewport) return;
+    const snapTop = () => {
+      if (typeof window !== 'undefined' && window.scrollY > 0) {
+        window.scrollTo(0, 0);
+      }
+    };
+    snapTop();
+    const timer = window.setTimeout(snapTop, 320);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', snapTop);
+    return () => {
+      window.clearTimeout(timer);
+      vv?.removeEventListener('resize', snapTop);
+    };
+  }, [keyboardOpen, activeTab, isCompactNavViewport]);
+
+  // Safari/iOS-safe outside-tap dismissal for Spotlight search suggestion tray
+  // (avoids WebKit input blur firing with relatedTarget=null before chip tap completes)
+  useEffect(() => {
+    if (!ledgerSearchOpen) return;
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      if (ledgerSearchBoxRef.current?.contains(target)) return;
+      if (ledgerSearchToggleRef.current?.contains(target)) return;
+      setLedgerSearchOpen(false);
+    };
+    document.addEventListener('pointerdown', onOutsidePointerDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onOutsidePointerDown, true);
+    };
+  }, [ledgerSearchOpen]);
+
+  useEffect(() => {
+    if (!keyboardOpen) return;
+    if (!isCompactNavViewport) {
+      clearKeyboardBlurTimer();
+      focusedInputRef.current = null;
+      setKeyboardOpen(false);
+      return;
+    }
+
+    const verifyFocusStillValid = (force = false) => {
+      if (isElementActiveTextInput(document.activeElement)) {
+        focusedInputRef.current = document.activeElement;
+        return;
+      }
+      if (
+        !force &&
+        document.activeElement instanceof Element &&
+        document.activeElement.closest('[data-keep-composer-focus="true"]')
+      ) {
+        return;
+      }
+      const tracked = focusedInputRef.current;
+      const trackedInvalid =
+        tracked !== null && !isElementActiveTextInput(tracked);
+      if (force || trackedInvalid || keyboardBlurTimerRef.current === null) {
+        clearKeyboardBlurTimer();
+        focusedInputRef.current = null;
+        setKeyboardOpen(false);
+      }
+    };
+
+    const observer = new MutationObserver(() => {
+      verifyFocusStillValid(false);
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['disabled', 'inert', 'hidden', 'aria-hidden'],
+    });
+
+    const vv = window.visualViewport;
+    const onViewportResize = () => {
+      verifyFocusStillValid(false);
+    };
+    const onWindowBlur = () => {
+      verifyFocusStillValid(true);
+    };
+    vv?.addEventListener('resize', onViewportResize);
+    window.addEventListener('blur', onWindowBlur);
+
+    return () => {
+      observer.disconnect();
+      vv?.removeEventListener('resize', onViewportResize);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+  }, [keyboardOpen, isCompactNavViewport, clearKeyboardBlurTimer]);
   const [tourOpen, setTourOpen] = useState(false);
+  const [tourPromptDismissed, setTourPromptDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ft_tour_done_v1') === '1';
+    } catch {
+      return true;
+    }
+  });
 
   const isAuthedReady = Boolean(
     authStatus?.authenticated && authStatus.user && activeTripId
   );
 
-  // Auto-launch spotlight onboarding once on a user's first entry to the main screen
-  useEffect(() => {
-    if (!isAuthedReady || recoveryCodesOnce) return;
-    try {
-      if (localStorage.getItem('ft_tour_done_v1') === '1') return;
-    } catch {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setActiveTab('expenses');
-      setTourOpen(true);
-    }, 500);
-    return () => window.clearTimeout(timer);
-  }, [isAuthedReady, recoveryCodesOnce]);
-
   function finishTour() {
     setTourOpen(false);
+    setTourPromptDismissed(true);
     try {
       localStorage.setItem('ft_tour_done_v1', '1');
     } catch {
@@ -330,12 +2287,23 @@ export default function App() {
   }
 
   function startTourReplay() {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    clearTabStageTimer();
+    setTabStage({ mode: 'idle' });
     setActiveTab('expenses');
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+      panelScrollRefs.current.expenses?.scrollTo({ top: 0, behavior: 'auto' });
+    }
     window.setTimeout(() => setTourOpen(true), 120);
   }
 
-  function toggleTheme() {
-    setTheme((t) => (t === 'light' ? 'dark' : 'light'));
+  function cycleThemeMode() {
+    setThemeMode((prev) =>
+      prev === 'system' ? 'light' : prev === 'light' ? 'dark' : 'system'
+    );
   }
 
   function toggleElderFont() {
@@ -355,11 +2323,12 @@ export default function App() {
       setAuthLoadError(null);
       const res = await fetch('/api/auth/status');
       if (!res.ok) {
-        throw new Error(`伺服器暫時無回應 (${res.status})`);
+        throw new Error(`伺服器暫時無回應 · ${res.status}`);
       }
       const data = (await res.json()) as AuthStatus;
       setAuthStatus(data);
       if (data.authenticated) {
+        markDeviceKnownUser();
         const tripRes = await fetch('/api/trips');
         if (tripRes.ok) {
           const tripData = (await tripRes.json()) as { trips: TripDetail[] };
@@ -369,41 +2338,39 @@ export default function App() {
               ? prev
               : (tripData.trips[0]?.id ?? null)
           );
+          setTripsLoaded(true);
         }
       } else {
         setTrips([]);
         setActiveTripId(null);
+        setTripsLoaded(false);
       }
     } catch (err) {
       setAuthLoadError(
         err instanceof Error ? err.message : '無法連線至伺服器，請稍後再試'
       );
     }
-  }, []);
+  }, [markDeviceKnownUser]);
 
-  const refreshTripData = useCallback(
-    async (tripId: string, modeOverride?: 'minimal' | 'single_hub') => {
-      const mode = modeOverride ?? settleMode;
-      const [memRes, expRes, setRes] = await Promise.all([
-        fetch(`/api/trips/${tripId}/members`),
-        fetch(`/api/trips/${tripId}/expenses`),
-        fetch(`/api/trips/${tripId}/settlement?mode=${mode}`),
-      ]);
-      if (memRes.ok) {
-        const d = (await memRes.json()) as { members: TripMember[] };
-        setMembers(d.members);
-      }
-      if (expRes.ok) {
-        const d = (await expRes.json()) as { expenses: ExpenseRecord[] };
-        setExpenses(d.expenses);
-      }
-      if (setRes.ok) {
-        const d = (await setRes.json()) as SettlementResponse;
-        setSettlement(d);
-      }
-    },
-    [settleMode]
-  );
+  const refreshTripData = useCallback(async (tripId: string) => {
+    const [memRes, expRes, setRes] = await Promise.all([
+      fetch(`/api/trips/${tripId}/members`),
+      fetch(`/api/trips/${tripId}/expenses`),
+      fetch(`/api/trips/${tripId}/settlement?mode=minimal`),
+    ]);
+    if (memRes.ok) {
+      const d = (await memRes.json()) as { members: TripMember[] };
+      setMembers(d.members);
+    }
+    if (expRes.ok) {
+      const d = (await expRes.json()) as { expenses: ExpenseRecord[] };
+      setExpenses(d.expenses);
+    }
+    if (setRes.ok) {
+      const d = (await setRes.json()) as SettlementResponse;
+      setSettlement(d);
+    }
+  }, []);
 
   useEffect(() => {
     void refreshAuthAndTrips();
@@ -451,17 +2418,59 @@ export default function App() {
         // retry next tick
       }
     }
-    const timer = window.setInterval(() => void checkApproval(), 3000);
+    const timer = window.setInterval(() => void checkApproval(), 2500);
     const onVis = () => {
       if (document.visibilityState === 'visible') void checkApproval();
     };
+    const onFocus = () => void checkApproval();
     document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', onFocus);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('focus', onFocus);
     };
   }, [pendingApprovalWait, refreshAuthAndTrips]);
+
+  // Poll GET /api/trips while an authenticated member waits for Owner approval on a room join
+  useEffect(() => {
+    if (!pendingRoomJoin || !authStatus?.authenticated) return;
+    let cancelled = false;
+    async function checkRoomApproval() {
+      if (!pendingRoomJoin || cancelled) return;
+      try {
+        const res = await fetch('/api/trips');
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { trips?: TripDetail[] };
+        const list = data.trips || [];
+        const matched = list.find((t) => t.id === pendingRoomJoin.tripId);
+        if (matched && !cancelled) {
+          setTrips(list);
+          setTripsLoaded(true);
+          setActiveTripId(matched.id);
+          setActiveTab('expenses');
+          setPendingRoomJoin(null);
+          setNotice(`已核准加入「${matched.name || pendingRoomJoin.tripName}」`);
+        }
+      } catch {
+        // retry next tick
+      }
+    }
+    const timer = window.setInterval(() => void checkRoomApproval(), 2500);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void checkRoomApproval();
+    };
+    const onFocus = () => void checkRoomApproval();
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [pendingRoomJoin, authStatus?.authenticated]);
 
   interface SyncSnapshot {
     tripId: string;
@@ -475,14 +2484,114 @@ export default function App() {
   }
   const syncSnapshotRef = useRef<SyncSnapshot | null>(null);
   const muteNextSyncNoticeRef = useRef<number>(0);
+  const syncNeedsBaselineRef = useRef<boolean>(false);
+  const selfMutationSeqRef = useRef<number>(0);
 
   const markSelfMutation = useCallback(() => {
+    selfMutationSeqRef.current += 1;
+    syncNeedsBaselineRef.current = true;
     muteNextSyncNoticeRef.current = Date.now() + 4000;
   }, []);
+
+  const runSaveJob = useCallback(
+    async (job: QueuedExpenseSaveJob) => {
+      const result = await executeExpenseSaveJob(job);
+      if (result.ok) {
+        setSaveJobs((prev) => prev.filter((item) => item.id !== job.id));
+        if (!result.unchanged) {
+          markSelfMutation();
+          void refreshTripData(job.tripId);
+          setNotice(
+            job.isEdit ? `已更新「${job.title}」` : `已儲存「${job.title}」`
+          );
+        }
+      } else {
+        setSaveJobs((prev) =>
+          prev.map((item) =>
+            item.id === job.id
+              ? {
+                  ...item,
+                  status: 'failed',
+                  error: result.error,
+                  retryCount: item.retryCount + 1,
+                }
+              : item
+          )
+        );
+        setNotice(`「${job.title}」上傳失敗，已暫存待重試`);
+      }
+    },
+    [markSelfMutation, refreshTripData]
+  );
+
+  const enqueueExpenseSave = useCallback(
+    (jobInput: ExpenseSaveJobInput) => {
+      const job = createQueuedExpenseSaveJob(jobInput);
+      setSaveJobs((prev) => [job, ...prev]);
+      if (editingBatchIndex !== null) {
+        setBatchDrafts((prev) => {
+          if (!prev) return null;
+          const next = prev.filter((_, i) => i !== editingBatchIndex);
+          return next.length > 0 ? next : null;
+        });
+        setEditingBatchIndex(null);
+      }
+      void runSaveJob(job);
+    },
+    [editingBatchIndex, runSaveJob]
+  );
+
+  const retryExpenseSave = useCallback(
+    (jobId: string) => {
+      const target = saveJobsRef.current.find((j) => j.id === jobId);
+      if (!target || target.status === 'saving') return;
+      const nextJob: QueuedExpenseSaveJob = {
+        ...target,
+        status: 'saving',
+        error: undefined,
+      };
+      setSaveJobs((prev) =>
+        prev.map((item) => (item.id === jobId ? nextJob : item))
+      );
+      void runSaveJob(nextJob);
+    },
+    [runSaveJob]
+  );
+
+  const retryAllFailedSaves = useCallback(() => {
+    const failed = saveJobsRef.current.filter((j) => j.status === 'failed');
+    if (failed.length === 0) return;
+    setSaveJobs((prev) =>
+      prev.map((item) =>
+        item.status === 'failed'
+          ? { ...item, status: 'saving', error: undefined }
+          : item
+      )
+    );
+    for (const job of failed) {
+      void runSaveJob({ ...job, status: 'saving', error: undefined });
+    }
+  }, [runSaveJob]);
+
+  const discardExpenseSave = useCallback((jobId: string) => {
+    setSaveJobs((prev) => prev.filter((item) => item.id !== jobId));
+  }, []);
+
+  useEffect(() => {
+    const onOnline = () => {
+      const failed = saveJobsRef.current.filter((j) => j.status === 'failed');
+      if (failed.length === 0) return;
+      setNotice(`網路已恢復，正在自動重傳 ${failed.length} 筆暫存消費…`);
+      retryAllFailedSaves();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [retryAllFailedSaves]);
 
   useEffect(() => {
     if (authStatus?.authenticated && activeTripId) {
       syncSnapshotRef.current = null;
+      syncNeedsBaselineRef.current = false;
       void refreshTripData(activeTripId);
     }
   }, [authStatus?.authenticated, activeTripId, refreshTripData]);
@@ -493,10 +2602,23 @@ export default function App() {
       return;
     }
     let cancelled = false;
+    let inFlight = false;
+    let lastPolledAt = 0;
     async function pollSyncState() {
-      if (cancelled || document.visibilityState !== 'visible' || !activeTripId) {
+      const now = Date.now();
+      if (
+        cancelled ||
+        inFlight ||
+        now - lastPolledAt < 2000 ||
+        document.visibilityState !== 'visible' ||
+        !activeTripId
+      ) {
         return;
       }
+      const mutationSeqAtStart = selfMutationSeqRef.current;
+      const needsBaselineAtStart = syncNeedsBaselineRef.current;
+      inFlight = true;
+      lastPolledAt = now;
       try {
         const res = await fetch(`/api/trips/${activeTripId}/sync-state`);
         if (!res.ok || cancelled) return;
@@ -504,7 +2626,18 @@ export default function App() {
         const next: SyncSnapshot = { tripId: activeTripId, ...data };
         const prev = syncSnapshotRef.current;
 
-        if (!prev || prev.tripId !== activeTripId) {
+        if (selfMutationSeqRef.current !== mutationSeqAtStart) {
+          syncSnapshotRef.current = next;
+          return;
+        }
+
+        if (
+          !prev ||
+          prev.tripId !== activeTripId ||
+          needsBaselineAtStart ||
+          syncNeedsBaselineRef.current
+        ) {
+          syncNeedsBaselineRef.current = false;
           syncSnapshotRef.current = next;
           return;
         }
@@ -532,7 +2665,7 @@ export default function App() {
         if (Date.now() < muteNextSyncNoticeRef.current) return;
 
         if (next.pendingMemberCount > prev.pendingMemberCount && syncPrefs.notifyNewMember) {
-          setNotice('有新家人申請加入，可前往「設定」核准');
+          setNotice('有新成員申請加入，可前往「帳本設定」核准');
         } else if (
           next.activeMemberCount > prev.activeMemberCount &&
           syncPrefs.notifyNewMember
@@ -545,6 +2678,8 @@ export default function App() {
         }
       } catch {
         // ignore transient network errors
+      } finally {
+        inFlight = false;
       }
     }
 
@@ -603,7 +2738,7 @@ export default function App() {
     });
     if (!verRes.ok) {
       const err = (await verRes.json()) as { error?: string };
-      throw new Error(err.error || 'Passkey 確認失敗，請再試一次 Face ID / Touch ID');
+      throw new Error(err.error || 'Passkey 確認失敗，請再試一次生物辨識驗證');
     }
     await refreshAuthAndTrips();
     return true;
@@ -614,22 +2749,16 @@ export default function App() {
       setNotice('請先輸入你的顯示名稱');
       return;
     }
-    if (!initTripSetup.name.trim()) {
-      setNotice('請先輸入帳本名稱');
-      return;
-    }
     setBusy(true);
     setNotice(null);
     try {
-      const setupPayload = tripSetupToApiPayload(initTripSetup);
       const optRes = await fetch('/api/auth/owner-init/options', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           displayName: ownerName,
           avatar: ownerAvatar,
-          tripName: setupPayload.name,
-          ...setupPayload,
+          skipInitialTrip: true,
         }),
       });
       const optData = (await optRes.json()) as {
@@ -643,12 +2772,16 @@ export default function App() {
       const attestation = await startRegistration({
         optionsJSON: optData.options,
       });
+      const deviceLabel = await detectDetailedDeviceLabel();
+      const { platformLabel, platform } = detectClientEnv();
       const verRes = await fetch('/api/auth/owner-init/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           challengeId: optData.challengeId,
-          deviceLabel: clientEnv.isIos ? 'Owner iPhone' : 'Owner Browser',
+          deviceLabel,
+          platformLabel,
+          platform,
           response: attestation,
         }),
       });
@@ -660,13 +2793,42 @@ export default function App() {
       if (!verRes.ok || !verData.verified) {
         throw new Error(verData.error || 'Passkey 建立失敗');
       }
+      markDeviceKnownUser();
       setRecoveryCodesOnce(verData.recoveryCodes ?? null);
-      setNotice('帳本已建立完成，下方有 8 組換手機用的備用鑰匙可順手存起來');
+      setNotice('Passkey 已設定完成！接著建立你的第一本帳本');
       await refreshAuthAndTrips();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '初始化過程發生錯誤');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleCreateFirstTrip() {
+    setCreatingFirstTrip(true);
+    setNotice(null);
+    try {
+      const payload = tripSetupToApiPayload(initTripSetup);
+      const res = await fetch('/api/trips', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        trip?: { id: string; name: string };
+        error?: string;
+      };
+      if (!res.ok || !data.trip) {
+        throw new Error(data.error || '建立帳本失敗');
+      }
+      await refreshAuthAndTrips();
+      setActiveTripId(data.trip.id);
+      setActiveTab('expenses');
+      setNotice(`已建立「${data.trip.name}」，開始記帳吧`);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '建立帳本失敗');
+    } finally {
+      setCreatingFirstTrip(false);
     }
   }
 
@@ -686,12 +2848,13 @@ export default function App() {
       const assertion = await startAuthentication({
         optionsJSON: optData.options,
       });
+      const deviceLabel = await detectDetailedDeviceLabel();
       const verRes = await fetch('/api/auth/login/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           challengeId: optData.challengeId,
-          deviceLabel: clientEnv.isIos ? 'iPhone Safari' : 'Web Browser',
+          deviceLabel,
           response: assertion,
         }),
       });
@@ -702,9 +2865,75 @@ export default function App() {
       if (!verRes.ok || !verData.verified) {
         throw new Error(verData.error || '登入失敗');
       }
+      markDeviceKnownUser();
+      if (inviteToken) {
+        window.history.replaceState({}, '', '/');
+        setInviteToken(null);
+        setInvitePreview(null);
+      }
+      setZeroTripMode('choose');
       await refreshAuthAndTrips();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '登入過程發生錯誤');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleMemberRegister() {
+    if (!registerName.trim()) {
+      setNotice('請輸入你的稱呼');
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const optRes = await fetch('/api/auth/register/options', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: registerName,
+          avatar: registerAvatar,
+        }),
+      });
+      const optData = (await optRes.json()) as {
+        challengeId?: string;
+        options?: PublicKeyCredentialCreationOptionsJSON;
+        error?: string;
+      };
+      if (!optRes.ok || !optData.options || !optData.challengeId) {
+        throw new Error(optData.error || '註冊失敗');
+      }
+      const attestation = await startRegistration({
+        optionsJSON: optData.options,
+      });
+      const deviceLabel = await detectDetailedDeviceLabel();
+      const { platformLabel, platform } = detectClientEnv();
+      const verRes = await fetch('/api/auth/register/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeId: optData.challengeId,
+          deviceLabel,
+          platformLabel,
+          platform,
+          response: attestation,
+        }),
+      });
+      const verData = (await verRes.json()) as {
+        verified?: boolean;
+        error?: string;
+      };
+      if (!verRes.ok || !verData.verified) {
+        throw new Error(verData.error || 'Passkey 註冊失敗');
+      }
+      markDeviceKnownUser();
+      setRegisterName('');
+      setRegisterAvatar('');
+      setZeroTripMode('choose');
+      await refreshAuthAndTrips();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '註冊過程發生錯誤');
     } finally {
       setBusy(false);
     }
@@ -735,12 +2964,16 @@ export default function App() {
       const attestation = await startRegistration({
         optionsJSON: optData.options,
       });
+      const deviceLabel = await detectDetailedDeviceLabel();
+      const { platformLabel, platform } = detectClientEnv();
       const verRes = await fetch('/api/invites/redeem/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           challengeId: optData.challengeId,
-          deviceLabel: clientEnv.isIos ? 'Family iPhone' : 'Family Browser',
+          deviceLabel,
+          platformLabel,
+          platform,
           response: attestation,
         }),
       });
@@ -754,6 +2987,8 @@ export default function App() {
       if (!verRes.ok || !verData.verified) {
         throw new Error(verData.error || '註冊失敗');
       }
+      const wasRebind = invitePreview?.purpose === 'rebind_passkey';
+      markDeviceKnownUser();
       window.history.replaceState({}, '', '/');
       setInviteToken(null);
       setInvitePreview(null);
@@ -768,10 +3003,22 @@ export default function App() {
       } else {
         setActiveTab('expenses');
         await refreshAuthAndTrips();
-        setNotice('歡迎加入行程！');
+        setNotice(wasRebind ? '已完成新裝置 Passkey 綁定！' : '歡迎加入行程！');
       }
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : '邀請處理失敗');
+      if (
+        err instanceof Error &&
+        (err.name === 'InvalidStateError' ||
+          /InvalidStateError|previously registered|already registered/i.test(
+            err.message
+          ))
+      ) {
+        setNotice(
+          '此裝置已有同步的 Passkey，請改點「以現有 Passkey 直接登入」即可'
+        );
+      } else {
+        setNotice(err instanceof Error ? err.message : '邀請處理失敗');
+      }
     } finally {
       setBusy(false);
     }
@@ -797,12 +3044,16 @@ export default function App() {
       const attestation = await startRegistration({
         optionsJSON: optData.options,
       });
+      const deviceLabel = await detectDetailedDeviceLabel();
+      const { platformLabel, platform } = detectClientEnv();
       const verRes = await fetch('/api/auth/recovery/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           challengeId: optData.challengeId,
-          deviceLabel: '復原新裝置',
+          deviceLabel,
+          platformLabel,
+          platform,
           response: attestation,
         }),
       });
@@ -813,6 +3064,7 @@ export default function App() {
       if (!verRes.ok || !verData.verified) {
         throw new Error(verData.error || '復原綁定失敗');
       }
+      markDeviceKnownUser();
       setRecoveryInput('');
       setShowRecoveryForm(false);
       setNotice('已透過復原碼完成新裝置 Passkey 綁定');
@@ -827,13 +3079,20 @@ export default function App() {
   async function handleCreateInvite(
     purpose: 'join_trip' | 'rebind_passkey',
     targetUserId?: string,
-    expiresInSeconds = 60
-  ) {
-    if (!activeTripId) return;
-    setBusy(true);
-    setNotice(null);
+    expiresInSeconds = 30,
+    opts?: { maxUses?: number; silent?: boolean }
+  ): Promise<boolean> {
+    if (!activeTripId) return false;
+    const silent = Boolean(opts?.silent);
+    if (silent && !authStatus?.stepUpActive) return false;
+    if (!silent) {
+      setBusy(true);
+      setNotice(null);
+    }
     try {
-      await ensureStepUp();
+      if (!silent) await ensureStepUp();
+      const maxUses =
+        purpose === 'rebind_passkey' ? 1 : (opts?.maxUses ?? 1);
       const res = await fetch(`/api/trips/${activeTripId}/invites`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -841,36 +3100,268 @@ export default function App() {
           purpose,
           targetUserId,
           expiresInSeconds,
-          maxUses: 1,
+          maxUses,
           requiresApproval: purpose === 'join_trip',
         }),
       });
       const data = (await res.json()) as {
+        inviteId?: string;
         inviteUrl?: string;
         expiresAt?: string;
+        maxUses?: number;
+        expiresInSeconds?: number;
         error?: string;
       };
       if (!res.ok || !data.inviteUrl) {
         throw new Error(data.error || '建立邀請失敗');
       }
       setLatestInvite({
+        id: data.inviteId,
         url: data.inviteUrl,
         expiresAt:
           data.expiresAt ??
           new Date(Date.now() + expiresInSeconds * 1000).toISOString(),
         purpose,
+        maxUses: data.maxUses ?? maxUses,
+        expiresInSeconds: data.expiresInSeconds ?? expiresInSeconds,
       });
-      const durLabel =
-        expiresInSeconds < 60
-          ? `${expiresInSeconds} 秒`
-          : `${Math.round(expiresInSeconds / 60)} 分鐘`;
+      if (!silent) {
+        const durLabel =
+          expiresInSeconds < 60
+            ? `${expiresInSeconds} 秒`
+            : `${Math.round(expiresInSeconds / 60)} 分鐘`;
+        setNotice(
+          purpose === 'rebind_passkey'
+            ? `已產生 ${durLabel} 一次性換機重綁 QR Code`
+            : `已產生 ${durLabel} 房間邀請 QR Code`
+        );
+      }
+      return true;
+    } catch (err) {
+      if (!silent) {
+        setNotice(err instanceof Error ? err.message : '建立邀請失敗');
+      }
+      return false;
+    } finally {
+      if (!silent) setBusy(false);
+    }
+  }
+
+  async function handleToggleJoinChannel(paused: boolean) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await ensureStepUp();
+      const res = await fetch('/api/system/join-channel', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        joinChannelPaused?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || '更新註冊狀態失敗');
+      }
+      await refreshAuthAndTrips();
+      setNotice(paused ? '已暫停新帳號註冊' : '已重新開啟新帳號註冊');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '更新註冊狀態失敗');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleTripJoinPaused(paused: boolean) {
+    if (!activeTripId) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      await ensureStepUp();
+      const res = await fetch(`/api/trips/${activeTripId}/join-paused`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        joinPaused?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || '更新帳本加人設定失敗');
+      }
+      if (paused) {
+        setLatestInvite((prev) =>
+          prev?.purpose === 'join_trip' ? null : prev
+        );
+      }
+      await refreshAuthAndTrips();
       setNotice(
-        purpose === 'rebind_passkey'
-          ? `已產生 ${durLabel} 一次性換機重綁 QR Code`
-          : `已產生 ${durLabel} 一次性邀請 QR Code`
+        paused
+          ? '已停止本帳本加人，現有邀請碼已失效'
+          : '已重新開放本帳本加人'
       );
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : '建立邀請失敗');
+      setNotice(err instanceof Error ? err.message : '更新帳本加人設定失敗');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleDeviceBind(paused: boolean) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await ensureStepUp();
+      const res = await fetch('/api/system/device-bind', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        deviceBindPaused?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || '更新裝置綁定設定失敗');
+      }
+      if (paused) {
+        setLatestInvite((prev) =>
+          prev?.purpose === 'rebind_passkey' ? null : prev
+        );
+      }
+      await refreshAuthAndTrips();
+      setNotice(paused ? '已暫停新增裝置綁定' : '已重新開放新增裝置綁定');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '更新裝置綁定設定失敗');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleMaintenance(paused: boolean) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await ensureStepUp();
+      const res = await fetch('/api/system/maintenance', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        maintenanceMode?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || '更新維修模式失敗');
+      }
+      await refreshAuthAndTrips();
+      setNotice(
+        paused ? '已開啟維修模式，一般成員暫停使用' : '已恢復正常營運'
+      );
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '更新維修模式失敗');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleLoginPaused(paused: boolean) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await ensureStepUp();
+      const res = await fetch('/api/system/login-channel', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        loginPaused?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || '更新登入權限失敗');
+      }
+      await refreshAuthAndTrips();
+      setNotice(
+        paused
+          ? '已暫停其他帳號登入，既有裝置不受影響'
+          : '已重新開放其他帳號登入'
+      );
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '更新登入權限失敗');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleJoinRoomByToken(rawInput: string): Promise<boolean> {
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      setNotice('請掃描房間 QR Code 或貼上邀請連結');
+      return false;
+    }
+    let token = trimmed;
+    try {
+      const parsed = new URL(trimmed);
+      const fromQuery = parsed.searchParams.get('token')?.trim();
+      if (fromQuery) token = fromQuery;
+    } catch {
+      // raw token
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/invites/join-existing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        alreadyMember?: boolean;
+        status?: string;
+        tripId?: string;
+        tripName?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || '加入房間失敗');
+      }
+      window.history.replaceState({}, '', '/');
+      setInviteToken(null);
+      setInvitePreview(null);
+      setJoinRoomOpen(false);
+      await refreshAuthAndTrips();
+      if (data.status === 'active' && data.tripId) {
+        setActiveTripId(data.tripId);
+        setActiveTab('expenses');
+        setNotice(
+          data.alreadyMember
+            ? `你已在「${data.tripName}」中，已為你切換帳本`
+            : `已加入「${data.tripName}」！`
+        );
+      } else {
+        if (data.tripId) {
+          setPendingRoomJoin({
+            tripId: data.tripId,
+            tripName: data.tripName || '行程帳本',
+          });
+        }
+        setNotice(`已申請加入「${data.tripName}」，核准後會自動跳轉`);
+      }
+      return true;
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '加入房間失敗');
+      return false;
     } finally {
       setBusy(false);
     }
@@ -901,6 +3392,9 @@ export default function App() {
         throw new Error(data.error || '成員操作失敗');
       }
       markSelfMutation();
+      if (action === 'approve' && latestInvite?.purpose === 'join_trip') {
+        setLatestInvite(null);
+      }
       setNotice(
         action === 'approve'
           ? '已核准成員加入行程'
@@ -931,6 +3425,7 @@ export default function App() {
       if (!res.ok || !data.ok) {
         throw new Error(data.error || '清空失敗');
       }
+      markSelfMutation();
       setNotice(`已清除 ${data.deletedCount ?? 0} 張收據原圖`);
       await refreshTripData(activeTripId);
     } catch (err) {
@@ -967,6 +3462,9 @@ export default function App() {
     if (drafts.length === 1) {
       setEditingExpense(null);
       setEditingBatchIndex(null);
+      setExpenseModalInitialSection(undefined);
+      setExpenseModalInitialDetent(undefined);
+      setExpenseEditFromHandoff(false);
       setPrefillDraft(drafts[0]!);
       setExpenseModalOpen(true);
       return;
@@ -978,9 +3476,9 @@ export default function App() {
   function downloadRecoveryCodesFile(codes: string[]) {
     const today = new Date().toISOString().slice(0, 10);
     const content = [
-      '家族旅遊助手 · 管理員換機備用鑰匙',
+      'Kairos 旅遊助手 · 管理員換機備用鑰匙',
       `建立日期：${today}`,
-      '用途：平常僅需 Face ID / Touch ID 登入；換新手機或遺失裝置時，輸入其中任一組即可重新綁定 Passkey，每組限用一次。',
+      '用途：平常僅需生物辨識 / Passkey 登入；換新手機或遺失裝置時，輸入其中任一組即可重新綁定 Passkey，每組限用一次。',
       '',
       ...codes.map((c, idx) => `${idx + 1}. ${c}`),
       '',
@@ -989,7 +3487,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `family-trip-backup-keys-${today}.txt`;
+    a.download = `kairos-backup-keys-${today}.txt`;
     a.click();
     URL.revokeObjectURL(url);
     setNotice('已下載備用鑰匙文字檔，可順手存進檔案或 iCloud Drive');
@@ -1005,7 +3503,10 @@ export default function App() {
       const res = await fetch(`/api/trips/${activeTripId}/ai/parse-text`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          ...payload,
+          defaultCurrency: quickDefaultCurrency,
+        }),
       });
       type RawDraft = ExpenseDraftPrefill & { paidByUserId?: string | null };
       const data = (await res.json()) as {
@@ -1165,6 +3666,9 @@ export default function App() {
       if (detailExpense?.id === exp.id) {
         setDetailExpense(null);
       }
+      if (peekExpense?.id === exp.id) {
+        setPeekExpense(null);
+      }
       markSelfMutation();
       setNotice(`已刪除「${exp.title}」`);
       await refreshTripData(activeTripId);
@@ -1180,414 +3684,1575 @@ export default function App() {
     setExpenses([]);
     setSettlement(null);
     setLatestInvite(null);
+    setPendingRoomJoin(null);
     await refreshAuthAndTrips();
   }
 
   const sortPinnedFirst = (list: ExpenseRecord[]) =>
-    [...list].sort((a, b) => Number(b.isPinned) - Number(a.isPinned));
+    [...list].sort((a, b) => {
+      const pinDiff = Number(b.isPinned) - Number(a.isPinned);
+      if (pinDiff !== 0) return pinDiff;
+      const spentDiff = (b.spentAt || '').localeCompare(a.spentAt || '');
+      if (spentDiff !== 0) return spentDiff;
+      return b.id.localeCompare(a.id);
+    });
   const pendingExpenses = sortPinnedFirst(
     expenses.filter((e) => e.status === 'pending_split')
   );
-  const regularExpenses = sortPinnedFirst(
-    expenses.filter((e) => e.status !== 'pending_split')
+  const regularExpenses = useMemo(
+    () => sortPinnedFirst(expenses.filter((e) => e.status !== 'pending_split')),
+    [expenses]
   );
+  const currentUserId = authStatus?.user?.id;
+  const normalizedSearch = normalizeChineseSearchText(ledgerSearchQuery);
+  const hasActiveLedgerSearch =
+    ledgerSearchTags.length > 0 || normalizedSearch.length > 0;
+
+  const activeLedgerTagIds = useMemo(
+    () => new Set(ledgerSearchTags.map((t) => t.id)),
+    [ledgerSearchTags]
+  );
+
+  const ledgerSearchCandidatePools = useMemo(() => {
+    const proxyList: LedgerSearchSuggestion[] = [];
+    const memberList: LedgerSearchSuggestion[] = [];
+    const categoryCounts = new Map<string, { label: string; count: number }>();
+    const keywordMap = new Map<
+      string,
+      {
+        label: string;
+        subKind: 'store' | 'item';
+        count: number;
+        aliases: Set<string>;
+      }
+    >();
+
+    for (const m of members) {
+      if (m.status === 'pending_approval') continue;
+      const isProxy = Boolean(m.is_proxy);
+      const count = expenses.reduce(
+        (acc, exp) => acc + (expenseInvolvesUser(exp, m.user_id, !isProxy) ? 1 : 0),
+        0
+      );
+      if (m.status === 'revoked' && count === 0) continue;
+      const isSelf = currentUserId === m.user_id;
+      const baseHaystack = normalizeChineseSearchText(
+        `${m.display_name} ${isProxy ? '代購' : '成員'}${isSelf ? ' 我' : ''}`
+      );
+      const item: LedgerSearchSuggestion = {
+        id: `${isProxy ? 'proxy' : 'member'}:${m.user_id}`,
+        kind: isProxy ? 'proxy' : 'member',
+        label: m.display_name,
+        value: m.user_id,
+        searchHaystack: baseHaystack,
+        matchCount: count,
+      };
+      if (isProxy) proxyList.push(item);
+      else memberList.push(item);
+    }
+
+    proxyList.sort((a, b) => b.matchCount - a.matchCount);
+    memberList.sort((a, b) => b.matchCount - a.matchCount);
+
+    for (const exp of expenses) {
+      const cat = exp.category.trim();
+      if (cat) {
+        const key = normalizeChineseSearchText(cat);
+        const prev = categoryCounts.get(key);
+        categoryCounts.set(key, {
+          label: prev?.label ?? cat,
+          count: (prev?.count ?? 0) + 1,
+        });
+      }
+
+      const primaryStore = pickChinesePrimaryLabel(exp.title, exp.merchant);
+      if (primaryStore) {
+        const key = normalizeChineseSearchText(primaryStore);
+        const prev = keywordMap.get(key);
+        const aliases = prev?.aliases ?? new Set<string>();
+        const merchantRaw = (exp.merchant || '').trim();
+        if (merchantRaw && merchantRaw !== primaryStore) {
+          aliases.add(normalizeChineseSearchText(merchantRaw));
+        }
+        const nextLabel =
+          prev && isCleanChineseText(prev.label) ? prev.label : primaryStore;
+        keywordMap.set(key, {
+          label: nextLabel,
+          subKind: 'store',
+          count: (prev?.count ?? 0) + 1,
+          aliases,
+        });
+      }
+
+      if (Array.isArray(exp.items)) {
+        for (const line of exp.items) {
+          const primaryItem = pickChinesePrimaryLabel(
+            line.translatedLabel,
+            line.label
+          );
+          if (!primaryItem) continue;
+          const key = normalizeChineseSearchText(primaryItem);
+          const prev = keywordMap.get(key);
+          const aliases = prev?.aliases ?? new Set<string>();
+          const rawOrig = line.label.trim();
+          if (rawOrig && rawOrig !== primaryItem) {
+            aliases.add(normalizeChineseSearchText(rawOrig));
+          }
+          if (prev) {
+            keywordMap.set(key, {
+              ...prev,
+              label: isCleanChineseText(prev.label) ? prev.label : primaryItem,
+              count: prev.count + 1,
+              aliases,
+            });
+          } else {
+            keywordMap.set(key, {
+              label: primaryItem,
+              subKind: 'item',
+              count: 1,
+              aliases,
+            });
+          }
+        }
+      }
+    }
+
+    const categoryList: LedgerSearchSuggestion[] = Array.from(
+      categoryCounts.entries()
+    )
+      .sort((a, b) => b[1].count - a[1].count)
+      .map(([key, info]) => ({
+        id: `category:${key}`,
+        kind: 'category' as const,
+        label: info.label,
+        value: info.label,
+        searchHaystack: normalizeChineseSearchText(`${info.label} 分類`),
+        matchCount: info.count,
+      }));
+
+    const keywordList: LedgerSearchSuggestion[] = Array.from(
+      keywordMap.entries()
+    )
+      .sort((a, b) => {
+        const aZh = isCleanChineseText(a[1].label) ? 1 : 0;
+        const bZh = isCleanChineseText(b[1].label) ? 1 : 0;
+        if (aZh !== bZh) return bZh - aZh;
+        if (a[1].subKind !== b[1].subKind) {
+          return a[1].subKind === 'store' ? -1 : 1;
+        }
+        return b[1].count - a[1].count;
+      })
+      .map(([key, info]) => ({
+        id: `keyword:${key}`,
+        kind: 'keyword' as const,
+        label: info.label,
+        value: info.label,
+        subKind: info.subKind,
+        searchHaystack: [
+          normalizeChineseSearchText(
+            `${info.label} ${info.subKind === 'store' ? '商店' : '品項'}`
+          ),
+          ...Array.from(info.aliases),
+        ].join(' '),
+        matchCount: info.count,
+      }));
+
+    return {
+      proxyList,
+      memberList,
+      categoryList,
+      keywordList,
+      all: [...proxyList, ...memberList, ...categoryList, ...keywordList],
+    };
+  }, [members, expenses, currentUserId]);
+
+  const ledgerQuickPickSuggestions = useMemo(() => {
+    const picks: LedgerSearchSuggestion[] = [
+      ...ledgerSearchCandidatePools.proxyList
+        .filter((s) => s.matchCount > 0 && !activeLedgerTagIds.has(s.id))
+        .slice(0, 3),
+      ...ledgerSearchCandidatePools.memberList
+        .filter((s) => s.matchCount > 0 && !activeLedgerTagIds.has(s.id))
+        .slice(0, 3),
+      ...ledgerSearchCandidatePools.categoryList
+        .filter((s) => s.matchCount > 0 && !activeLedgerTagIds.has(s.id))
+        .slice(0, 3),
+      ...ledgerSearchCandidatePools.keywordList
+        .filter(
+          (s) =>
+            s.subKind === 'store' &&
+            s.matchCount > 0 &&
+            !activeLedgerTagIds.has(s.id)
+        )
+        .slice(0, 3),
+    ];
+    return picks.slice(0, 10);
+  }, [ledgerSearchCandidatePools, activeLedgerTagIds]);
+
+  const ledgerLiveSuggestions = useMemo(() => {
+    if (!normalizedSearch) return [];
+    const isChineseQuery =
+      HAN_CHAR_RE.test(normalizedSearch) &&
+      !KANA_OR_HANGUL_RE.test(normalizedSearch);
+    const scored: Array<{ candidate: LedgerSearchSuggestion; score: number }> =
+      [];
+
+    for (const candidate of ledgerSearchCandidatePools.all) {
+      if (activeLedgerTagIds.has(candidate.id)) continue;
+      const normLabel = normalizeChineseSearchText(candidate.label);
+      const labelExact = normLabel === normalizedSearch;
+      const labelPrefix = normLabel.startsWith(normalizedSearch);
+      const labelIncludes = normLabel.includes(normalizedSearch);
+      const primaryHaystack = normalizeChineseSearchText(
+        `${candidate.label} ${searchTagKindPrefix(candidate.kind, candidate.subKind)}`
+      );
+      const haystackMatch = isChineseQuery
+        ? primaryHaystack.includes(normalizedSearch)
+        : candidate.searchHaystack.includes(normalizedSearch);
+
+      if (!labelIncludes && !haystackMatch) continue;
+
+      let score = 0;
+      if (isCleanChineseText(candidate.label)) score += 400;
+      else if (HAN_CHAR_RE.test(candidate.label)) score += 200;
+      if (labelExact) score += 300;
+      else if (labelPrefix) score += 200;
+      else if (labelIncludes) score += 120;
+      if (candidate.kind !== 'keyword') score += 40;
+      else if (candidate.subKind === 'store') score += 20;
+      score += Math.min(30, candidate.matchCount);
+
+      scored.push({ candidate, score });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 8).map((entry) => entry.candidate);
+  }, [ledgerSearchCandidatePools, activeLedgerTagIds, normalizedSearch]);
+
+  const ledgerSearchScrollRafRef = useRef<number | null>(null);
+  const ledgerSearchScrollTimerRef = useRef<number | null>(null);
+
+  const clearLedgerSearchScrollTimers = useCallback(() => {
+    if (ledgerSearchScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(ledgerSearchScrollRafRef.current);
+      ledgerSearchScrollRafRef.current = null;
+    }
+    if (ledgerSearchScrollTimerRef.current !== null) {
+      window.clearTimeout(ledgerSearchScrollTimerRef.current);
+      ledgerSearchScrollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!ledgerSearchOpen) {
+      clearLedgerSearchScrollTimers();
+    }
+    return () => clearLedgerSearchScrollTimers();
+  }, [ledgerSearchOpen, clearLedgerSearchScrollTimers]);
+
+  const scrollLedgerSearchIntoView = useCallback(() => {
+    const box = ledgerSearchBoxRef.current;
+    if (!box || typeof window === 'undefined') return;
+    const behavior: ScrollBehavior = prefersReducedMotion() ? 'auto' : 'smooth';
+    if (isCompactNavViewportRef.current) {
+      const scroller = panelScrollRefs.current.expenses;
+      if (!scroller) return;
+      const headerEl = document.querySelector('header.apple-topbar');
+      const headerHeight = headerEl
+        ? Math.ceil(headerEl.getBoundingClientRect().height)
+        : 64;
+      const boxRect = box.getBoundingClientRect();
+      const scrollerRect = scroller.getBoundingClientRect();
+      const topClearance =
+        scrollerRect.top < headerHeight
+          ? headerHeight - scrollerRect.top + 10
+          : 10;
+      const desiredTop =
+        scroller.scrollTop + (boxRect.top - scrollerRect.top) - topClearance;
+      scroller.scrollTo({ top: Math.max(0, desiredTop), behavior });
+      return;
+    }
+    const boxRect = box.getBoundingClientRect();
+    if (boxRect.top < 76 || boxRect.bottom > window.innerHeight - 24) {
+      const desiredY = Math.max(0, window.scrollY + boxRect.top - 84);
+      window.scrollTo({ top: desiredY, behavior });
+    }
+  }, []);
+
+  const scheduleLedgerSearchScroll = useCallback(() => {
+    clearLedgerSearchScrollTimers();
+    ledgerSearchScrollRafRef.current = window.requestAnimationFrame(() => {
+      ledgerSearchScrollRafRef.current = null;
+      scrollLedgerSearchIntoView();
+      ledgerSearchScrollTimerRef.current = window.setTimeout(() => {
+        ledgerSearchScrollTimerRef.current = null;
+        scrollLedgerSearchIntoView();
+      }, 210);
+    });
+  }, [clearLedgerSearchScrollTimers, scrollLedgerSearchIntoView]);
+
+  const addLedgerSearchTag = useCallback((tag: LedgerSearchTag) => {
+    setLedgerSearchTags((prev) =>
+      prev.some((t) => t.id === tag.id) ? prev : [...prev, tag]
+    );
+    setLedgerSearchQuery('');
+    ledgerSearchInputRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  const removeLedgerSearchTag = useCallback((tagId: string) => {
+    setLedgerSearchTags((prev) => prev.filter((t) => t.id !== tagId));
+  }, []);
+
+  const clearLedgerSearch = useCallback(() => {
+    setLedgerSearchTags([]);
+    setLedgerSearchQuery('');
+  }, []);
+
+  const matchesActiveLedgerSearch = useCallback(
+    (exp: ExpenseRecord) => {
+      if (!hasActiveLedgerSearch) return true;
+      for (const tag of ledgerSearchTags) {
+        if (!expenseMatchesTag(exp, tag, memberNameMap, currentUserId)) {
+          return false;
+        }
+      }
+      if (
+        normalizedSearch &&
+        !expenseMatchesQueryText(
+          exp,
+          normalizedSearch,
+          memberNameMap,
+          currentUserId
+        )
+      ) {
+        return false;
+      }
+      return true;
+    },
+    [
+      hasActiveLedgerSearch,
+      ledgerSearchTags,
+      normalizedSearch,
+      memberNameMap,
+      currentUserId,
+    ]
+  );
+
+  const filteredPendingExpenses = useMemo(
+    () =>
+      hasActiveLedgerSearch
+        ? pendingExpenses.filter(matchesActiveLedgerSearch)
+        : pendingExpenses,
+    [pendingExpenses, hasActiveLedgerSearch, matchesActiveLedgerSearch]
+  );
+
+  const filteredRegularExpenses = useMemo(
+    () =>
+      hasActiveLedgerSearch
+        ? regularExpenses.filter(matchesActiveLedgerSearch)
+        : regularExpenses,
+    [regularExpenses, hasActiveLedgerSearch, matchesActiveLedgerSearch]
+  );
+
+  const filteredRegularTotalTwd = useMemo(
+    () =>
+      filteredRegularExpenses.reduce(
+        (sum, exp) => sum + (exp.breakdown?.finalBaseTotalMinor ?? 0),
+        0
+      ) +
+      filteredPendingExpenses.reduce(
+        (sum, exp) => sum + (exp.breakdown?.finalBaseTotalMinor ?? 0),
+        0
+      ),
+    [filteredRegularExpenses, filteredPendingExpenses]
+  );
+
+  const regularExpenseGroups = useMemo(() => {
+    const pinned = filteredRegularExpenses.filter((e) => e.isPinned);
+    const unpinned = filteredRegularExpenses.filter((e) => !e.isPinned);
+    const groups: Array<{
+      key: string;
+      label: string;
+      totalTwd: number;
+      items: ExpenseRecord[];
+    }> = [];
+    if (pinned.length > 0) {
+      groups.push({
+        key: 'pinned',
+        label: '已釘選',
+        totalTwd: pinned.reduce(
+          (sum, e) => sum + (e.breakdown?.finalBaseTotalMinor ?? 0),
+          0
+        ),
+        items: pinned,
+      });
+    }
+
+    const tripStart = activeTrip?.startDate ?? null;
+    const preTripItems: ExpenseRecord[] = [];
+    const dateMap = new Map<
+      string,
+      { key: string; label: string; totalTwd: number; items: ExpenseRecord[] }
+    >();
+    for (const exp of unpinned) {
+      const dateKey = (exp.spentAt || '').slice(0, 10) || '未標日期';
+      const isPre =
+        Boolean(exp.isPreTrip) ||
+        (Boolean(tripStart) &&
+          /^\d{4}-\d{2}-\d{2}$/.test(dateKey) &&
+          dateKey < tripStart!);
+      if (isPre) {
+        preTripItems.push(exp);
+        continue;
+      }
+      const entry = dateMap.get(dateKey) ?? {
+        key: dateKey,
+        label: formatDateGroupLabel(dateKey),
+        totalTwd: 0,
+        items: [],
+      };
+      entry.totalTwd += exp.breakdown?.finalBaseTotalMinor ?? 0;
+      entry.items.push(exp);
+      dateMap.set(dateKey, entry);
+    }
+    const sortedDateGroups = Array.from(dateMap.values()).sort((a, b) =>
+      b.key.localeCompare(a.key)
+    );
+    const result = [...groups, ...sortedDateGroups];
+    if (preTripItems.length > 0) {
+      result.push({
+        key: 'pre-trip',
+        label: '行前準備',
+        totalTwd: preTripItems.reduce(
+          (sum, e) => sum + (e.breakdown?.finalBaseTotalMinor ?? 0),
+          0
+        ),
+        items: preTripItems,
+      });
+    }
+    return result;
+  }, [filteredRegularExpenses, activeTrip?.startDate]);
+  const canEditExpense = (exp: ExpenseRecord): boolean => {
+    const uid = authStatus?.user?.id;
+    if (!uid || !activeTrip) return false;
+    return (
+      exp.createdBy === uid ||
+      exp.paidBy === uid ||
+      activeTrip.role === 'owner' ||
+      activeTrip.role === 'admin'
+    );
+  };
+  const myPaidExpenses = useMemo(() => {
+    const uid = authStatus?.user?.id;
+    if (!uid) return [];
+    return expenses
+      .filter((e) => e.paidBy === uid)
+      .sort((a, b) => (b.spentAt || '').localeCompare(a.spentAt || ''));
+  }, [expenses, authStatus?.user?.id]);
+  const myPaidStats = useMemo(() => {
+    let totalTwd = 0;
+    let cardTwd = 0;
+    let cashTwd = 0;
+    let reconciledCount = 0;
+    let unreconciledCount = 0;
+    let pendingCount = 0;
+    for (const exp of myPaidExpenses) {
+      const twd = exp.breakdown?.finalBaseTotalMinor ?? 0;
+      totalTwd += twd;
+      const isCash = exp.fxFeeBps === 0 && exp.actualFxFeeBaseMinor === null;
+      if (isCash) cashTwd += twd;
+      else cardTwd += twd;
+      if (exp.status === 'pending_split') pendingCount += 1;
+      const isReconciled =
+        exp.currency === 'TWD' || exp.actualBaseBeforeFeeMinor !== null;
+      if (isReconciled) reconciledCount += 1;
+      else unreconciledCount += 1;
+    }
+    return {
+      totalTwd,
+      cardTwd,
+      cashTwd,
+      reconciledCount,
+      unreconciledCount,
+      pendingCount,
+    };
+  }, [myPaidExpenses]);
+  const filteredMyPaidExpenses = useMemo(() => {
+    return myPaidExpenses.filter((exp) => {
+      if (myPaidFilter === 'pending' && exp.status !== 'pending_split') {
+        return false;
+      }
+      if (
+        myPaidFilter === 'unreconciled' &&
+        !(exp.currency !== 'TWD' && exp.actualBaseBeforeFeeMinor === null)
+      ) {
+        return false;
+      }
+      return matchesActiveLedgerSearch(exp);
+    });
+  }, [myPaidExpenses, myPaidFilter, matchesActiveLedgerSearch]);
+
+  const filteredMyPaidTotalTwd = useMemo(
+    () =>
+      filteredMyPaidExpenses.reduce(
+        (sum, exp) => sum + (exp.breakdown?.finalBaseTotalMinor ?? 0),
+        0
+      ),
+    [filteredMyPaidExpenses]
+  );
+
+  const filteredMyPaidGroups = useMemo(() => {
+    const map = new Map<
+      string,
+      { date: string; label: string; totalTwd: number; items: ExpenseRecord[] }
+    >();
+    for (const exp of filteredMyPaidExpenses) {
+      const dateKey = (exp.spentAt || '').slice(0, 10) || '未標日期';
+      const entry = map.get(dateKey) ?? {
+        date: dateKey,
+        label: formatDateGroupLabel(dateKey),
+        totalTwd: 0,
+        items: [],
+      };
+      entry.totalTwd += exp.breakdown?.finalBaseTotalMinor ?? 0;
+      entry.items.push(exp);
+      map.set(dateKey, entry);
+    }
+    return Array.from(map.values()).sort((a, b) => b.date.localeCompare(a.date));
+  }, [filteredMyPaidExpenses]);
   const myBalance = settlement?.balances.find(
     (b) => b.userId === authStatus?.user?.id
   );
-  const pageTitleMap: Record<ActiveTab, string> = {
-    expenses: '旅遊帳本',
-    ai: 'AI 助手',
-    settle: '結算與回顧',
-    family: '設定',
-  };
+  const myActualSpendBase = useMemo(() => {
+    const uid = authStatus?.user?.id;
+    if (!uid) return 0;
+    const groupOwed = myBalance?.totalOwedBase ?? 0;
+    const personalSpend = expenses
+      .filter((e) => e.status === 'personal' && e.createdBy === uid)
+      .reduce((sum, e) => sum + (e.breakdown?.finalBaseTotalMinor ?? 0), 0);
+    return groupOwed + personalSpend;
+  }, [authStatus?.user?.id, myBalance?.totalOwedBase, expenses]);
+  const mobileTabItems: ReadonlyArray<LiquidGlassTabItem<ActiveTab>> = useMemo(
+    () =>
+      NAV_ITEMS.map(({ id, label, Icon }) => ({
+        id,
+        label,
+        icon: <Icon className="h-[18px] w-[18px]" strokeWidth={2.05} />,
+        tourId: `nav-${id}`,
+      })),
+    []
+  );
+  const desktopTabItems: ReadonlyArray<LiquidGlassTabItem<ActiveTab>> = useMemo(
+    () =>
+      NAV_ITEMS.map(({ id, label, Icon }) => ({
+        id,
+        label,
+        icon: <Icon className="h-4 w-4" strokeWidth={2.05} />,
+        tourId: `nav-${id}`,
+      })),
+    []
+  );
+  const handleCopyVersionId = useCallback((fullId: string) => {
+    const text = fullId.trim();
+    if (!text) return;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard
+        .writeText(text)
+        .then(() => setNotice(`已複製版本代碼 ${text.slice(0, 8)}`))
+        .catch(() => setNotice(`目前版本 ${text.slice(0, 8)}`));
+    } else {
+      setNotice(`目前版本 ${text.slice(0, 8)}`);
+    }
+  }, []);
 
-  const navItems: Array<{
-    id: ActiveTab;
-    label: string;
-    Icon: typeof Receipt;
-  }> = [
-    { id: 'expenses', label: '記帳', Icon: Receipt },
-    { id: 'ai', label: 'AI 助手', Icon: Sparkles },
-    { id: 'settle', label: '結算', Icon: Scale },
-    { id: 'family', label: '設定', Icon: Settings },
-  ];
+  const activeRegularMemberCount = useMemo(() => {
+    const active = members.filter((m) => m.status === 'active');
+    const regular = active.filter((m) => !m.is_proxy);
+    return regular.length > 0 ? regular.length : active.length || undefined;
+  }, [members]);
 
-  const isAuthedShell = Boolean(
-    authStatus?.authenticated && authStatus.user && activeTrip
+  const isMaintenanceLocked = Boolean(
+    authStatus?.maintenanceMode && !authStatus.user?.isOwner
   );
 
+  const isAuthedShell = Boolean(
+    authStatus?.authenticated &&
+      authStatus.user &&
+      activeTrip &&
+      !isMaintenanceLocked
+  );
+
+  // Mobile App-Shell Viewport Lock (< md): keeps document non-scrollable on iOS Safari & PWA so
+  // the bottom floating Menu Bar sits at the exact same Y-position across 帳目 / 助手 / 結算 / 設定,
+  // defeats WebKit's standalone black-translucent short-viewport chin bug, and tracks visualViewport while typing.
+  useEffect(() => {
+    const shell = appShellRef.current;
+    const rootEl = document.documentElement;
+    if (!shell || !isAuthedShell || !isCompactNavViewport) {
+      if (shell) {
+        shell.style.height = '';
+        shell.style.top = '';
+      }
+      rootEl.style.removeProperty('--app-shell-h');
+      return;
+    }
+    let lastAppliedHeight = -1;
+    let lastAppliedTop = -1;
+    let lastStandaloneShellH = '';
+    const resolveIosStandaloneFullHeight = (): number => {
+      if (
+        typeof window === 'undefined' ||
+        !clientEnv.isIos ||
+        !clientEnv.isStandalonePwa
+      ) {
+        return 0;
+      }
+      const sw = window.screen?.width ?? 0;
+      const sh = window.screen?.height ?? 0;
+      if (sw <= 0 || sh <= 0) return 0;
+      const isLandscape = window.innerWidth > window.innerHeight;
+      const expectedW = isLandscape ? Math.max(sw, sh) : Math.min(sw, sh);
+      const expectedH = isLandscape ? Math.min(sw, sh) : Math.max(sw, sh);
+      // Only override when running full-width on iPhone/iPod standalone (never iPad Split View / Slide Over)
+      if (Math.abs(window.innerWidth - expectedW) > 8) return 0;
+      return expectedH;
+    };
+    const syncMobileShellViewport = () => {
+      if (typeof window === 'undefined') return;
+      const vv = window.visualViewport;
+      const standaloneFullH = resolveIosStandaloneFullHeight();
+      if (
+        standaloneFullH > 0 &&
+        standaloneFullH > window.innerHeight &&
+        standaloneFullH - window.innerHeight <= 110
+      ) {
+        const nextVar = `${Math.round(standaloneFullH)}px`;
+        if (lastStandaloneShellH !== nextVar) {
+          rootEl.style.setProperty('--app-shell-h', nextVar);
+          lastStandaloneShellH = nextVar;
+        }
+      } else if (lastStandaloneShellH !== '') {
+        rootEl.style.removeProperty('--app-shell-h');
+        lastStandaloneShellH = '';
+      }
+
+      const referenceFullH = Math.max(window.innerHeight, standaloneFullH);
+      if (
+        keyboardOpen &&
+        vv &&
+        vv.height > 120 &&
+        vv.height < referenceFullH - 80
+      ) {
+        const nextHeight = Math.round(vv.height);
+        const nextTop = vv.offsetTop > 0 ? Math.round(vv.offsetTop) : 0;
+        if (
+          lastAppliedHeight < 0 ||
+          Math.abs(nextHeight - lastAppliedHeight) >= 2
+        ) {
+          shell.style.height = `${nextHeight}px`;
+          lastAppliedHeight = nextHeight;
+        }
+        if (
+          lastAppliedTop < 0 ||
+          (nextTop === 0 && lastAppliedTop !== 0) ||
+          Math.abs(nextTop - lastAppliedTop) >= 2
+        ) {
+          shell.style.top = nextTop > 0 ? `${nextTop}px` : '';
+          lastAppliedTop = nextTop;
+        }
+      } else {
+        if (lastAppliedHeight !== -1 || shell.style.height !== '') {
+          shell.style.height = '';
+          lastAppliedHeight = -1;
+        }
+        if (lastAppliedTop !== -1 || shell.style.top !== '') {
+          shell.style.top = '';
+          lastAppliedTop = -1;
+        }
+        if (!keyboardOpen && window.scrollY > 0) {
+          window.scrollTo(0, 0);
+        }
+      }
+    };
+    syncMobileShellViewport();
+    const vv = window.visualViewport;
+    let postKeyboardTimerA: number | null = null;
+    let postKeyboardTimerB: number | null = null;
+    const handleFocusOutRestore = () => {
+      if (postKeyboardTimerA !== null) window.clearTimeout(postKeyboardTimerA);
+      if (postKeyboardTimerB !== null) window.clearTimeout(postKeyboardTimerB);
+      postKeyboardTimerA = window.setTimeout(syncMobileShellViewport, 60);
+      postKeyboardTimerB = window.setTimeout(syncMobileShellViewport, 260);
+    };
+    vv?.addEventListener('resize', syncMobileShellViewport);
+    vv?.addEventListener('scroll', syncMobileShellViewport);
+    window.addEventListener('resize', syncMobileShellViewport);
+    window.addEventListener('orientationchange', syncMobileShellViewport);
+    window.addEventListener('focusout', handleFocusOutRestore);
+    return () => {
+      if (postKeyboardTimerA !== null) window.clearTimeout(postKeyboardTimerA);
+      if (postKeyboardTimerB !== null) window.clearTimeout(postKeyboardTimerB);
+      vv?.removeEventListener('resize', syncMobileShellViewport);
+      vv?.removeEventListener('scroll', syncMobileShellViewport);
+      window.removeEventListener('resize', syncMobileShellViewport);
+      window.removeEventListener('orientationchange', syncMobileShellViewport);
+      window.removeEventListener('focusout', handleFocusOutRestore);
+      shell.style.height = '';
+      shell.style.top = '';
+      rootEl.style.removeProperty('--app-shell-h');
+    };
+  }, [
+    isAuthedShell,
+    isCompactNavViewport,
+    keyboardOpen,
+    clientEnv.isIos,
+    clientEnv.isStandalonePwa,
+  ]);
+
+  // Ensure newly mounted mobile 4-slot track starts aligned to activeTab with zero jump
+  useLayoutEffect(() => {
+    if (!isAuthedShell || !isCompactNavViewport) return;
+    const track = tabTrackRef.current;
+    if (!track || tabStageModeRef.current !== 'idle') return;
+    const idx = Math.max(
+      0,
+      NAV_ITEMS.findIndex((item) => item.id === activeTabRef.current)
+    );
+    track.style.transition = 'none';
+    track.style.transform = `translate3d(${-idx * 100}%, 0, 0)`;
+  }, [isAuthedShell, isCompactNavViewport]);
+
+  // Quietly warm lazy tab & modal JS chunks during idle time after initial shell paint
+  const chunksPrefetchedRef = useRef(false);
+  useEffect(() => {
+    if (!isAuthedShell || chunksPrefetchedRef.current) return;
+
+    const warmChunks = () => {
+      if (chunksPrefetchedRef.current) return;
+      chunksPrefetchedRef.current = true;
+      void Promise.allSettled([
+        loadExpenseDetailModal(),
+        loadExpenseModal(),
+        loadTranslateTab(),
+        loadSettleTab(),
+        loadFamilyTab(),
+        loadPersonalSettingsModal(),
+        loadPriceCalcModal(),
+        loadReceiptCaptureModal(),
+      ]);
+    };
+
+    const win = window as Window & {
+      requestIdleCallback?: (
+        cb: () => void,
+        opts?: { timeout: number }
+      ) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(warmChunks, { timeout: 1500 });
+      return () => {
+        win.cancelIdleCallback?.(idleId);
+      };
+    }
+
+    const timerId = window.setTimeout(warmChunks, 600);
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [isAuthedShell]);
+
+  const [dismissingModalKey, setDismissingModalKey] = useState<string | null>(
+    null
+  );
+
+  const activeModalIds = [
+    expenseModalOpen && 'expense',
+    detailExpense && 'detail',
+    priceCalcOpen && 'calc',
+    receiptCaptureOpen && 'receipt',
+    batchDrafts && batchDrafts.length > 0 && !expenseModalOpen && 'batch',
+    quickTextOpen && 'quick',
+    personalSettingsOpen && 'settings',
+    avatarPickerMode !== null && `avatar:${avatarPickerMode}`,
+    createTripOpen && 'create',
+    joinRoomOpen && 'join',
+    profileMenuOpen && isMobileViewport && 'profile',
+    pendingDeleteExpense !== null && 'delete',
+  ].filter(Boolean) as string[];
+
+  const activeModalKey = activeModalIds.join('|');
+  const anyModalOpen = activeModalIds.length > 0;
+  const hideMobileTabBar =
+    (anyModalOpen && dismissingModalKey !== activeModalKey) || keyboardOpen;
+
+  useEffect(() => {
+    setDismissingModalKey(null);
+  }, [activeModalKey]);
+
+  useEffect(() => {
+    if (!keyboardOpen) return;
+    if (!isElementActiveTextInput(document.activeElement)) {
+      clearKeyboardBlurTimer();
+      focusedInputRef.current = null;
+      setKeyboardOpen(false);
+    }
+  }, [
+    activeTab,
+    ledgerSearchOpen,
+    activeModalKey,
+    keyboardOpen,
+    clearKeyboardBlurTimer,
+  ]);
+
+  const handleModalDismissStart = useCallback(() => {
+    if (activeModalIds.length === 1) {
+      setDismissingModalKey(activeModalKey);
+    }
+  }, [activeModalIds.length, activeModalKey]);
+
+  const isRecoveryDedicatedStep = Boolean(
+    recoveryCodesOnce &&
+      authStatus?.authenticated &&
+      !activeTrip &&
+      !isMaintenanceLocked
+  );
+
+  const hasTopAuthedBanner = Boolean(
+    isAuthedShell &&
+      (clientEnv.inAppBrowser ||
+        bgReceiptParse ||
+        recoveryCodesOnce ||
+        (authStatus?.maintenanceMode && authStatus.user?.isOwner) ||
+        (inviteToken && authStatus?.authenticated && !pendingApprovalWait) ||
+        pendingRoomJoin ||
+        (activeTrip && saveJobs.some((j) => j.tripId === activeTrip.id)))
+  );
+
+  const isDesktopAiViewportLocked = Boolean(
+    isAuthedShell &&
+      !isCompactNavViewport &&
+      activeTab === 'ai' &&
+      tabStage.mode === 'idle'
+  );
+  const isMobileAiChatView = activeTab === 'ai' && aiSubMode === 'chat';
+
   return (
-    <div
-      className="min-h-[100dvh] md:flex"
-      style={{ color: 'var(--ink)' }}
-    >
-      {/* iPad & Mac Persistent Left Sidebar (Hidden on iPhone) */}
-      {isAuthedShell && activeTrip && authStatus?.user && (
-        <aside
-          className="hidden md:flex md:w-56 lg:w-64 xl:w-72 shrink-0 flex-col justify-between sticky top-0 h-[100dvh] p-4 xl:p-5"
-          style={{
-            background: 'var(--card)',
-            borderRight: '1px solid var(--border)',
-          }}
-        >
-          <div className="space-y-6">
-            <div className="px-2 pt-2 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <p
-                  className="truncate text-xs font-semibold uppercase tracking-wider"
-                  style={{ color: 'var(--muted)' }}
-                >
-                  {activeTrip.defaultForeignCurrency} ·{' '}
-                  {activeTrip.targetLanguage === 'ko'
-                    ? '韓國'
-                    : activeTrip.targetLanguage === 'ja'
-                      ? '日本'
-                      : '旅遊'}
-                </p>
-                {authStatus.user.isOwner && (
-                  <button
-                    type="button"
-                    title="建立新帳本"
-                    aria-label="建立新帳本"
-                    onClick={() => setCreateTripOpen(true)}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition"
-                    style={{
-                      background: 'var(--brand-soft)',
-                      color: 'var(--brand)',
-                    }}
-                  >
-                    <FolderPlus className="h-3.5 w-3.5" />
-                    新帳本
-                  </button>
-                )}
-              </div>
-              {trips.length > 1 ? (
-                <select
-                  value={activeTrip.id}
-                  onChange={(e) => setActiveTripId(e.target.value)}
-                  className="w-full rounded-xl px-2.5 py-2 text-sm font-bold tracking-tight focus:outline-none"
-                  style={{
-                    background: 'var(--subtle)',
-                    color: 'var(--ink)',
-                  }}
-                >
-                  {trips.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <h1 className="truncate text-lg font-bold tracking-tight">
-                  {activeTrip.name}
-                </h1>
-              )}
-            </div>
-
-            <nav className="space-y-1">
-              {navItems.map(({ id, label, Icon }) => {
-                const active = activeTab === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    data-tour={`nav-${id}`}
-                    onClick={() => setActiveTab(id)}
-                    className="flex w-full items-center gap-3 rounded-2xl px-3.5 py-2.5 text-sm font-semibold transition"
-                    style={
-                      active
-                        ? {
-                            background: 'var(--brand-soft)',
-                            color: 'var(--brand)',
-                          }
-                        : { color: 'var(--muted)' }
-                    }
-                  >
-                    <Icon className="h-5 w-5 shrink-0" />
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
-
-          <div
-            className="space-y-2 border-t pt-4"
-            style={{ borderColor: 'var(--border)' }}
-          >
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={toggleElderFont}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold transition"
-                style={
-                  elderFont
-                    ? { background: 'var(--brand)', color: '#ffffff' }
-                    : { background: 'var(--subtle)', color: 'var(--ink)' }
-                }
-              >
-                <Type className="h-3.5 w-3.5" />
-                {elderFont ? '大字中' : '放大字'}
-              </button>
-              <button
-                type="button"
-                onClick={startTourReplay}
-                title="新手導覽"
-                aria-label="新手導覽"
-                className="inline-flex h-9 w-9 items-center justify-center rounded-xl transition"
-                style={{ background: 'var(--subtle)', color: 'var(--ink)' }}
-              >
-                <HelpCircle className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={toggleTheme}
-                aria-label="切換淺深色"
-                className="inline-flex h-9 w-9 items-center justify-center rounded-xl transition"
-                style={{ background: 'var(--subtle)', color: 'var(--ink)' }}
-              >
-                {theme === 'dark' ? (
-                  <Sun className="h-4 w-4" />
-                ) : (
-                  <Moon className="h-4 w-4" />
-                )}
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between px-2 pt-1 text-xs">
-              <button
-                type="button"
-                onClick={() => setAvatarPickerMode('self')}
-                title="更換我的專屬頭像"
-                className="flex items-center gap-2 min-w-0 rounded-xl py-1 pr-2 transition hover:opacity-80"
-              >
-                <MemberAvatar
-                  name={authStatus.user.displayName}
-                  avatar={authStatus.user.avatar}
-                  userId={authStatus.user.id}
-                  size="sm"
-                />
-                <span className="truncate font-semibold">
-                  {authStatus.user.displayName}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="inline-flex items-center gap-1 font-medium"
-                style={{ color: 'var(--muted)' }}
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                登出
-              </button>
-            </div>
-          </div>
-        </aside>
-      )}
-
-      {/* Main Fluid Content Area (iPhone -> iPad -> MacBook -> 27" Desktop) */}
+    <MotionConfig reducedMotion="user">
       <div
-        className={`safe-main-pad flex-1 min-w-0 min-h-[100dvh] flex flex-col ${
+        ref={appShellRef}
+        data-app-shell={isAuthedShell ? 'true' : undefined}
+        data-nav-layout={
           isAuthedShell
-            ? 'mx-auto w-full max-w-lg md:max-w-none lg:max-w-6xl xl:max-w-7xl 2xl:max-w-[1440px]'
-            : 'mx-auto w-full max-w-lg justify-center py-6 md:py-10'
-        }`}
+            ? isCompactNavViewport
+              ? 'compact'
+              : 'desktop'
+            : undefined
+        }
+        className={
+          isAuthedShell
+            ? isCompactNavViewport
+              ? 'fixed inset-0 flex flex-col overflow-hidden overscroll-none'
+              : `static flex flex-col ${
+                  isDesktopAiViewportLocked
+                    ? 'h-[100dvh] max-h-[100dvh] overflow-hidden overscroll-none'
+                    : 'min-h-[100dvh] overflow-visible overscroll-auto'
+                }`
+            : 'min-h-[100dvh] flex flex-col'
+        }
+        style={{ color: 'var(--ink)', backgroundColor: 'var(--bg)' }}
       >
-        <div
-          className={`px-5 pt-5 md:px-8 md:pt-7 xl:px-10 2xl:px-12 flex flex-col gap-5 ${
-            isAuthedShell ? 'flex-1 min-h-0' : ''
-          }`}
-        >
-          {/* LINE / In-App Browser Guard */}
-          {clientEnv.inAppBrowser && (
+        {/* Clean Single-Row Translucent Frosted Top Navigation Bar (overlays mobile/tablet scroll containers so hero colors bloom softly underneath) */}
+        {isAuthedShell && activeTrip && authStatus?.user && (
+          <header
+            className={`apple-topbar z-40 ${
+              isCompactNavViewport
+                ? 'absolute inset-x-0 top-0'
+                : 'sticky top-0 shrink-0'
+            }`}
+          >
             <div
-              className="flex items-start gap-3 rounded-2xl p-4 text-sm"
-              style={{
-                background: 'var(--warn-soft)',
-                color: 'var(--warn)',
-                border: '1px solid var(--border)',
-              }}
-            >
-              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
-              <div>
-                <p className="font-semibold">
-                  偵測到 {clientEnv.inAppBrowser} 內建瀏覽器
-                </p>
-                <p className="mt-1 text-xs leading-relaxed">
-                  內建瀏覽器會阻擋 Passkey 與相機權限，請點角落選單改用 Safari 開啟。
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* Header: Full controls on iPhone & Auth Gate; clean page title on iPad/Mac */}
-          <header className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <p
-                className={`truncate text-xs font-medium ${
-                  isAuthedShell ? 'md:hidden' : ''
-                }`}
-                style={{ color: 'var(--muted)' }}
-              >
-                {activeTrip
-                  ? `${activeTrip.name} · ${activeTrip.defaultForeignCurrency}`
-                  : 'Family Trip · Passkey Only'}
-              </p>
-              <h1 className="mt-0.5 text-2xl font-bold tracking-tight md:text-3xl">
-                {authStatus?.authenticated
-                  ? pageTitleMap[activeTab]
-                  : '家族旅遊助手'}
-              </h1>
-            </div>
-
-            <div
-              className={`flex items-center gap-2 ${
-                isAuthedShell ? 'md:hidden' : ''
+              className={`mx-auto flex max-w-6xl items-center justify-between gap-2.5 px-4 sm:px-6 md:px-8 ${
+                isCompactNavViewport ? 'h-14' : 'h-[58px]'
               }`}
             >
-              <button
-                type="button"
-                onClick={toggleElderFont}
-                className="inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs font-semibold transition"
-                style={
-                  elderFont
-                    ? { background: 'var(--brand)', color: '#ffffff' }
-                    : {
-                        background: 'var(--card)',
-                        border: '1px solid var(--border)',
-                        color: 'var(--ink)',
-                      }
-                }
-              >
-                <Type className="h-3.5 w-3.5" />
-                {elderFont ? '大字中' : '放大'}
-              </button>
-
-              <button
-                type="button"
-                onClick={startTourReplay}
-                title="新手導覽"
-                aria-label="新手導覽"
-                className="inline-flex h-9 w-9 items-center justify-center rounded-xl transition"
-                style={{ background: 'var(--subtle)', color: 'var(--ink)' }}
-              >
-                <HelpCircle className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={toggleTheme}
-                aria-label="切換淺深色"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-full transition"
-                style={{
-                  background: 'var(--card)',
-                  border: '1px solid var(--border)',
-                  color: 'var(--ink)',
-                }}
-              >
-                {theme === 'dark' ? (
-                  <Sun className="h-4 w-4" />
+              {/* Left: Geometric Gold & Silver Kairos Logo + Dual-Row Brand & Trip Switcher */}
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                <KairosLogo
+                  theme={theme}
+                  className="h-[34px] w-[34px] rounded-[9.5px]"
+                />
+                {trips.length > 1 ? (
+                  <div className="relative flex min-h-[44px] min-w-0 max-w-full flex-col justify-center rounded-xl pr-1 transition focus-within:ring-2 focus-within:ring-[var(--brand)]">
+                    <span
+                      className="truncate text-[11px] font-semibold tracking-[0.03em] leading-none"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      Kairos
+                    </span>
+                    <span className="mt-0.5 flex min-w-0 items-center gap-1">
+                      <span
+                        className="min-w-0 truncate text-[14px] font-bold tracking-tight leading-tight md:text-[15px]"
+                        style={{ color: 'var(--ink)' }}
+                      >
+                        {activeTrip.name}
+                      </span>
+                      <ChevronDown
+                        className="h-3.5 w-3.5 shrink-0"
+                        style={{ color: 'var(--muted)' }}
+                      />
+                    </span>
+                    <select
+                      aria-label="切換行程帳本"
+                      value={activeTrip.id}
+                      onChange={(e) => setActiveTripId(e.target.value)}
+                      className="absolute inset-0 h-full w-full cursor-pointer appearance-none opacity-0"
+                    >
+                      {trips.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 ) : (
-                  <Moon className="h-4 w-4" />
+                  <div className="flex min-w-0 flex-col justify-center">
+                    <span
+                      className="truncate text-[11px] font-semibold tracking-[0.03em] leading-none"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      Kairos
+                    </span>
+                    <span
+                      className="mt-0.5 min-w-0 truncate text-[14px] font-bold tracking-tight leading-tight md:text-[15px]"
+                      style={{ color: 'var(--ink)' }}
+                    >
+                      {activeTrip.name}
+                    </span>
+                  </div>
                 )}
-              </button>
+              </div>
 
-              {authStatus?.authenticated && (
-                <button
-                  type="button"
-                  onClick={handleLogout}
-                  aria-label="登出"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-full"
-                  style={{
-                    background: 'var(--card)',
-                    border: '1px solid var(--border)',
-                    color: 'var(--muted)',
-                  }}
-                >
-                  <LogOut className="h-4 w-4" />
-                </button>
+              {/* Center (Desktop >= 1024px fine pointer): Unified Liquid Glass Tab Bar with 120Hz Draggable Oval Lens */}
+              {!isCompactNavViewport && (
+                <div className="w-[360px] lg:w-[396px] shrink-0">
+                  <LiquidGlassTabBar
+                    variant="inline"
+                    items={desktopTabItems}
+                    activeId={activeTab}
+                    onSelect={handleTabSelect}
+                    onScrubStart={handleTabScrubStart}
+                    onScrubProgress={handleTabScrubProgress}
+                    onScrubEnd={handleTabScrubEnd}
+                    ariaLabel="主要導覽"
+                  />
+                </div>
               )}
+
+              {/* Right: + 記一筆 (34px pill, 44px hit area) + Avatar Menu Button (32px matching logo inside 44×44px hit target) */}
+              <div
+                className={`flex shrink-0 items-center gap-1.5 ${
+                  !isCompactNavViewport ? 'flex-1 justify-end' : ''
+                }`}
+              >
+                <motion.button
+                  type="button"
+                  whileTap={TAP_SPRING}
+                  data-tour="quick-add"
+                  onClick={() => {
+                    setEditingExpense(null);
+                    setPrefillDraft(null);
+                    setExpenseModalInitialSection(undefined);
+                    setExpenseModalInitialDetent(undefined);
+                    setExpenseEditFromHandoff(false);
+                    setExpenseModalOpen(true);
+                  }}
+                  className="btn-soft-brand relative inline-flex h-[34px] items-center gap-1 rounded-full px-3 text-xs font-semibold transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>記一筆</span>
+                </motion.button>
+
+                <div ref={profileMenuRef} className="relative">
+                  <motion.button
+                    type="button"
+                    whileTap={TAP_SPRING}
+                    data-tour="profile-menu"
+                    aria-label="個人與帳本選單"
+                    aria-expanded={profileMenuOpen}
+                    onClick={() => setProfileMenuOpen((v) => !v)}
+                    className="flex h-11 w-11 -mr-1.5 items-center justify-center rounded-full transition hover:opacity-90 cursor-pointer"
+                  >
+                    <MemberAvatar
+                      name={authStatus.user.displayName}
+                      avatar={authStatus.user.avatar}
+                      userId={authStatus.user.id}
+                      size="md"
+                      className="h-8 w-8"
+                    />
+                  </motion.button>
+
+                  {/* Desktop Concise Popover (>= sm) */}
+                  <AnimatePresence>
+                    {profileMenuOpen && !isMobileViewport && (
+                      <motion.div
+                        initial={{ opacity: 0, y: -6, scale: 0.96 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={{ opacity: 0, y: -6, scale: 0.96 }}
+                        transition={APPLE_SPRING}
+                        className="apple-popover absolute right-0 mt-2 w-64 origin-top-right rounded-2xl p-2 z-50 divide-y divide-[var(--border)]"
+                      >
+                        <div className="flex items-center gap-3 px-3 py-2.5">
+                          <MemberAvatar
+                            name={authStatus.user.displayName}
+                            avatar={authStatus.user.avatar}
+                            userId={authStatus.user.id}
+                            size="md"
+                          />
+                          <div className="min-w-0 space-y-1">
+                            <p className="truncate text-sm font-bold">
+                              {authStatus.user.displayName}
+                            </p>
+                            <span
+                              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                              style={
+                                authStatus.user.isOwner
+                                  ? {
+                                      background: 'var(--brand-soft)',
+                                      color: 'var(--brand-text)',
+                                    }
+                                  : {
+                                      background: 'var(--subtle)',
+                                      color: 'var(--muted)',
+                                    }
+                              }
+                            >
+                              {authStatus.user.isOwner && (
+                                <Crown className="h-3 w-3" />
+                              )}
+                              {authStatus.user.isOwner
+                                ? '系統管理員'
+                                : activeTrip.role === 'owner'
+                                  ? '帳本建立者'
+                                  : '一般成員'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="space-y-0.5 py-1.5 text-sm font-medium">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProfileMenuOpen(false);
+                              openPersonalSettings(null);
+                            }}
+                            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                          >
+                            <Settings
+                              className="h-[18px] w-[18px] shrink-0"
+                              style={{ color: 'var(--brand-text)' }}
+                            />
+                            <span>個人設定</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProfileMenuOpen(false);
+                              setCreateTripOpen(true);
+                            }}
+                            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                          >
+                            <SquarePlus
+                              className="h-[18px] w-[18px] shrink-0"
+                              style={{ color: 'var(--brand-text)' }}
+                            />
+                            <span>建立新帳本</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProfileMenuOpen(false);
+                              setJoinRoomOpen(true);
+                            }}
+                            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                          >
+                            <QrCode
+                              className="h-[18px] w-[18px] shrink-0"
+                              style={{ color: 'var(--brand-text)' }}
+                            />
+                            <span>加入帳本</span>
+                          </button>
+
+                          <div className="px-2 py-1.5">
+                            <div
+                              role="radiogroup"
+                              aria-label="外觀模式"
+                              className="grid grid-cols-3 gap-1 rounded-xl p-1"
+                              style={{ background: 'var(--subtle)' }}
+                            >
+                              {(
+                                [
+                                  { id: 'system', label: '系統', Icon: Monitor },
+                                  { id: 'light', label: '淺色', Icon: Sun },
+                                  { id: 'dark', label: '深色', Icon: Moon },
+                                ] as const
+                              ).map(({ id, label, Icon }) => {
+                                const active = themeMode === id;
+                                return (
+                                  <button
+                                    key={id}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={active}
+                                    onClick={() => setThemeMode(id)}
+                                    className="inline-flex min-h-[34px] items-center justify-center gap-1 rounded-lg text-[11px] font-semibold transition cursor-pointer"
+                                    style={
+                                      active
+                                        ? {
+                                            background: 'var(--card)',
+                                            color: 'var(--ink)',
+                                          }
+                                        : { color: 'var(--muted)' }
+                                    }
+                                  >
+                                    <Icon className="h-3 w-3 shrink-0" />
+                                    <span>{label}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={toggleElderFont}
+                            className="flex min-h-[44px] w-full items-center justify-between rounded-xl px-3 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-3">
+                              <Type
+                                className="h-[18px] w-[18px] shrink-0"
+                                style={{ color: 'var(--muted)' }}
+                              />
+                              <span>文字加大模式</span>
+                            </span>
+                            <span
+                              className="text-xs font-semibold"
+                              style={{
+                                color: elderFont
+                                  ? 'var(--brand-text)'
+                                  : 'var(--muted)',
+                              }}
+                            >
+                              {elderFont ? '開啟' : '關閉'}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProfileMenuOpen(false);
+                              startTourReplay();
+                            }}
+                            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                          >
+                            <HelpCircle
+                              className="h-[18px] w-[18px] shrink-0"
+                              style={{ color: 'var(--muted)' }}
+                            />
+                            <span>新手導覽</span>
+                          </button>
+                        </div>
+
+                        <div className="pt-1.5 text-sm font-medium">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProfileMenuOpen(false);
+                              void handleLogout();
+                            }}
+                            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                            style={{ color: 'var(--danger)' }}
+                          >
+                            <LogOut className="h-[18px] w-[18px] shrink-0" />
+                            <span>登出</span>
+                          </button>
+                          <div
+                            className="mt-1 flex items-center justify-between gap-2 px-3 py-1 text-[11px] tabular-nums"
+                            style={{ color: 'var(--muted)' }}
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleCopyVersionId(
+                                  authStatus?.workerVersionId || APP_BUILD_ID
+                                )
+                              }
+                              className="inline-flex items-center gap-1 font-mono transition hover:opacity-80 cursor-pointer"
+                              aria-label="複製版本代碼"
+                            >
+                              <span>
+                                版本 {formatShortVersionId(authStatus?.workerVersionId)} · 建置 {APP_BUILD_ID}
+                              </span>
+                              <Copy className="h-3 w-3 opacity-70" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => window.location.reload()}
+                              className="inline-flex items-center gap-1 font-semibold transition hover:opacity-80 cursor-pointer"
+                              style={{ color: 'var(--brand-text, var(--brand))' }}
+                            >
+                              <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                              <span>重載</span>
+                            </button>
+                          </div>
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+              </div>
             </div>
           </header>
+        )}
 
-        {/* Floating Auto-Dismiss Notice Toast (No Layout Shift, Auto-Closes in 3s) */}
-        {notice && (
-          <div className="pointer-events-none fixed inset-x-4 top-4 z-50 flex justify-center md:inset-x-auto md:right-6 md:top-6">
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              className="pointer-events-auto flex max-w-md items-center gap-2.5 rounded-2xl px-4 py-3 text-left text-sm font-medium shadow-xl backdrop-blur-md transition hover:opacity-90"
-              style={{
-                background: 'var(--card)',
-                color: 'var(--ink)',
-                border: '1px solid var(--brand)',
-              }}
+        {/* Mobile & Tablet Bottom Floating Liquid Glass Tab Bar — Anchored to appShellRef with ZERO vertical transform shift */}
+        {isAuthedShell &&
+          isCompactNavViewport &&
+          activeTrip &&
+          authStatus?.user && (
+          <div
+            aria-hidden={hideMobileTabBar}
+            inert={hideMobileTabBar}
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-30"
+            style={{
+              visibility: keyboardOpen ? 'hidden' : 'visible',
+              opacity: hideMobileTabBar ? 0 : 1,
+              transition:
+                prefersReducedMotion() || keyboardOpen
+                  ? 'none'
+                  : hideMobileTabBar
+                    ? 'opacity 140ms cubic-bezier(0.32, 0.72, 0, 1)'
+                    : 'opacity 200ms cubic-bezier(0.32, 0.72, 0, 1)',
+            }}
+          >
+            {/* Progressive scroll-edge fade above the menu bar + solid floor below so no severed content ever peeks underneath */}
+            <div
+              aria-hidden="true"
+              className="mobile-tabbar-floor"
+            />
+            <div
+              aria-hidden="true"
+              data-active={isMobileAiChatView ? 'false' : 'true'}
+              className="mobile-tabbar-scroll-fade"
+            />
+
+            {/* Floating Liquid Glass Pill anchored cleanly near the bottom safe area */}
+            <div
+              className={`relative z-10 px-3 sm:px-6 pt-1 pb-[var(--mobile-tabbar-bottom)] ${
+                hideMobileTabBar ? 'pointer-events-none' : 'pointer-events-auto'
+              }`}
+              onClick={(e) => e.stopPropagation()}
             >
-              <span className="leading-snug">{notice}</span>
-              <X
-                className="h-4 w-4 shrink-0"
-                style={{ color: 'var(--muted)' }}
+              <LiquidGlassTabBar
+                items={mobileTabItems}
+                activeId={activeTab}
+                onSelect={handleTabSelect}
+                onScrubStart={handleTabScrubStart}
+                onScrubProgress={handleTabScrubProgress}
+                onScrubEnd={handleTabScrubEnd}
+                ariaLabel="行動裝置主要導覽"
+                disabled={hideMobileTabBar}
+                className="mx-auto max-w-md"
               />
-            </button>
+            </div>
           </div>
         )}
 
-        {/* Sleek, Effortless Backup Recovery Keys Card (1-Tap Copy or .txt Download, Collapsible Grid) */}
+        {/* Main Fluid Content Area (Mobile & Tablet use independent per-tab scroll containers inside fixed app shell; Desktop locks viewport on AI tab & keeps native document flow elsewhere) */}
+        <div
+          className={`flex-1 min-h-0 min-w-0 flex flex-col ${
+            isAuthedShell
+              ? `mx-auto w-full max-w-6xl ${
+                  !isCompactNavViewport
+                    ? isDesktopAiViewportLocked
+                      ? 'pb-4'
+                      : 'pb-6'
+                    : ''
+                }`
+              : 'mx-auto w-full max-w-lg justify-center py-6 md:py-10'
+          }`}
+        >
+          <div
+            className={`px-4 sm:px-6 md:px-8 ${
+              !isCompactNavViewport
+                ? isDesktopAiViewportLocked
+                  ? 'pt-3.5 lg:pt-5'
+                  : 'pt-5'
+                : ''
+            } flex flex-col ${
+              isAuthedShell
+                ? `flex-1 min-h-0 ${
+                    isCompactNavViewport ? 'gap-3' : 'gap-5'
+                  } ${
+                    isCompactNavViewport && hasTopAuthedBanner
+                      ? 'pt-[calc(env(safe-area-inset-top)+3.5rem)]'
+                      : ''
+                  }`
+                : 'pt-3 gap-4 md:gap-6'
+            }`}
+          >
+            {/* LINE / In-App Browser Guard */}
+            {clientEnv.inAppBrowser && (
+              <div
+                className="first:mt-3 md:first:mt-0 shrink-0 flex items-start gap-3 rounded-2xl p-4 text-sm"
+                style={{
+                  background: 'var(--warn-soft)',
+                  color: 'var(--warn)',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+                <div>
+                  <p className="font-semibold">
+                    偵測到 {clientEnv.inAppBrowser} 內建瀏覽器
+                  </p>
+                  <p className="mt-1 text-xs leading-relaxed">
+                    內建瀏覽器會阻擋 Passkey 與相機權限，請點角落選單改用 Safari 開啟。
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Auth Gate Header (Only shown before login / 0-trip) */}
+            {!isAuthedShell && (
+              <header className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-3">
+                  <KairosLogo
+                    theme={theme}
+                    className="h-11 w-11 rounded-[13px]"
+                  />
+                  <div className="min-w-0">
+                    <h1 className="text-2xl font-bold tracking-tight md:text-3xl leading-tight">
+                      Kairos 旅遊助手
+                    </h1>
+                    <p
+                      className="mt-0.5 truncate text-xs font-medium"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      旅遊記帳、分帳與隨行翻譯
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={cycleThemeMode}
+                  title={
+                    themeMode === 'system'
+                      ? '外觀：跟隨系統 · 點擊切換淺色'
+                      : themeMode === 'light'
+                        ? '外觀：淺色模式 · 點擊切換深色'
+                        : '外觀：深色模式 · 點擊跟隨系統'
+                  }
+                  aria-label={
+                    themeMode === 'system'
+                      ? '目前外觀跟隨系統，點擊切換為淺色模式'
+                      : themeMode === 'light'
+                        ? '目前為淺色模式，點擊切換為深色模式'
+                        : '目前為深色模式，點擊改為跟隨系統'
+                  }
+                  className="relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                  style={{
+                    background: 'var(--card)',
+                    border: '1px solid var(--border)',
+                    color: 'var(--ink)',
+                  }}
+                >
+                  {themeMode === 'system' ? (
+                    <Monitor className="h-4 w-4" />
+                  ) : themeMode === 'dark' ? (
+                    <Moon className="h-4 w-4" />
+                  ) : (
+                    <Sun className="h-4 w-4" />
+                  )}
+                </button>
+              </header>
+            )}
+
+          {/* Persistent Non-Blocking Background Receipt AI Parse Pill */}
+          <AnimatePresence>
+            {isAuthedShell && bgReceiptParse && (
+              <motion.div
+                initial={{ opacity: 0, y: -8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.2, ease: APPLE_EASE }}
+                className="first:mt-3 md:first:mt-0 shrink-0 w-full"
+              >
+                {bgReceiptParse.status === 'parsing' ? (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="flex items-center justify-between gap-3 rounded-2xl px-4 py-2.5 text-xs font-semibold shadow-xs"
+                    style={{
+                      background: 'var(--card)',
+                      border: '1px solid var(--border)',
+                      color: 'var(--ink)',
+                    }}
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-2">
+                      <Loader2
+                        className="h-4 w-4 shrink-0 animate-spin"
+                        style={{ color: 'var(--brand-text)' }}
+                      />
+                      <span className="truncate">
+                        收據 AI 辨識中
+                        {bgReceiptParse.photoCount > 1
+                          ? ` · 共 ${bgReceiptParse.photoCount} 張`
+                          : ''}
+                        …
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        bgReceiptJobIdRef.current += 1;
+                        setBgReceiptParse(null);
+                      }}
+                      className="relative inline-flex h-8 shrink-0 items-center rounded-xl px-3 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                      style={{
+                        background: 'var(--subtle)',
+                        color: 'var(--muted)',
+                      }}
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : bgReceiptParse.status === 'ready' ? (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="btn-soft-brand flex items-center gap-2 rounded-2xl p-1.5 pl-3.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ready = bgReceiptParse;
+                        setBgReceiptParse(null);
+                        openParsedDrafts(ready.drafts, ready.label);
+                      }}
+                      className="flex min-h-[40px] flex-1 items-center justify-between gap-2 text-left text-xs font-semibold cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <CheckCircle2 className="h-4 w-4 shrink-0" />
+                        <span>
+                          辨識完成 · 查看 {bgReceiptParse.drafts.length} 筆草稿
+                          {bgReceiptParse.hasMismatch ? ' · 請核對差額' : ''}
+                        </span>
+                      </span>
+                      <ChevronRight className="h-4 w-4 shrink-0" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="關閉草稿通知"
+                      onClick={() => setBgReceiptParse(null)}
+                      className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full opacity-75 transition hover:opacity-100 cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                      style={{ background: 'var(--card)' }}
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    role="alert"
+                    className="flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2 text-xs font-medium"
+                    style={{
+                      background: 'var(--danger-soft)',
+                      color: 'var(--danger)',
+                      border: '1px solid var(--border)',
+                    }}
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-2">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      <span className="truncate">{bgReceiptParse.message}</span>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="關閉辨識錯誤"
+                      onClick={() => setBgReceiptParse(null)}
+                      className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+        {/* Dedicated Backup Recovery Keys Step (1-Tap Copy or .txt Download, Shown Before 0-Trip Choice) */}
         {recoveryCodesOnce && (
           <section
-            className="rounded-3xl overflow-hidden shadow-sm"
+            className="first:mt-3 md:first:mt-0 shrink-0 rounded-3xl overflow-hidden shadow-sm"
             style={{
               background: 'var(--card)',
               border: '1px solid var(--border)',
             }}
           >
-            <div className="p-5 space-y-4">
+            <div className="p-4 sm:p-5">
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
                   <div
                     className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl"
                     style={{
                       background: 'var(--brand-soft)',
-                      color: 'var(--brand)',
+                      color: 'var(--brand-text)',
                     }}
                   >
                     <KeyRound className="h-5 w-5" />
                   </div>
                   <div>
-                    <h2 className="text-sm font-bold">換機備用鑰匙已就緒</h2>
-                    <p className="mt-0.5 text-xs" style={{ color: 'var(--muted)' }}>
-                      平常只需 Face ID / Touch ID · 僅未來換新手機時備用一次
+                    <h2 className="text-base font-bold">換機備用鑰匙已就緒</h2>
+                    <p
+                      className="mt-0.5 text-xs leading-relaxed"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      平常只需生物辨識 / Passkey · 僅未來換新手機時備用一次
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRecoveryCodesOnce(null);
-                    setRecoveryExpanded(false);
-                    setRecoveryCopied(false);
-                  }}
-                  aria-label="收起備用鑰匙"
-                  className="rounded-full p-1.5"
-                  style={{ background: 'var(--subtle)', color: 'var(--muted)' }}
-                >
-                  <X className="h-4 w-4" />
-                </button>
+                {!isRecoveryDedicatedStep && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecoveryCodesOnce(null);
+                      setRecoveryExpanded(false);
+                      setRecoveryCopied(false);
+                    }}
+                    aria-label="收起備用鑰匙"
+                    className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                    style={{ background: 'var(--subtle)', color: 'var(--muted)' }}
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="mt-3.5 grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
                   onClick={() => {
                     const text = [
-                      '家族旅遊助手 · 管理員換機備用鑰匙',
+                      'Kairos 旅遊助手 · 管理員換機備用鑰匙',
                       ...recoveryCodesOnce.map((c, idx) => `${idx + 1}. ${c}`),
                     ].join('\n');
                     void navigator.clipboard.writeText(text);
                     setRecoveryCopied(true);
                     setNotice('已複製全部 8 組備用鑰匙，貼進密碼或備忘錄即可');
                   }}
-                  className="inline-flex h-11 items-center justify-center gap-1.5 rounded-2xl text-xs font-semibold text-white transition"
-                  style={{ background: 'var(--brand)' }}
+                  className="btn-soft-brand inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-2xl text-xs font-semibold transition cursor-pointer"
                 >
                   {recoveryCopied ? (
                     <Check className="h-4 w-4" />
@@ -1600,27 +5265,31 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => downloadRecoveryCodesFile(recoveryCodesOnce)}
-                  className="inline-flex h-11 items-center justify-center gap-1.5 rounded-2xl text-xs font-semibold transition"
+                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-2xl text-xs font-semibold transition cursor-pointer"
                   style={{
                     background: 'var(--subtle)',
                     color: 'var(--ink)',
                     border: '1px solid var(--border)',
                   }}
                 >
-                  <Download className="h-4 w-4" style={{ color: 'var(--brand)' }} />
+                  <Download
+                    className="h-4 w-4"
+                    style={{ color: 'var(--brand-text)' }}
+                  />
                   下載備份檔
                 </button>
               </div>
 
-              <div className="flex items-center justify-between pt-0.5 text-xs">
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <button
                   type="button"
+                  aria-expanded={recoveryExpanded}
                   onClick={() => setRecoveryExpanded((v) => !v)}
-                  className="inline-flex items-center gap-1 font-medium"
+                  className="relative inline-flex h-8 items-center gap-1.5 rounded-xl px-2 font-medium cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
                   style={{ color: 'var(--muted)' }}
                 >
                   <ChevronDown
-                    className={`h-3.5 w-3.5 transition ${
+                    className={`h-4 w-4 transition ${
                       recoveryExpanded ? 'rotate-180' : ''
                     }`}
                   />
@@ -1633,39 +5302,52 @@ export default function App() {
                     setRecoveryExpanded(false);
                     setRecoveryCopied(false);
                   }}
-                  className="font-semibold"
-                  style={{ color: 'var(--brand)' }}
+                  className="relative inline-flex h-8 items-center rounded-xl px-3 font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                  style={{ color: 'var(--brand-text)' }}
                 >
-                  存好了，完成
+                  {isRecoveryDedicatedStep ? '已保存，繼續建立帳本 →' : '存好了，完成'}
                 </button>
               </div>
 
-              {recoveryExpanded && (
-                <div className="grid grid-cols-2 gap-2 pt-1 font-mono text-[11px] sm:grid-cols-4">
-                  {recoveryCodesOnce.map((code, idx) => (
-                    <button
-                      key={code}
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(code);
-                        setNotice(`已複製第 ${idx + 1} 組備用鑰匙`);
-                      }}
-                      className="rounded-xl px-2.5 py-2 text-center font-semibold tracking-wider transition hover:opacity-80"
-                      style={{
-                        background: 'var(--subtle)',
-                        color: 'var(--ink)',
-                      }}
-                    >
-                      {code}
-                    </button>
-                  ))}
-                </div>
-              )}
+              <AnimatePresence initial={false}>
+                {recoveryExpanded && (
+                  <motion.div
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: 'auto', opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{
+                      duration: prefersReducedMotion() ? 0.01 : 0.18,
+                      ease: APPLE_EASE,
+                    }}
+                    className="overflow-hidden"
+                  >
+                    <div className="grid grid-cols-2 gap-2 pt-3 font-mono text-xs sm:grid-cols-4">
+                      {recoveryCodesOnce.map((code, idx) => (
+                        <button
+                          key={code}
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(code);
+                            setNotice(`已複製第 ${idx + 1} 組備用鑰匙`);
+                          }}
+                          className="min-h-[40px] rounded-xl px-2.5 py-2 text-center font-semibold tracking-wider transition hover:opacity-80 cursor-pointer"
+                          style={{
+                            background: 'var(--subtle)',
+                            color: 'var(--ink)',
+                          }}
+                        >
+                          {code}
+                        </button>
+                      ))}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
           </section>
         )}
 
-        {/* Initial Loading or Network Error Guard (Never Render a Blank Black Screen!) */}
+        {/* Initial Loading or Network Error Guard (Calm Minimal Boot Spinner) */}
         {!authStatus && !inviteToken && !pendingApprovalWait && (
           <section
             className="rounded-3xl p-8 text-center space-y-4"
@@ -1683,45 +5365,350 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void refreshAuthAndTrips()}
-                  className="rounded-2xl px-5 py-2.5 text-xs font-semibold text-white"
-                  style={{ background: 'var(--brand)' }}
+                  className="btn-soft-brand inline-flex min-h-[44px] items-center justify-center rounded-2xl px-5 text-xs font-semibold transition cursor-pointer"
                 >
                   重新連線
                 </button>
               </>
             ) : (
-              <div className="flex justify-center py-2">
-                <AiThinkingIndicator steps={['載入家族帳本中']} />
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex flex-col items-center justify-center gap-3 py-4"
+              >
+                <Loader2
+                  className="h-6 w-6 animate-spin motion-reduce:animate-none"
+                  style={{ color: 'var(--brand-text)' }}
+                />
+                <p className="text-sm font-medium" style={{ color: 'var(--muted)' }}>
+                  載入旅遊帳本中…
+                </p>
               </div>
             )}
           </section>
         )}
 
-        {/* Authenticated but waiting for activeTrip sync */}
-        {authStatus?.authenticated && authStatus.user && !activeTrip && (
+        {/* Owner Maintenance Mode Active Banner */}
+        {authStatus?.maintenanceMode && authStatus.user?.isOwner && (
+          <div
+            className="first:mt-3 md:first:mt-0 shrink-0 flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 text-xs"
+            style={{
+              background: 'var(--warn-soft)',
+              color: 'var(--warn)',
+              border: '1px solid var(--border)',
+            }}
+          >
+            <span className="inline-flex items-center gap-2 font-semibold">
+              <Wrench className="h-4 w-4 shrink-0" />
+              系統目前處於維護模式，一般成員暫停使用
+            </span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleToggleMaintenance(false)}
+              className="btn-soft-brand relative inline-flex h-8 shrink-0 items-center rounded-xl px-3.5 font-semibold transition disabled:opacity-50 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+            >
+              恢復營運
+            </button>
+          </div>
+        )}
+
+        {/* Maintenance Mode Lockout Screen for Non-Owners */}
+        {isMaintenanceLocked && (
+          <motion.section
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.24, ease: APPLE_EASE }}
+          >
+            <ServicePausedCard
+              kind="maintenance"
+              actionLabel="重新整理"
+              onAction={() => void refreshAuthAndTrips()}
+              secondaryLabel={!authStatus?.authenticated ? '管理員登入' : '登出'}
+              onSecondaryAction={() => {
+                if (!authStatus?.authenticated) {
+                  if (!busy && clientEnv.supportsWebAuthn) void handleLogin();
+                } else {
+                  void handleLogout();
+                }
+              }}
+            />
+          </motion.section>
+        )}
+
+        {/* Authenticated user opened an invite link directly */}
+        {!isMaintenanceLocked && inviteToken && authStatus?.authenticated && !pendingApprovalWait && (
           <section
-            className="rounded-3xl p-8 text-center space-y-4"
+            className="first:mt-3 md:first:mt-0 shrink-0 rounded-3xl p-5 space-y-4"
             style={{
               background: 'var(--card)',
               border: '1px solid var(--border)',
             }}
           >
-            <div className="flex justify-center">
-              <AiThinkingIndicator steps={['同步行程資料中']} />
+            <div className="flex items-center gap-2">
+              <QrCode
+                className="h-5 w-5"
+                style={{ color: 'var(--brand-text)' }}
+              />
+              <h2 className="text-base font-bold">加入帳本確認</h2>
             </div>
-            <button
-              type="button"
-              onClick={() => void refreshAuthAndTrips()}
-              className="rounded-xl px-4 py-2 text-xs font-semibold"
-              style={{ background: 'var(--subtle)', color: 'var(--ink)' }}
-            >
-              重新整理
-            </button>
+            {!invitePreview ? (
+              <p className="text-sm" style={{ color: 'var(--muted)' }}>
+                驗證帳本邀請碼中…
+              </p>
+            ) : !invitePreview.valid ? (
+              <p className="text-sm" style={{ color: 'var(--danger)' }}>
+                {invitePreview.error || '邀請 QR Code 已失效'}
+              </p>
+            ) : (
+              <p className="text-sm" style={{ color: 'var(--muted)' }}>
+                是否以目前帳號{' '}
+                <strong style={{ color: 'var(--ink)' }}>
+                  {authStatus.user?.displayName}
+                </strong>{' '}
+                加入「
+                <strong style={{ color: 'var(--ink)' }}>
+                  {invitePreview.tripName}
+                </strong>
+                」？
+              </p>
+            )}
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  window.history.replaceState({}, '', '/');
+                  setInviteToken(null);
+                  setInvitePreview(null);
+                }}
+                className="min-h-[44px] flex-1 rounded-2xl text-xs font-semibold cursor-pointer"
+                style={{ background: 'var(--subtle)', color: 'var(--ink)' }}
+              >
+                取消
+              </button>
+              {invitePreview?.valid && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleJoinRoomByToken(inviteToken)}
+                  className="btn-soft-brand min-h-[44px] flex-1 rounded-2xl text-xs font-semibold transition disabled:opacity-50 cursor-pointer"
+                >
+                  {busy ? '加入中…' : '確認加入帳本'}
+                </button>
+              )}
+            </div>
           </section>
         )}
 
-        {/* Waiting For Owner Approval Gate (Auto-redirects to Home the instant Owner clicks Approve!) */}
-        {pendingApprovalWait && !authStatus?.authenticated && (
+        {/* Authenticated with 0 trips: choose Join Ledger or Create Ledger (Shown after Recovery Step) */}
+        {!isMaintenanceLocked &&
+          !isRecoveryDedicatedStep &&
+          authStatus?.authenticated &&
+          authStatus.user &&
+          !activeTrip && (
+            tripsLoaded && trips.length === 0 ? (
+              <motion.section
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.24, ease: APPLE_EASE }}
+                className="rounded-3xl p-6 space-y-5"
+                style={{
+                  background: 'var(--card)',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span
+                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                    style={
+                      authStatus.user.isOwner
+                        ? {
+                            background: 'var(--brand-soft)',
+                            color: 'var(--brand-text)',
+                          }
+                        : {
+                            background: 'var(--subtle)',
+                            color: 'var(--muted)',
+                          }
+                    }
+                  >
+                    {authStatus.user.isOwner && (
+                      <Crown className="h-3 w-3" />
+                    )}
+                    {authStatus.user.isOwner ? '系統管理員' : '一般成員'}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(pendingRoomJoin || zeroTripMode === 'create') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (pendingRoomJoin) setPendingRoomJoin(null);
+                          else setZeroTripMode('choose');
+                        }}
+                        className="relative inline-flex h-8 items-center rounded-full px-3 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        返回
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => openPersonalSettings(null)}
+                      className="relative inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                      style={{ background: 'var(--subtle)', color: 'var(--ink)' }}
+                    >
+                      <Settings
+                        className="h-3.5 w-3.5"
+                        style={{ color: 'var(--brand-text)' }}
+                      />
+                      個人設定
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleLogout()}
+                      className="relative inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                      style={{
+                        background: 'var(--danger-soft)',
+                        color: 'var(--danger)',
+                      }}
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      登出
+                    </button>
+                  </div>
+                </div>
+
+                {pendingRoomJoin ? (
+                  <div className="space-y-3 py-3 text-center">
+                    <div className="flex justify-center">
+                      <Loader2
+                        className="h-6 w-6 animate-spin motion-reduce:animate-none"
+                        style={{ color: 'var(--brand-text)' }}
+                      />
+                    </div>
+                    <h2 className="text-xl font-bold tracking-tight">
+                      等待管理員核准
+                    </h2>
+                    <p
+                      className="text-sm font-medium"
+                      style={{ color: 'var(--ink)' }}
+                    >
+                      正在等待「{pendingRoomJoin.tripName}」核准…
+                    </p>
+                    <p className="text-xs" style={{ color: 'var(--muted)' }}>
+                      管理員點選核准後，畫面會自動跳轉進帳本。
+                    </p>
+                  </div>
+                ) : zeroTripMode === 'choose' ? (
+                  <div className="space-y-4">
+                    <h2 className="text-xl font-bold tracking-tight">
+                      {authStatus.user.displayName}，選擇開始方式
+                    </h2>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <motion.button
+                        type="button"
+                        whileTap={TAP_SPRING}
+                        onClick={() => setJoinRoomOpen(true)}
+                        className="flex min-h-[88px] flex-col items-start gap-2 rounded-2xl p-4 text-left transition cursor-pointer"
+                        style={{
+                          background: 'var(--subtle)',
+                          border: '1px solid var(--border)',
+                        }}
+                      >
+                        <QrCode
+                          className="h-5 w-5"
+                          style={{ color: 'var(--brand-text)' }}
+                        />
+                        <div>
+                          <p className="text-sm font-bold">加入帳本</p>
+                          <p
+                            className="mt-0.5 text-xs"
+                            style={{ color: 'var(--muted)' }}
+                          >
+                            掃描同行者的 QR Code
+                          </p>
+                        </div>
+                      </motion.button>
+
+                      <motion.button
+                        type="button"
+                        whileTap={TAP_SPRING}
+                        onClick={() => setZeroTripMode('create')}
+                        className="btn-soft-brand flex min-h-[88px] flex-col items-start gap-2 rounded-2xl p-4 text-left transition cursor-pointer"
+                      >
+                        <SquarePlus className="h-5 w-5" />
+                        <div>
+                          <p className="text-sm font-bold">建立帳本</p>
+                          <p className="mt-0.5 text-xs opacity-80">
+                            開啟新的旅遊帳本
+                          </p>
+                        </div>
+                      </motion.button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <h2 className="text-xl font-bold tracking-tight">建立帳本</h2>
+                    <TripSetupFields
+                      values={initTripSetup}
+                      onChange={setInitTripSetup}
+                      nameLabel="帳本名稱"
+                      namePlaceholder={`例如 ${new Date().getFullYear()} 日本自由行`}
+                      onSubmit={() => void handleCreateFirstTrip()}
+                      submitLabel="建立帳本"
+                      submitting={creatingFirstTrip}
+                    />
+                  </div>
+                )}
+              </motion.section>
+            ) : (
+              <section
+                className="rounded-3xl p-8 text-center space-y-4"
+                style={{
+                  background: 'var(--card)',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex flex-col items-center gap-3 py-2"
+                >
+                  <Loader2
+                    className="h-6 w-6 animate-spin motion-reduce:animate-none"
+                    style={{ color: 'var(--brand-text)' }}
+                  />
+                  <p className="text-sm font-medium" style={{ color: 'var(--muted)' }}>
+                    同步行程資料中…
+                  </p>
+                </div>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void refreshAuthAndTrips()}
+                    className="inline-flex min-h-[44px] items-center rounded-2xl px-4 text-xs font-semibold cursor-pointer"
+                    style={{ background: 'var(--subtle)', color: 'var(--ink)' }}
+                  >
+                    重新整理
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    className="inline-flex min-h-[44px] items-center rounded-2xl px-4 text-xs font-semibold transition cursor-pointer"
+                    style={{
+                      background: 'var(--danger-soft)',
+                      color: 'var(--danger)',
+                    }}
+                  >
+                    登出
+                  </button>
+                </div>
+              </section>
+            )
+          )}
+
+        {/* Waiting For Owner Approval Gate (Calm Spinner, Auto-redirects on Approval) */}
+        {!isMaintenanceLocked && pendingApprovalWait && !authStatus?.authenticated && (
           <section
             className="rounded-3xl p-6 space-y-4 text-center"
             style={{
@@ -1729,16 +5716,23 @@ export default function App() {
               border: '1px solid var(--border)',
             }}
           >
-            <div className="mx-auto max-w-sm space-y-3">
-              <AiThinkingIndicator
-                steps={[
-                  `${pendingApprovalWait.displayName} 的 Passkey 已完成綁定`,
-                  '等待管理員按下「核准」中…',
-                  '核准後會自動跳轉進入帳本主畫面…',
-                ]}
-              />
+            <div className="mx-auto max-w-sm space-y-3.5">
+              <div className="flex justify-center">
+                <Loader2
+                  className="h-7 w-7 animate-spin motion-reduce:animate-none"
+                  style={{ color: 'var(--brand-text)' }}
+                />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-base font-bold">
+                  {pendingApprovalWait.displayName} 的 Passkey 已綁定完成
+                </h2>
+                <p className="text-xs font-medium" style={{ color: 'var(--ink)' }}>
+                  正在等待管理員點選「核准」，核准後會自動跳轉進帳本…
+                </p>
+              </div>
               <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
-                請保持此畫面開啟，或等管理員核准後直接點下方以 Face ID / Touch ID 登入。
+                請保持此畫面開啟，或等管理員核准後直接點下方以生物辨識 / Passkey 登入。
               </p>
               <button
                 type="button"
@@ -1747,8 +5741,7 @@ export default function App() {
                   setPendingApprovalWait(null);
                   void handleLogin();
                 }}
-                className="w-full rounded-xl py-3 text-sm font-semibold text-white disabled:opacity-50"
-                style={{ background: 'var(--brand)' }}
+                className="btn-soft-brand min-h-[48px] w-full rounded-2xl text-sm font-semibold transition disabled:opacity-50 cursor-pointer"
               >
                 管理員已核准 · 立即 Passkey 登入
               </button>
@@ -1757,7 +5750,7 @@ export default function App() {
         )}
 
         {/* Invite Redemption Gate */}
-        {inviteToken && !pendingApprovalWait && !authStatus?.authenticated && (
+        {!isMaintenanceLocked && inviteToken && !pendingApprovalWait && !authStatus?.authenticated && (
           <section
             className="rounded-3xl p-5 space-y-4"
             style={{
@@ -1766,8 +5759,15 @@ export default function App() {
             }}
           >
             <div className="flex items-center gap-2">
-              <KeyRound className="h-5 w-5" style={{ color: 'var(--brand)' }} />
-              <h2 className="text-lg font-bold">限時行程邀請</h2>
+              <KeyRound
+                className="h-5 w-5"
+                style={{ color: 'var(--brand-text)' }}
+              />
+              <h2 className="text-lg font-bold">
+                {invitePreview?.purpose === 'rebind_passkey'
+                  ? '綁定新裝置'
+                  : '限時行程邀請'}
+              </h2>
             </div>
             {!invitePreview ? (
               <p className="text-sm" style={{ color: 'var(--muted)' }}>
@@ -1777,6 +5777,69 @@ export default function App() {
               <p className="text-sm" style={{ color: 'var(--danger)' }}>
                 {invitePreview.error || '邀請連結已失效'}
               </p>
+            ) : invitePreview.purpose === 'rebind_passkey' ? (
+              (() => {
+                const sameEcosystem =
+                  clientEnv.platform !== 'other' &&
+                  Boolean(
+                    invitePreview.existingPlatforms?.includes(
+                      clientEnv.platform
+                    )
+                  );
+                return (
+                  <div className="space-y-3">
+                    <p
+                      className="text-xs leading-relaxed"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      {sameEcosystem
+                        ? '偵測到此裝置與原裝置同屬同一系統，若登入同一個 Apple ID 或 Google 帳號，通行密鑰通常已自動同步，建議直接登入。'
+                        : '偵測到跨裝置系統，例如 iPhone 與 Android，需要為這台裝置建立一把新的通行密鑰。'}
+                    </p>
+                    {sameEcosystem ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleLogin}
+                          className="btn-soft-brand min-h-[48px] w-full rounded-2xl text-sm font-semibold transition disabled:opacity-50 cursor-pointer"
+                        >
+                          以現有 Passkey 直接登入
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleRedeemInvite}
+                          className="min-h-[44px] w-full rounded-xl py-2 text-center text-xs font-medium disabled:opacity-50 cursor-pointer"
+                          style={{ color: 'var(--muted)' }}
+                        >
+                          不同帳號或尚未同步？改建立新通行密鑰
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleRedeemInvite}
+                          className="btn-soft-brand min-h-[48px] w-full rounded-2xl text-sm font-semibold transition disabled:opacity-50 cursor-pointer"
+                        >
+                          綁定新裝置 Passkey
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleLogin}
+                          className="min-h-[44px] w-full rounded-xl py-2 text-center text-xs font-medium disabled:opacity-50 cursor-pointer"
+                          style={{ color: 'var(--muted)' }}
+                        >
+                          此裝置已有同步的 Passkey？直接登入
+                        </button>
+                      </>
+                    )}
+                  </div>
+                );
+              })()
             ) : (
               <div className="space-y-3">
                 <p className="text-sm" style={{ color: 'var(--muted)' }}>
@@ -1785,302 +5848,845 @@ export default function App() {
                     {invitePreview.tripName}
                   </strong>
                 </p>
-                {invitePreview.purpose === 'join_trip' && (
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setAvatarPickerMode('invite')}
-                      title="選擇我的專屬頭像"
-                      className="relative shrink-0 rounded-full"
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    aria-label="選擇專屬頭像"
+                    onClick={() => setAvatarPickerMode('invite')}
+                    title="選擇我的專屬頭像"
+                    className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full cursor-pointer"
+                  >
+                    <MemberAvatar
+                      name={inviteDisplayName || '你'}
+                      avatar={inviteAvatar}
+                      size="lg"
+                    />
+                    <span
+                      className="absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full shadow-sm"
+                      style={{
+                        background: 'var(--card)',
+                        border: '1px solid var(--border)',
+                        color: 'var(--brand-text)',
+                      }}
                     >
-                      <MemberAvatar
-                        name={inviteDisplayName || '我'}
-                        avatar={inviteAvatar}
-                        size="lg"
-                      />
-                      <span
-                        className="absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full shadow-sm"
-                        style={{
-                          background: 'var(--card)',
-                          border: '1px solid var(--border)',
-                          color: 'var(--brand)',
-                        }}
-                      >
-                        <Camera className="h-2.5 w-2.5" />
-                      </span>
-                    </button>
-                    <label className="block flex-1">
-                      <span
-                        className="text-xs font-medium"
-                        style={{ color: 'var(--muted)' }}
-                      >
-                        你在行程中的稱呼 · 點左側選頭像
-                      </span>
-                      <input
-                        type="text"
-                        value={inviteDisplayName}
-                        onChange={(e) => setInviteDisplayName(e.target.value)}
-                        placeholder="例如 爸爸、媽媽、妹妹"
-                        className="mt-1 w-full rounded-xl px-3.5 py-2.5 text-base"
-                        style={{
-                          background: 'var(--subtle)',
-                          color: 'var(--ink)',
-                        }}
-                      />
-                    </label>
-                  </div>
-                )}
+                      <Camera className="h-2.5 w-2.5" />
+                    </span>
+                  </button>
+                  <label htmlFor="invite-display-name" className="block flex-1">
+                    <span
+                      className="text-xs font-medium"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      你在行程中的稱呼 · 點左側選頭像
+                    </span>
+                    <input
+                      id="invite-display-name"
+                      type="text"
+                      value={inviteDisplayName}
+                      onChange={(e) => setInviteDisplayName(e.target.value)}
+                      placeholder="例如 爸爸、媽媽、妹妹"
+                      className="mt-1 min-h-[44px] w-full rounded-xl px-3.5 py-2.5 text-base focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand)]"
+                      style={{
+                        background: 'var(--subtle)',
+                        color: 'var(--ink)',
+                      }}
+                    />
+                  </label>
+                </div>
                 <button
                   type="button"
                   disabled={busy}
                   onClick={handleRedeemInvite}
-                  className="w-full rounded-xl py-3 text-sm font-semibold text-white disabled:opacity-50"
-                  style={{ background: 'var(--brand)' }}
+                  className="btn-soft-brand min-h-[48px] w-full rounded-2xl text-sm font-semibold transition disabled:opacity-50 cursor-pointer"
                 >
-                  {invitePreview.purpose === 'rebind_passkey'
-                    ? '綁定新裝置 Passkey'
-                    : '以 Passkey 加入行程'}
+                  以 Passkey 加入行程
                 </button>
               </div>
             )}
           </section>
         )}
 
-        {/* Owner Single-Init Gate */}
-        {authStatus && !authStatus.initialized && !inviteToken && !pendingApprovalWait && (
-          <section
-            className="rounded-3xl p-5 space-y-4"
+        {/* Owner Step 1: Minimal Profile & Passkey Setup */}
+        {!isMaintenanceLocked && authStatus && !authStatus.initialized && !inviteToken && !pendingApprovalWait && (
+          <motion.section
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.24, ease: APPLE_EASE }}
+            className="rounded-3xl p-6 space-y-5"
             style={{
               background: 'var(--card)',
               border: '1px solid var(--border)',
             }}
           >
-            <div className="flex items-center gap-2">
-              <Shield className="h-5 w-5" style={{ color: 'var(--brand)' }} />
-              <h2 className="text-lg font-bold">首次啟用 · 設定第一本帳本</h2>
-            </div>
-            <p
-              className="text-xs leading-relaxed"
-              style={{ color: 'var(--muted)' }}
-            >
-              先設定好你的稱呼與這趟帳本的幣別、匯率、手續費與分類，綁定 Passkey 後立即進入主畫面。完成後將永久關閉公開初始化入口。
-            </p>
-            <div className="space-y-4">
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => setAvatarPickerMode('owner_init')}
-                  title="選擇專屬頭像"
-                  className="relative shrink-0 rounded-full"
-                >
-                  <MemberAvatar
-                    name={ownerName || '我'}
-                    avatar={ownerAvatar}
-                    size="lg"
-                  />
-                  <span
-                    className="absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full shadow-sm"
-                    style={{
-                      background: 'var(--card)',
-                      border: '1px solid var(--border)',
-                      color: 'var(--brand)',
-                    }}
-                  >
-                    <Camera className="h-2.5 w-2.5" />
-                  </span>
-                </button>
-                <label className="block flex-1">
-                  <span
-                    className="text-xs font-medium"
-                    style={{ color: 'var(--muted)' }}
-                  >
-                    你的顯示名稱 · 點左側可選專屬頭像
-                  </span>
-                  <input
-                    type="text"
-                    value={ownerName}
-                    onChange={(e) => setOwnerName(e.target.value)}
-                    placeholder="例如 我、弟弟、爸爸"
-                    className="mt-1.5 w-full rounded-xl px-3.5 py-2.5 text-sm font-medium focus:outline-none"
-                    style={{ background: 'var(--subtle)', color: 'var(--ink)' }}
-                  />
-                </label>
-              </div>
-
-              <div
-                className="border-t pt-4"
-                style={{ borderColor: 'var(--border)' }}
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+                style={{
+                  background: 'var(--brand-soft)',
+                  color: 'var(--brand-text)',
+                }}
               >
-                <TripSetupFields
-                  values={initTripSetup}
-                  onChange={setInitTripSetup}
-                  nameLabel="第一本帳本名稱"
-                  namePlaceholder="例如 2027 日本家族旅"
+                <Crown className="h-3 w-3" />
+                系統管理員
+              </span>
+              <span
+                className="text-[11px] font-semibold"
+                style={{ color: 'var(--muted)' }}
+              >
+                1 / 2
+              </span>
+            </div>
+
+            <h2 className="text-center text-xl font-bold tracking-tight">
+              設定稱呼與 Passkey
+            </h2>
+
+            <div className="flex flex-col items-center gap-4 py-1">
+              <motion.button
+                type="button"
+                whileTap={TAP_SPRING}
+                aria-label="選擇專屬頭像"
+                onClick={() => setAvatarPickerMode('owner_init')}
+                title="選擇頭像"
+                className="relative flex h-14 w-14 items-center justify-center rounded-full cursor-pointer"
+              >
+                <MemberAvatar
+                  name={ownerName || '你'}
+                  avatar={ownerAvatar}
+                  size="lg"
+                />
+                <span
+                  className="absolute bottom-0 right-0 flex h-6 w-6 items-center justify-center rounded-full shadow-sm"
+                  style={{
+                    background: 'var(--card)',
+                    border: '1px solid var(--border)',
+                    color: 'var(--brand-text)',
+                  }}
+                >
+                  <Camera className="h-3 w-3" />
+                </span>
+              </motion.button>
+
+              <div className="w-full">
+                <label htmlFor="owner-init-name" className="sr-only">
+                  你的稱呼
+                </label>
+                <input
+                  id="owner-init-name"
+                  type="text"
+                  value={ownerName}
+                  onChange={(e) => setOwnerName(e.target.value)}
+                  placeholder="輸入你的稱呼"
+                  autoFocus
+                  className="min-h-[48px] w-full rounded-2xl px-4 py-3 text-center text-base font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand)]"
+                  style={{ background: 'var(--subtle)', color: 'var(--ink)' }}
                 />
               </div>
-
-              <button
-                type="button"
-                disabled={busy || !clientEnv.supportsWebAuthn}
-                onClick={handleOwnerInit}
-                className="h-12 w-full rounded-2xl text-sm font-semibold text-white disabled:opacity-50"
-                style={{ background: 'var(--brand)' }}
-              >
-                完成設定並綁定 Passkey 進入
-              </button>
             </div>
-          </section>
+
+            <motion.button
+              type="button"
+              whileTap={TAP_SPRING}
+              disabled={busy || !ownerName.trim() || !clientEnv.supportsWebAuthn}
+              onClick={handleOwnerInit}
+              className="btn-soft-brand min-h-[48px] w-full rounded-2xl text-sm font-semibold transition disabled:opacity-40 cursor-pointer"
+            >
+              {busy ? '設定中…' : '設定 Passkey'}
+            </motion.button>
+          </motion.section>
         )}
 
-        {/* Private Login Gate */}
-        {authStatus?.initialized &&
+        {/* Clean Login / Register Gate */}
+        {!isMaintenanceLocked &&
+          authStatus?.initialized &&
           !authStatus.authenticated &&
           !inviteToken &&
           !pendingApprovalWait && (
             <section
-              className="rounded-3xl p-6 space-y-4"
+              className="rounded-3xl p-6 space-y-5"
               style={{
                 background: 'var(--card)',
                 border: '1px solid var(--border)',
               }}
             >
-              <div className="flex items-center gap-2">
-                <Lock className="h-5 w-5" style={{ color: 'var(--brand)' }} />
-                <h2 className="text-lg font-bold">私人家族登入</h2>
-              </div>
-              <p
-                className="text-xs leading-relaxed"
-                style={{ color: 'var(--muted)' }}
+              <div
+                role="tablist"
+                aria-label="登入或註冊"
+                className="grid grid-cols-2 gap-1 rounded-2xl p-[3px] text-xs font-semibold"
+                style={{ background: 'var(--subtle)' }}
               >
-                無公開註冊頁，僅限受邀家人以 Face ID / Touch ID 登入。登入一次即可於旅程期間保持連線。
-              </p>
-              <button
-                type="button"
-                disabled={busy || !clientEnv.supportsWebAuthn}
-                onClick={handleLogin}
-                className="w-full rounded-xl py-3.5 text-sm font-semibold text-white disabled:opacity-50"
-                style={{ background: 'var(--brand)' }}
-              >
-                使用 Face ID / Touch ID 登入
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowRecoveryForm((v) => !v)}
-                className="w-full text-center text-xs underline"
-                style={{ color: 'var(--muted)' }}
-              >
-                換新手機？使用離線復原碼重新綁定
-              </button>
-
-              {showRecoveryForm && (
-                <div
-                  className="space-y-2.5 rounded-2xl p-3.5"
-                  style={{ background: 'var(--subtle)' }}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={authGateTab === 'login'}
+                  onClick={() => setAuthGateTab('login')}
+                  className="relative h-9 rounded-xl transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1 before:inset-x-0"
+                  style={{
+                    color:
+                      authGateTab === 'login' ? 'var(--ink)' : 'var(--muted)',
+                  }}
                 >
-                  <input
-                    type="text"
-                    value={recoveryInput}
-                    onChange={(e) => setRecoveryInput(e.target.value)}
-                    placeholder="輸入 16 碼復原碼"
-                    className="w-full rounded-xl px-3 py-2.5 font-mono text-sm uppercase"
-                    style={{
-                      background: 'var(--card)',
-                      color: 'var(--ink)',
-                      border: '1px solid var(--border)',
-                    }}
-                  />
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={handleRecoveryRedeem}
-                    className="w-full rounded-xl py-2.5 text-xs font-semibold text-white"
-                    style={{ background: 'var(--brand)' }}
-                  >
-                    驗證復原碼並綁定新裝置
-                  </button>
-                </div>
-              )}
-            </section>
-          )}
+                  {authGateTab === 'login' && (
+                    <motion.span
+                      layoutId="auth-gate-pill"
+                      transition={RAIL_SPRING}
+                      className="absolute inset-0 rounded-xl shadow-xs"
+                      style={{ background: 'var(--card)' }}
+                    />
+                  )}
+                  <span className="relative z-10">登入</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={authGateTab === 'register'}
+                  onClick={() => setAuthGateTab('register')}
+                  className="relative h-9 rounded-xl transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1 before:inset-x-0"
+                  style={{
+                    color:
+                      authGateTab === 'register'
+                        ? 'var(--ink)'
+                        : 'var(--muted)',
+                  }}
+                >
+                  {authGateTab === 'register' && (
+                    <motion.span
+                      layoutId="auth-gate-pill"
+                      transition={RAIL_SPRING}
+                      className="absolute inset-0 rounded-xl shadow-xs"
+                      style={{ background: 'var(--card)' }}
+                    />
+                  )}
+                  <span className="relative z-10">註冊</span>
+                </button>
+              </div>
 
-        {/* Authenticated 4-Tab Workspace */}
-        {authStatus?.authenticated && authStatus.user && activeTrip && (
-          <>
-            {activeTab === 'expenses' && (
-              <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 xl:gap-7 lg:items-start">
-                {/* Left Column on iPad/Mac/Desktop: Hero + Quick Actions + Pending */}
-                <div className="space-y-5 lg:col-span-5 xl:col-span-4 lg:sticky lg:top-7">
-                  {/* Modern Cobalt Hero Balance Card */}
-                  <section
-                    data-tour="hero-card"
-                    className="rounded-3xl p-5 text-white shadow-lg space-y-4"
-                    style={{
-                      background:
-                        'linear-gradient(135deg, var(--hero-from), var(--hero-to))',
+              <AnimatePresence mode="popLayout" initial={false}>
+                {authGateTab === 'login' ? (
+                  <motion.div
+                    key="auth-login"
+                    initial={{ opacity: 0, y: 4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -4 }}
+                    transition={{
+                      duration: prefersReducedMotion() ? 0.01 : 0.16,
+                      ease: APPLE_EASE,
                     }}
-                  >
-                    <div className="flex items-center justify-between text-xs text-white/80">
-                      <span>全團累計消費</span>
-                      <span className="rounded-full bg-white/15 px-2.5 py-0.5 tabular-nums">
-                        1 {activeTrip.defaultForeignCurrency} ≈ NT$
-                        {activeTrip.defaultFxRate}
-                      </span>
-                    </div>
-                    <div className="flex items-end justify-between">
-                      <span
-                        className={`${
-                          elderFont ? 'text-4xl' : 'text-3xl'
-                        } font-bold tracking-tight tabular-nums`}
-                      >
-                        {formatTwd(settlement?.totalGroupSpendBase ?? 0)}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        {pendingExpenses.length > 0 && (
-                          <span className="rounded-full bg-white/20 px-2.5 py-1 text-xs font-semibold">
-                            {pendingExpenses.length} 筆待補齊
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSettleInitialSubView('review');
-                            setActiveTab('settle');
-                          }}
-                          className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-white/25"
-                        >
-                          <BarChart3 className="h-3.5 w-3.5" />
-                          花費回顧
-                        </button>
-                      </div>
-                    </div>
-                    <div className="flex items-center justify-between border-t border-white/15 pt-3 text-xs text-white/90 tabular-nums">
-                      <span>
-                        我已代墊 {formatTwd(myBalance?.totalPaidBase ?? 0)}
-                      </span>
-                      <span
-                        className={
-                          (myBalance?.netBalanceBase ?? 0) >= 0
-                            ? 'font-semibold text-emerald-200'
-                            : 'font-semibold text-rose-200'
-                        }
-                      >
-                        {(myBalance?.netBalanceBase ?? 0) >= 0
-                          ? `應收 +${formatTwd(myBalance?.netBalanceBase ?? 0)}`
-                          : `應付 ${formatTwd(Math.abs(myBalance?.netBalanceBase ?? 0))}`}
-                      </span>
-                    </div>
-                  </section>
-
-                  {/* Airy 3 Quick Action Buttons */}
-                  <section
-                    data-tour="quick-actions"
-                    className="grid grid-cols-3 gap-3"
                   >
                     <button
                       type="button"
+                      disabled={busy || !clientEnv.supportsWebAuthn}
+                      onClick={handleLogin}
+                      className="btn-soft-brand min-h-[48px] w-full rounded-2xl text-sm font-semibold transition disabled:opacity-50 cursor-pointer"
+                    >
+                      生物辨識 / Passkey 登入
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-expanded={showRecoveryForm}
+                      onClick={() => setShowRecoveryForm((v) => !v)}
+                      className="relative mt-2.5 h-9 w-full rounded-xl text-center text-xs font-medium cursor-pointer before:content-[''] before:absolute before:-inset-y-1 before:inset-x-0"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      換新手機？使用復原碼
+                    </button>
+
+                    <AnimatePresence initial={false}>
+                      {showRecoveryForm && (
+                        <motion.div
+                          initial={{ height: 0, opacity: 0 }}
+                          animate={{ height: 'auto', opacity: 1 }}
+                          exit={{ height: 0, opacity: 0 }}
+                          transition={{
+                            duration: prefersReducedMotion() ? 0.01 : 0.18,
+                            ease: APPLE_EASE,
+                          }}
+                          className="overflow-hidden"
+                        >
+                          <div className="pt-2.5">
+                            <div
+                              className="space-y-2.5 rounded-2xl p-3.5"
+                              style={{ background: 'var(--subtle)' }}
+                            >
+                              <label
+                                htmlFor="recovery-code-input"
+                                className="sr-only"
+                              >
+                                輸入 16 碼復原碼
+                              </label>
+                              <input
+                                id="recovery-code-input"
+                                type="text"
+                                value={recoveryInput}
+                                onChange={(e) =>
+                                  setRecoveryInput(e.target.value)
+                                }
+                                placeholder="輸入 16 碼復原碼"
+                                className="min-h-[44px] w-full rounded-xl px-3.5 py-2.5 font-mono text-sm uppercase focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand)]"
+                                style={{
+                                  background: 'var(--card)',
+                                  color: 'var(--ink)',
+                                  border: '1px solid var(--border)',
+                                }}
+                              />
+                              <button
+                                type="button"
+                                disabled={busy || !recoveryInput.trim()}
+                                onClick={handleRecoveryRedeem}
+                                className="btn-soft-brand min-h-[44px] w-full rounded-xl text-xs font-semibold transition disabled:opacity-45 cursor-pointer"
+                              >
+                                綁定新裝置
+                              </button>
+                            </div>
+                          </div>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </motion.div>
+                ) : authStatus.joinChannelPaused ? (
+                  <motion.div
+                    key="auth-reg-paused"
+                    initial={{ opacity: 0, y: 4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -4 }}
+                    transition={{
+                      duration: prefersReducedMotion() ? 0.01 : 0.16,
+                      ease: APPLE_EASE,
+                    }}
+                  >
+                    <ServicePausedCard kind="registration_paused" compact />
+                  </motion.div>
+                ) : (
+                  <motion.div
+                    key="auth-register"
+                    initial={{ opacity: 0, y: 4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -4 }}
+                    transition={{
+                      duration: prefersReducedMotion() ? 0.01 : 0.16,
+                      ease: APPLE_EASE,
+                    }}
+                    className="space-y-4"
+                  >
+                    <div className="flex flex-col items-center gap-4 py-1">
+                      <motion.button
+                        type="button"
+                        whileTap={TAP_SPRING}
+                        aria-label="選擇專屬頭像"
+                        onClick={() => setAvatarPickerMode('register')}
+                        title="選擇頭像"
+                        className="relative flex h-14 w-14 items-center justify-center rounded-full cursor-pointer"
+                      >
+                        <MemberAvatar
+                          name={registerName || '你'}
+                          avatar={registerAvatar}
+                          size="lg"
+                        />
+                        <span
+                          className="absolute bottom-0 right-0 flex h-6 w-6 items-center justify-center rounded-full shadow-sm"
+                          style={{
+                            background: 'var(--card)',
+                            border: '1px solid var(--border)',
+                            color: 'var(--brand-text)',
+                          }}
+                        >
+                          <Camera className="h-3 w-3" />
+                        </span>
+                      </motion.button>
+                      <div className="w-full">
+                        <label htmlFor="register-name" className="sr-only">
+                          你的稱呼
+                        </label>
+                        <input
+                          id="register-name"
+                          type="text"
+                          value={registerName}
+                          onChange={(e) => setRegisterName(e.target.value)}
+                          placeholder="輸入你的稱呼"
+                          autoFocus
+                          className="min-h-[48px] w-full rounded-2xl px-4 py-3 text-center text-base font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand)]"
+                          style={{
+                            background: 'var(--subtle)',
+                            color: 'var(--ink)',
+                          }}
+                        />
+                      </div>
+                    </div>
+                    <motion.button
+                      type="button"
+                      whileTap={TAP_SPRING}
+                      disabled={
+                        busy ||
+                        !registerName.trim() ||
+                        !clientEnv.supportsWebAuthn
+                      }
+                      onClick={() => void handleMemberRegister()}
+                      className="btn-soft-brand min-h-[48px] w-full rounded-2xl text-sm font-semibold transition disabled:opacity-40 cursor-pointer"
+                    >
+                      {busy ? '註冊中…' : '設定 Passkey 並註冊'}
+                    </motion.button>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </section>
+          )}
+
+        {/* Pending Room Join Banner when already inside another trip */}
+        {!isMaintenanceLocked && authStatus?.authenticated && authStatus.user && activeTrip && pendingRoomJoin && (
+          <div
+            className="first:mt-3 md:first:mt-0 shrink-0 flex items-center justify-between gap-2 rounded-2xl px-4 py-2 text-xs"
+            style={{
+              background: 'var(--brand-soft)',
+              color: 'var(--brand-text)',
+              border: '1px solid var(--border)',
+            }}
+          >
+            <span className="inline-flex items-center gap-2 font-medium">
+              <Clock className="h-4 w-4 shrink-0 animate-pulse motion-reduce:animate-none" />
+              等待核准加入「{pendingRoomJoin.tripName}」，核准後會自動切換
+            </span>
+            <button
+              type="button"
+              onClick={() => setPendingRoomJoin(null)}
+              aria-label="關閉等待提示"
+              className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full opacity-75 hover:opacity-100 cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Background Expense Save Progress & Offline/Failed Local Cache Queue */}
+        {!isMaintenanceLocked && authStatus?.authenticated && activeTrip && (() => {
+          const tripSaveJobs = saveJobs.filter((j) => j.tripId === activeTrip.id);
+          if (tripSaveJobs.length === 0) return null;
+          const savingCount = tripSaveJobs.filter((j) => j.status === 'saving').length;
+          const failedJobs = tripSaveJobs.filter((j) => j.status === 'failed');
+          return (
+            <section
+              aria-label="背景儲存進度與暫存區"
+              className="first:mt-3 md:first:mt-0 shrink-0 rounded-2xl p-3.5 space-y-2.5 shadow-xs"
+              style={{
+                background: 'var(--card)',
+                border: failedJobs.length > 0
+                  ? '1px solid var(--warn)'
+                  : '1px solid var(--border)',
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  {savingCount > 0 ? (
+                    <>
+                      <Loader2
+                        className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none"
+                        style={{ color: 'var(--brand-text)' }}
+                      />
+                      <span>正在背景儲存 {savingCount} 筆消費…</span>
+                    </>
+                  ) : (
+                    <>
+                      <CloudOff
+                        className="h-4 w-4 shrink-0"
+                        style={{ color: 'var(--warn)' }}
+                      />
+                      <span style={{ color: 'var(--warn)' }}>
+                        {failedJobs.length} 筆上傳失敗 · 已本地暫存
+                      </span>
+                    </>
+                  )}
+                </div>
+                {failedJobs.length > 0 && (
+                  <motion.button
+                    type="button"
+                    whileTap={TAP_SPRING}
+                    onClick={retryAllFailedSaves}
+                    className="btn-soft-brand relative inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>{failedJobs.length > 1 ? '全部重試' : '重新上傳'}</span>
+                  </motion.button>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                {tripSaveJobs.map((job) => (
+                  <div
+                    key={job.id}
+                    className="flex items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-xs"
+                    style={{ background: 'var(--subtle)' }}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-semibold">
+                          {job.title}
+                        </span>
+                        {job.amountForeignMinor > 0 && (
+                          <span
+                            className="shrink-0 tabular-nums font-medium"
+                            style={{ color: 'var(--muted)' }}
+                          >
+                            {formatForeign(job.currency, job.amountForeignMinor)}
+                          </span>
+                        )}
+                      </div>
+                      <p
+                        className="mt-0.5 truncate text-[11px]"
+                        style={{
+                          color:
+                            job.status === 'failed'
+                              ? 'var(--warn)'
+                              : 'var(--muted)',
+                        }}
+                      >
+                        {job.status === 'saving'
+                          ? '背景上傳中，可繼續操作其他畫面…'
+                          : job.error || '網路異常，已暫存於此裝置'}
+                      </p>
+                    </div>
+                    {job.status === 'saving' ? (
+                      <Loader2
+                        className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none"
+                        style={{ color: 'var(--brand-text)' }}
+                      />
+                    ) : (
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => retryExpenseSave(job.id)}
+                          className="relative inline-flex h-8 items-center gap-1 rounded-xl px-2.5 text-xs font-semibold transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                          style={{
+                            background: 'var(--brand-soft)',
+                            color: 'var(--brand-text)',
+                          }}
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          重試
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => discardExpenseSave(job.id)}
+                          aria-label={`移除暫存「${job.title}」`}
+                          title="移除暫存"
+                          className="relative inline-flex h-8 w-8 items-center justify-center rounded-xl cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                          style={{
+                            background: 'var(--card)',
+                            color: 'var(--muted)',
+                          }}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+          );
+        })()}
+
+        {/* Authenticated 4-Tab Workspace — Synchronized Horizontal Slide & Live Menu Bar Scrub (32px/64px Inter-Page Whitespace, Independent Mobile Scroll Containers) */}
+        {!isMaintenanceLocked && authStatus?.authenticated && authStatus.user && activeTrip && (() => {
+          const netBalance = myBalance?.netBalanceBase ?? 0;
+          const isSlidingStage = tabStage.mode !== 'idle';
+
+          const getPanelLayout = (panelIdx: number, panelId: ActiveTab) => {
+            const isActive = activeTab === panelId;
+            const isAiPanel = panelId === 'ai';
+
+            // Mobile & Tablet (compact nav): permanent 4-slot horizontal flex track inside the fixed app shell.
+            // Panels never switch between flex and absolute/invisible, preserving native scrollTop and preventing button flashes.
+            if (isCompactNavViewport) {
+              const topPadClass = hasTopAuthedBanner
+                ? 'pt-3'
+                : 'pt-[calc(env(safe-area-inset-top)+4.15rem)]';
+              const baseScrollClass = isAiPanel
+                ? `h-full min-h-0 w-full min-w-0 shrink-0 flex flex-col px-4 sm:px-6 md:px-8 ${topPadClass}`
+                : `h-full min-h-0 w-full min-w-0 shrink-0 overflow-y-auto overscroll-y-contain px-4 sm:px-6 md:px-8 ${topPadClass} safe-main-pad`;
+              return {
+                visible: true,
+                outerClass:
+                  tabStage.mode === 'idle' && !isActive
+                    ? `pointer-events-none ${baseScrollClass}`
+                    : baseScrollClass,
+                outerStyle: undefined as React.CSSProperties | undefined,
+                innerClass: isAiPanel
+                  ? 'flex flex-1 min-h-0 flex-col w-full'
+                  : 'w-full',
+                innerStyle: undefined as React.CSSProperties | undefined,
+              };
+            }
+
+            const aiStageHeightClass =
+              'md:h-[calc(100dvh-6.25rem)] min-h-[260px] flex flex-col';
+
+            if (tabStage.mode === 'idle') {
+              return {
+                visible: isActive,
+                outerClass: isActive
+                  ? isAiPanel
+                    ? 'w-full flex-1 min-h-0 flex flex-col'
+                    : 'w-full'
+                  : 'hidden',
+                outerStyle: undefined as React.CSSProperties | undefined,
+                innerClass: isAiPanel ? 'flex flex-1 min-h-0 flex-col w-full' : 'w-full',
+                innerStyle: undefined as React.CSSProperties | undefined,
+              };
+            }
+
+            if (tabStage.mode === 'tap-slide') {
+              const isIncoming = panelIdx === tabStage.toIdx;
+              const isOutgoing = panelIdx === tabStage.fromIdx;
+              const visible = isIncoming || isOutgoing;
+              if (!visible) {
+                return {
+                  visible: false,
+                  outerClass: 'hidden',
+                  outerStyle: undefined as React.CSSProperties | undefined,
+                  innerClass: isAiPanel ? 'flex flex-1 min-h-0 flex-col w-full' : 'w-full',
+                  innerStyle: undefined as React.CSSProperties | undefined,
+                };
+              }
+              if (isOutgoing) {
+                return {
+                  visible: true,
+                  outerClass: `w-full min-w-0 shrink-0 px-4 sm:px-6 md:px-8 overflow-hidden ${
+                    isAiPanel ? aiStageHeightClass : 'max-h-[100dvh]'
+                  }`,
+                  outerStyle:
+                    tabStage.incomingScrollY > 0
+                      ? ({ marginTop: `${tabStage.incomingScrollY}px` } as React.CSSProperties)
+                      : undefined,
+                  innerClass: isAiPanel ? 'flex flex-1 min-h-0 flex-col w-full' : 'w-full',
+                  innerStyle:
+                    tabStage.outgoingScrollY > 0
+                      ? ({
+                          transform: `translate3d(0, ${-tabStage.outgoingScrollY}px, 0)`,
+                        } as React.CSSProperties)
+                      : undefined,
+                };
+              }
+              return {
+                visible: true,
+                outerClass: `w-full min-w-0 shrink-0 px-4 sm:px-6 md:px-8 ${
+                  isAiPanel ? aiStageHeightClass : ''
+                }`,
+                outerStyle: undefined as React.CSSProperties | undefined,
+                innerClass: isAiPanel ? 'flex flex-1 min-h-0 flex-col w-full' : 'w-full',
+                innerStyle: undefined as React.CSSProperties | undefined,
+              };
+            }
+
+            // Live scrub mode (desktop): all 4 tabs visible side-by-side with 64px clean whitespace gap
+            const isAnchor = panelIdx === tabStage.anchorIdx;
+            if (isAnchor) {
+              return {
+                visible: true,
+                outerClass: `w-full min-w-0 shrink-0 px-4 sm:px-6 md:px-8 ${
+                  isAiPanel ? aiStageHeightClass : ''
+                }`,
+                outerStyle: undefined as React.CSSProperties | undefined,
+                innerClass: isAiPanel ? 'flex flex-1 min-h-0 flex-col w-full' : 'w-full',
+                innerStyle: undefined as React.CSSProperties | undefined,
+              };
+            }
+
+            const savedScrollY = tabScrollPositionsRef.current[panelId] ?? 0;
+            return {
+              visible: true,
+              outerClass: `w-full min-w-0 shrink-0 px-4 sm:px-6 md:px-8 overflow-hidden ${
+                isAiPanel ? aiStageHeightClass : 'max-h-[calc(100dvh-7.5rem)]'
+              }`,
+              outerStyle:
+                tabStage.anchorScrollY > 0
+                  ? ({ marginTop: `${tabStage.anchorScrollY}px` } as React.CSSProperties)
+                  : undefined,
+              innerClass: isAiPanel ? 'flex flex-1 min-h-0 flex-col w-full' : 'w-full',
+              innerStyle:
+                savedScrollY > 0
+                  ? ({
+                      transform: `translate3d(0, ${-savedScrollY}px, 0)`,
+                    } as React.CSSProperties)
+                  : undefined,
+            };
+          };
+
+          const expensesPanel = getPanelLayout(0, 'expenses');
+          const aiPanel = getPanelLayout(1, 'ai');
+          const settlePanel = getPanelLayout(2, 'settle');
+          const familyPanel = getPanelLayout(3, 'family');
+
+          return (
+          <div
+            className={`flex-1 min-h-0 flex flex-col ${
+              isCompactNavViewport || isSlidingStage
+                ? '-mx-4 w-[calc(100%+2rem)] sm:-mx-6 sm:w-[calc(100%+3rem)] md:-mx-8 md:w-[calc(100%+4rem)] overflow-hidden'
+                : ''
+            }`}
+          >
+            <div
+              ref={tabTrackRef}
+              className={
+                isCompactNavViewport
+                  ? 'relative flex w-full flex-1 min-h-0 items-stretch will-change-transform'
+                  : isSlidingStage
+                    ? 'relative flex w-full flex-1 min-h-0 items-start will-change-transform'
+                    : 'relative flex flex-1 min-h-0 flex-col w-full'
+              }
+            >
+            {/* Panel 1: 帳目 */}
+            <div
+              ref={(el) => {
+                panelScrollRefs.current.expenses = el;
+              }}
+              aria-hidden={activeTab !== 'expenses'}
+              inert={activeTab !== 'expenses'}
+              className={expensesPanel.outerClass}
+              style={expensesPanel.outerStyle}
+            >
+              <div
+                className={expensesPanel.innerClass}
+                style={expensesPanel.innerStyle}
+              >
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:gap-6 xl:gap-8 lg:items-start">
+                {/* Left Column on iPad/Mac/Desktop: Calm Hero + Streamlined Actions + Pending */}
+                <div className="space-y-3 lg:col-span-5 xl:col-span-4 lg:sticky lg:top-20">
+                  {/* Polite First-Run 6-Step Guide Prompt (Non-Blocking, Dismissible) */}
+                  {!tourPromptDismissed && !tourOpen && !recoveryCodesOnce && (
+                    <div
+                      className="flex items-center justify-between gap-2 rounded-2xl px-3.5 py-1.5 text-xs"
+                      style={{
+                        background: 'var(--card)',
+                        border: '1px solid var(--border)',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={startTourReplay}
+                        className="flex min-h-[36px] flex-1 items-center gap-2 text-left font-medium cursor-pointer"
+                      >
+                        <Sparkles
+                          className="h-4 w-4 shrink-0"
+                          style={{ color: 'var(--brand-text)' }}
+                        />
+                        <span>
+                          初次使用？
+                          <strong
+                            className="ml-1 font-semibold"
+                            style={{ color: 'var(--brand-text)' }}
+                          >
+                            6 步快速導覽
+                          </strong>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="關閉導覽提示"
+                        onClick={finishTour}
+                        className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Calm, Focused Hero Balance Card */}
+                  <section
+                    data-tour="hero-card"
+                    className="colored-hero-card colored-hero-glossy rounded-[26px] p-4 sm:p-5 text-white space-y-3.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white/95">
+                      <span className="font-medium tracking-wide">
+                        全團累計消費
+                      </span>
+                      <span className="rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-medium tabular-nums">
+                        1 {activeTrip.defaultForeignCurrency} = NT$
+                        {activeTrip.lockFxRate
+                          ? activeTrip.defaultFxRate
+                          : (activeTrip.myFxRate ?? activeTrip.defaultFxRate)}
+                        {' · '}
+                        {activeTrip.lockFxRate
+                          ? activeTrip.fxRateMode === 'live'
+                            ? '全團即時'
+                            : '全團鎖定'
+                          : (activeTrip.myFxRateMode ?? activeTrip.fxRateMode) === 'live'
+                            ? '即時'
+                            : '固定'}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-end justify-between gap-2">
+                      <span
+                        className={`${
+                          elderFont ? 'text-4xl' : 'text-[34px]'
+                        } font-bold tracking-tight tabular-nums leading-none`}
+                      >
+                        {formatTwd(settlement?.totalGroupSpendBase ?? 0)}
+                      </span>
+                      {pendingExpenses.length > 0 && (
+                        <span className="whitespace-nowrap rounded-full bg-white/20 px-3 py-1 text-xs font-semibold text-white">
+                          {pendingExpenses.length} 筆待補
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 border-t border-white/20 pt-3 tabular-nums min-[340px]:grid-cols-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <span className="block text-xs font-medium text-white/95">
+                          我的實際消費
+                        </span>
+                        <span
+                          className={`block font-bold tracking-tight text-white ${
+                            elderFont ? 'text-xl' : 'text-lg'
+                          }`}
+                        >
+                          {formatTwd(myActualSpendBase)}
+                        </span>
+                      </div>
+
+                      <div className="min-w-0 space-y-0.5 min-[340px]:border-l min-[340px]:border-white/20 min-[340px]:pl-4">
+                        <span className="block text-xs font-medium text-white/95">
+                          我的結餘
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {netBalance === 0 ? (
+                            <span
+                              className={`font-bold tracking-tight text-white ${
+                                elderFont ? 'text-xl' : 'text-lg'
+                              }`}
+                            >
+                              已結清
+                            </span>
+                          ) : (
+                            <>
+                              <span className="inline-flex shrink-0 items-center rounded-full bg-white/20 px-2 py-0.5 text-[11px] font-bold text-white">
+                                {netBalance > 0 ? '+ 應收' : '− 應付'}
+                              </span>
+                              <span
+                                className={`font-bold tracking-tight text-white ${
+                                  elderFont ? 'text-xl' : 'text-lg'
+                                }`}
+                              >
+                                {formatTwd(Math.abs(netBalance))}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* Unified Calm 3-Action Row (Primary CTA stays on + 記一筆) */}
+                  <section
+                    data-tour="quick-actions"
+                    className="grid grid-cols-3 gap-2.5"
+                  >
+                    <motion.button
+                      type="button"
+                      whileTap={TAP_SPRING}
                       onClick={() => setReceiptCaptureOpen(true)}
-                      className="flex flex-col items-center gap-1.5 rounded-2xl py-3.5 text-center"
+                      className="flex min-h-[54px] flex-col items-center justify-center gap-1 rounded-2xl px-2 py-2.5 text-center transition hover:opacity-90 cursor-pointer"
                       style={{
                         background: 'var(--card)',
                         color: 'var(--ink)',
@@ -2088,15 +6694,25 @@ export default function App() {
                       }}
                     >
                       <Camera
-                        className="h-5 w-5"
-                        style={{ color: 'var(--brand)' }}
+                        className="h-[18px] w-[18px]"
+                        style={{ color: 'var(--brand-text)' }}
                       />
-                      <span className="text-xs font-semibold">拍收據</span>
-                    </button>
-                    <button
+                      <span className="whitespace-nowrap text-xs font-semibold">
+                        拍收據
+                      </span>
+                    </motion.button>
+
+                    <motion.button
                       type="button"
-                      onClick={() => setQuickTextOpen(true)}
-                      className="flex flex-col items-center gap-1.5 rounded-2xl py-3.5 text-center"
+                      whileTap={TAP_SPRING}
+                      onClick={() => {
+                        setQuickDefaultCurrency(
+                          authStatus.user?.personalDefaultCurrency ||
+                            activeTrip.defaultForeignCurrency
+                        );
+                        setQuickTextOpen(true);
+                      }}
+                      className="flex min-h-[54px] flex-col items-center justify-center gap-1 rounded-2xl px-2 py-2.5 text-center transition hover:opacity-90 cursor-pointer"
                       style={{
                         background: 'var(--card)',
                         color: 'var(--ink)',
@@ -2104,38 +6720,47 @@ export default function App() {
                       }}
                     >
                       <PenLine
-                        className="h-5 w-5"
-                        style={{ color: 'var(--brand)' }}
+                        className="h-[18px] w-[18px]"
+                        style={{ color: 'var(--brand-text)' }}
                       />
-                      <span className="text-xs font-semibold">一句話快記</span>
-                    </button>
-                    <button
+                      <span className="whitespace-nowrap text-xs font-semibold">
+                        快記
+                      </span>
+                    </motion.button>
+
+                    <motion.button
                       type="button"
-                      onClick={() => {
-                        setEditingExpense(null);
-                        setPrefillDraft(null);
-                        setExpenseModalOpen(true);
+                      whileTap={TAP_SPRING}
+                      onClick={() => setPriceCalcOpen(true)}
+                      className="flex min-h-[54px] flex-col items-center justify-center gap-1 rounded-2xl px-2 py-2.5 text-center transition hover:opacity-90 cursor-pointer"
+                      style={{
+                        background: 'var(--card)',
+                        color: 'var(--ink)',
+                        border: '1px solid var(--border)',
                       }}
-                      className="flex flex-col items-center gap-1.5 rounded-2xl py-3.5 text-center text-white shadow-sm"
-                      style={{ background: 'var(--brand)' }}
                     >
-                      <Plus className="h-5 w-5" />
-                      <span className="text-xs font-semibold">新增消費</span>
-                    </button>
+                      <Calculator
+                        className="h-[18px] w-[18px]"
+                        style={{ color: 'var(--brand-text)' }}
+                      />
+                      <span className="whitespace-nowrap text-xs font-semibold">
+                        計算機
+                      </span>
+                    </motion.button>
                   </section>
 
                   {/* Pending Split Section */}
-                  {pendingExpenses.length > 0 && (
-                    <section className="space-y-2.5">
+                  {filteredPendingExpenses.length > 0 && ledgerView === 'all' && (
+                    <section className="space-y-2">
                       <div
                         className="flex items-center gap-1.5 text-xs font-semibold"
                         style={{ color: 'var(--warn)' }}
                       >
-                        <Clock className="h-3.5 w-3.5" />
+                        <Clock className="h-4 w-4" />
                         <span>待補齊 · 未填完會自動置頂</span>
                       </div>
                       <div className="space-y-2">
-                        {pendingExpenses.map((exp) => (
+                        {filteredPendingExpenses.map((exp) => (
                           <SwipeableExpenseRow
                             key={exp.id}
                             expense={exp}
@@ -2144,9 +6769,19 @@ export default function App() {
                             memberAvatarMap={memberAvatarMap}
                             elderFont={elderFont}
                             variant="pending"
+                            canEdit={canEditExpense(exp)}
                             onOpen={() => setDetailExpense(exp)}
+                            onPeek={() => setPeekExpense(exp)}
+                            onEdit={() => {
+                              setEditingExpense(exp);
+                              setPrefillDraft(null);
+                              setExpenseModalInitialSection(undefined);
+                              setExpenseModalInitialDetent(undefined);
+                              setExpenseEditFromHandoff(false);
+                              setExpenseModalOpen(true);
+                            }}
                             onTogglePin={() => void handleTogglePinExpense(exp)}
-                            onDelete={() => void handleDeleteExpenseRow(exp)}
+                            onDelete={() => setPendingDeleteExpense(exp)}
                           />
                         ))}
                       </div>
@@ -2154,60 +6789,858 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Right Column on iPad/Mac/Desktop: Grouped Clean Expense List */}
-                <section
-                  data-tour="expense-list"
-                  className="space-y-2.5 lg:col-span-7 xl:col-span-8"
-                >
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <h3
-                      className="font-semibold"
-                      style={{ color: 'var(--muted)' }}
+                {/* Right Column on iPad/Mac/Desktop: All Expenses vs My Paid View */}
+                <section className="lg:col-span-7 xl:col-span-8">
+                  <div
+                    data-tour="expense-list"
+                    className="mb-3 flex items-center justify-between gap-2"
+                  >
+                    <div
+                      role="tablist"
+                      aria-label="明細檢視切換"
+                      className="relative inline-flex rounded-2xl p-[3px] text-xs font-semibold"
+                      style={{
+                        background: 'var(--subtle)',
+                        border: '1px solid var(--border)',
+                      }}
                     >
-                      消費明細 · 右滑釘選、左滑刪除
-                    </h3>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={ledgerView === 'all'}
+                        onClick={() => setLedgerView('all')}
+                        className="relative h-8 rounded-xl px-3 transition-colors cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                        style={{
+                          color:
+                            ledgerView === 'all' ? 'var(--ink)' : 'var(--muted)',
+                        }}
+                      >
+                        {ledgerView === 'all' && (
+                          <motion.span
+                            layoutId="ledger-view-pill"
+                            transition={RAIL_SPRING}
+                            className="absolute inset-0 rounded-xl shadow-xs"
+                            style={{ background: 'var(--card)' }}
+                          />
+                        )}
+                        <span className="relative z-10">全部明細</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={ledgerView === 'my_paid'}
+                        onClick={() => {
+                          setLedgerView('my_paid');
+                        }}
+                        className="relative inline-flex h-8 items-center gap-1.5 rounded-xl px-3 transition-colors cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                        style={{
+                          color:
+                            ledgerView === 'my_paid'
+                              ? 'var(--brand-text)'
+                              : 'var(--muted)',
+                        }}
+                      >
+                        {ledgerView === 'my_paid' && (
+                          <motion.span
+                            layoutId="ledger-view-pill"
+                            transition={RAIL_SPRING}
+                            className="absolute inset-0 rounded-xl shadow-xs"
+                            style={{ background: 'var(--card)' }}
+                          />
+                        )}
+                        <span className="relative z-10">我的墊付</span>
+                        <span
+                          className="relative z-10 rounded-full px-1.5 py-0.5 text-[11px] leading-none tabular-nums"
+                          style={{
+                            background: 'var(--brand-soft)',
+                            color: 'var(--brand-text)',
+                          }}
+                        >
+                          {myPaidExpenses.length}
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {hasActiveLedgerSearch && (
+                        <span
+                          className="inline-flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11px] font-bold tabular-nums"
+                          style={{
+                            background: 'var(--brand-soft)',
+                            color: 'var(--brand-text)',
+                          }}
+                        >
+                          符合{' '}
+                          {ledgerView === 'my_paid'
+                            ? filteredMyPaidExpenses.length
+                            : filteredRegularExpenses.length +
+                              filteredPendingExpenses.length}{' '}
+                          筆
+                        </span>
+                      )}
+                      <button
+                        ref={ledgerSearchToggleRef}
+                        type="button"
+                        aria-label={ledgerSearchOpen ? '收合搜尋' : '搜尋消費明細'}
+                        aria-expanded={ledgerSearchOpen || hasActiveLedgerSearch}
+                        onClick={() => {
+                          if (ledgerSearchOpen) {
+                            clearLedgerSearchScrollTimers();
+                            ledgerSearchInputRef.current?.blur();
+                            setLedgerSearchOpen(false);
+                          } else {
+                            setLedgerSearchOpen(true);
+                            window.requestAnimationFrame(() => {
+                              ledgerSearchInputRef.current?.focus({
+                                preventScroll: true,
+                              });
+                              scheduleLedgerSearchScroll();
+                            });
+                          }
+                        }}
+                        className="relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-1"
+                        style={
+                          ledgerSearchOpen || hasActiveLedgerSearch
+                            ? {
+                                background: 'var(--brand-soft)',
+                                color: 'var(--brand-text)',
+                                border: '1px solid var(--brand)',
+                              }
+                            : {
+                                background: 'var(--card)',
+                                color: 'var(--muted)',
+                                border: '1px solid var(--border)',
+                              }
+                        }
+                      >
+                        <Search className="h-4 w-4" />
+                      </button>
+                    </div>
                   </div>
 
-                  {regularExpenses.length === 0 ? (
+                  {/* Expandable iOS Multi-Tag Smart Search Panel (Triggered by Search Icon, Works on 全部明細 & 我的墊付) */}
+                  <AnimatePresence initial={false}>
+                    {(ledgerSearchOpen || hasActiveLedgerSearch) && (
+                      <motion.div
+                        key="ledger-search-panel"
+                        initial={{ opacity: 0, height: 0 }}
+                        animate={{ opacity: 1, height: 'auto' }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{
+                          duration: prefersReducedMotion() ? 0.01 : 0.18,
+                          ease: APPLE_EASE,
+                        }}
+                        className="overflow-hidden"
+                      >
+                        <div
+                          ref={ledgerSearchBoxRef}
+                          className="px-0.5 pt-0.5 pb-3"
+                          onBlur={(e) => {
+                            // Only close on explicit keyboard Tab focus move to an outside element;
+                            // touch/pointer taps inside the tray (where Safari sets relatedTarget=null)
+                            // are handled cleanly by the capture-phase outside pointerdown listener.
+                            if (
+                              e.relatedTarget instanceof Node &&
+                              !e.currentTarget.contains(e.relatedTarget) &&
+                              !ledgerSearchToggleRef.current?.contains(
+                                e.relatedTarget
+                              )
+                            ) {
+                              setLedgerSearchOpen(false);
+                            }
+                          }}
+                        >
                     <div
-                      className="rounded-2xl p-7 text-center text-sm"
+                      className="rounded-2xl p-2 space-y-2 transition-[border-color,box-shadow] duration-150"
                       style={{
                         background: 'var(--card)',
-                        border: '1px solid var(--border)',
-                        color: 'var(--muted)',
+                        border:
+                          ledgerSearchOpen
+                            ? '1px solid color-mix(in srgb, var(--brand) 48%, var(--border))'
+                            : hasActiveLedgerSearch
+                              ? '1px solid color-mix(in srgb, var(--brand) 34%, var(--border))'
+                              : '1px solid var(--border)',
+                        boxShadow: ledgerSearchOpen
+                          ? '0 0 0 2px color-mix(in srgb, var(--brand) 20%, transparent)'
+                          : undefined,
                       }}
                     >
-                      尚無已分帳紀錄，點擊上方「新增消費」開始記帳。
-                    </div>
-                  ) : (
-                    <div
-                      className="rounded-2xl divide-y overflow-hidden"
-                      style={{
-                        background: 'var(--card)',
-                        border: '1px solid var(--border)',
-                      }}
-                    >
-                      {regularExpenses.map((exp) => (
-                        <SwipeableExpenseRow
-                          key={exp.id}
-                          expense={exp}
-                          currentUserId={authStatus.user!.id}
-                          memberNameMap={memberNameMap}
-                          memberAvatarMap={memberAvatarMap}
-                          elderFont={elderFont}
-                          variant="regular"
-                          onOpen={() => setDetailExpense(exp)}
-                          onTogglePin={() => void handleTogglePinExpense(exp)}
-                          onDelete={() => void handleDeleteExpenseRow(exp)}
+                      {/* Input Row */}
+                      <div
+                        className="flex items-center gap-2 rounded-xl px-3 py-0.5"
+                        style={{ background: 'var(--subtle)' }}
+                      >
+                        <Search
+                          className="h-4 w-4 shrink-0"
+                          style={{
+                            color:
+                              ledgerSearchOpen || hasActiveLedgerSearch
+                                ? 'var(--brand-text)'
+                                : 'var(--muted)',
+                          }}
                         />
-                      ))}
-                    </div>
-                  )}
+                        <label
+                          htmlFor="ledger-search-input"
+                          className="sr-only"
+                        >
+                          多標籤搜尋成員、代購對象、分類、店名或品項
+                        </label>
+                        <input
+                          ref={ledgerSearchInputRef}
+                          id="ledger-search-input"
+                          type="search"
+                          value={ledgerSearchQuery}
+                          onFocus={() => {
+                            setLedgerSearchOpen(true);
+                            scheduleLedgerSearchScroll();
+                          }}
+                          onChange={(e) => {
+                            setLedgerSearchQuery(e.target.value);
+                            if (!ledgerSearchOpen) setLedgerSearchOpen(true);
+                          }}
+                          onKeyDown={(e) => {
+                            if (
+                              e.key === 'Enter' &&
+                              !e.nativeEvent.isComposing
+                            ) {
+                              const trimmed = ledgerSearchQuery.trim();
+                              if (!trimmed) {
+                                ledgerSearchInputRef.current?.blur();
+                                setLedgerSearchOpen(false);
+                                return;
+                              }
+                              e.preventDefault();
+                                addLedgerSearchTag({
+                                  id: `keyword:${normalizeChineseSearchText(trimmed)}`,
+                                  kind: 'keyword',
+                                  label: trimmed,
+                                  value: trimmed,
+                                });
+                              } else if (
+                                e.key === 'Backspace' &&
+                                ledgerSearchQuery === '' &&
+                                ledgerSearchTags.length > 0
+                              ) {
+                                const last =
+                                  ledgerSearchTags[
+                                    ledgerSearchTags.length - 1
+                                  ];
+                                if (last) removeLedgerSearchTag(last.id);
+                              } else if (e.key === 'Escape') {
+                                ledgerSearchInputRef.current?.blur();
+                                setLedgerSearchOpen(false);
+                              }
+                            }}
+                            lang="zh-Hant"
+                            placeholder={
+                              ledgerSearchTags.length > 0
+                                ? '繼續以中文疊加成員、分類、店名或品項…'
+                                : '以中文搜尋成員、代購、分類、商店或品項…'
+                            }
+                          className={`min-h-[36px] w-full bg-transparent focus:outline-none ${
+                            elderFont ? 'text-[19.5px]' : 'text-base md:text-sm'
+                          }`}
+                          style={{ color: 'var(--ink)' }}
+                        />
+                        {ledgerSearchQuery && (
+                          <button
+                            type="button"
+                            data-keep-composer-focus="true"
+                            aria-label="清除輸入文字"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              setLedgerSearchQuery('');
+                              ledgerSearchInputRef.current?.focus({
+                                preventScroll: true,
+                              });
+                            }}
+                            className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                            style={{ color: 'var(--muted)' }}
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        )}
+                        {ledgerSearchOpen && (
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              ledgerSearchInputRef.current?.blur();
+                              setLedgerSearchOpen(false);
+                            }}
+                            className="relative shrink-0 rounded-lg px-2 py-1 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                            style={{ color: 'var(--brand-text)' }}
+                          >
+                            完成
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Active Stacked Tags (Always visible whenever tags are applied!) */}
+                      {ledgerSearchTags.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 px-0.5">
+                          {ledgerSearchTags.map((tag) => (
+                            <span
+                              key={tag.id}
+                              className="inline-flex items-center gap-1 rounded-full py-1 pl-2.5 pr-1.5 text-xs font-semibold"
+                              style={{
+                                background: 'var(--brand-soft)',
+                                color: 'var(--brand-text)',
+                              }}
+                            >
+                              {tag.kind === 'proxy' ? (
+                                <ShoppingBag className="h-3 w-3 shrink-0" />
+                              ) : tag.kind === 'member' ? (
+                                <User className="h-3 w-3 shrink-0" />
+                              ) : tag.kind === 'category' ? (
+                                <Tag className="h-3 w-3 shrink-0" />
+                              ) : (
+                                <Store className="h-3 w-3 shrink-0" />
+                              )}
+                              <span>
+                                {tag.kind === 'proxy'
+                                  ? `代購 · ${tag.label}`
+                                  : tag.kind === 'member'
+                                    ? `成員 · ${tag.label}`
+                                    : tag.label}
+                              </span>
+                              <button
+                                type="button"
+                                data-keep-composer-focus="true"
+                                aria-label={`移除條件 ${tag.label}`}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => {
+                                  removeLedgerSearchTag(tag.id);
+                                  if (ledgerSearchOpen) {
+                                    ledgerSearchInputRef.current?.focus({
+                                      preventScroll: true,
+                                    });
+                                  }
+                                }}
+                                className="relative ml-0.5 flex h-5 w-5 items-center justify-center rounded-full transition hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer before:content-[''] before:absolute before:-inset-2"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Expandable Smart Suggestion Chips (on focus or while typing) */}
+                      <AnimatePresence initial={false}>
+                        {(ledgerSearchOpen || normalizedSearch.length > 0) && (
+                          <motion.div
+                            initial={{ opacity: 0, height: 0 }}
+                            animate={{ opacity: 1, height: 'auto' }}
+                            exit={{ opacity: 0, height: 0 }}
+                            transition={{
+                              duration: prefersReducedMotion() ? 0.01 : 0.16,
+                              ease: APPLE_EASE,
+                            }}
+                            className="overflow-hidden"
+                          >
+                            <div className="px-0.5 pt-0.5 pb-0.5">
+                              {normalizedSearch.length > 0 ? (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {ledgerLiveSuggestions.map((s) => (
+                                    <button
+                                      key={s.id}
+                                      type="button"
+                                      data-keep-composer-focus="true"
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() =>
+                                        addLedgerSearchTag({
+                                          id: s.id,
+                                          kind: s.kind,
+                                          label: s.label,
+                                          value: s.value,
+                                        })
+                                      }
+                                      className="relative inline-flex h-8 max-w-full items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-y-1 before:-inset-x-0.5"
+                                      style={{
+                                        background: 'var(--subtle)',
+                                        color: 'var(--ink)',
+                                        border: '1px solid var(--border)',
+                                      }}
+                                    >
+                                      {s.kind === 'proxy' ? (
+                                        <ShoppingBag
+                                          className="h-3 w-3 shrink-0"
+                                          style={{ color: 'var(--brand-text)' }}
+                                        />
+                                      ) : s.kind === 'member' ? (
+                                        <User
+                                          className="h-3 w-3 shrink-0"
+                                          style={{ color: 'var(--brand-text)' }}
+                                        />
+                                      ) : s.kind === 'category' ? (
+                                        <Tag
+                                          className="h-3 w-3 shrink-0"
+                                          style={{ color: 'var(--brand-text)' }}
+                                        />
+                                      ) : (
+                                        <Store
+                                          className="h-3 w-3 shrink-0"
+                                          style={{ color: 'var(--muted)' }}
+                                        />
+                                      )}
+                                      <span
+                                        className="shrink-0 text-[11px] font-semibold"
+                                        style={{ color: 'var(--muted)' }}
+                                      >
+                                        {searchTagKindPrefix(s.kind, s.subKind)}
+                                      </span>
+                                      <span className="truncate font-semibold">
+                                        {s.label}
+                                      </span>
+                                    </button>
+                                  ))}
+                                  {!activeLedgerTagIds.has(
+                                    `keyword:${normalizedSearch}`
+                                  ) &&
+                                    !ledgerLiveSuggestions.some(
+                                      (s) =>
+                                        s.kind === 'keyword' &&
+                                        s.label.toLowerCase() ===
+                                          normalizedSearch
+                                    ) && (
+                                      <button
+                                        type="button"
+                                        data-keep-composer-focus="true"
+                                        onMouseDown={(e) => e.preventDefault()}
+                                        onClick={() => {
+                                          const trimmed =
+                                            ledgerSearchQuery.trim();
+                                          if (!trimmed) return;
+                                          addLedgerSearchTag({
+                                            id: `keyword:${normalizeChineseSearchText(trimmed)}`,
+                                            kind: 'keyword',
+                                            label: trimmed,
+                                            value: trimmed,
+                                          });
+                                        }}
+                                        className="relative inline-flex h-8 max-w-full items-center gap-1 rounded-full px-2.5 text-xs font-semibold transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-y-1 before:-inset-x-0.5"
+                                        style={{
+                                          background: 'var(--brand-soft)',
+                                          color: 'var(--brand-text)',
+                                        }}
+                                      >
+                                        <Plus className="h-3.5 w-3.5 shrink-0" />
+                                        <span className="truncate">
+                                          加入「{ledgerSearchQuery.trim()}」
+                                        </span>
+                                      </button>
+                                    )}
+                                </div>
+                              ) : (
+                                ledgerQuickPickSuggestions.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {ledgerQuickPickSuggestions.map((s) => (
+                                      <button
+                                        key={s.id}
+                                        type="button"
+                                        data-keep-composer-focus="true"
+                                        onMouseDown={(e) => e.preventDefault()}
+                                        onClick={() =>
+                                          addLedgerSearchTag({
+                                            id: s.id,
+                                            kind: s.kind,
+                                            label: s.label,
+                                            value: s.value,
+                                          })
+                                        }
+                                        className="relative inline-flex h-7 max-w-full items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                                        style={{
+                                          background: 'var(--subtle)',
+                                          color: 'var(--ink)',
+                                        }}
+                                      >
+                                        {s.kind === 'proxy' ? (
+                                          <ShoppingBag
+                                            className="h-3 w-3 shrink-0"
+                                            style={{
+                                              color: 'var(--brand-text)',
+                                            }}
+                                          />
+                                        ) : s.kind === 'member' ? (
+                                          <User
+                                            className="h-3 w-3 shrink-0"
+                                            style={{
+                                              color: 'var(--brand-text)',
+                                            }}
+                                          />
+                                        ) : s.kind === 'category' ? (
+                                          <Tag
+                                            className="h-3 w-3 shrink-0"
+                                            style={{ color: 'var(--muted)' }}
+                                          />
+                                        ) : (
+                                          <Store
+                                            className="h-3 w-3 shrink-0"
+                                            style={{ color: 'var(--muted)' }}
+                                          />
+                                        )}
+                                        <span
+                                          className="shrink-0"
+                                          style={{ color: 'var(--muted)' }}
+                                        >
+                                          {searchTagKindPrefix(
+                                            s.kind,
+                                            s.subKind
+                                          )}
+                                        </span>
+                                        <span className="truncate">
+                                          {s.label}
+                                        </span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                )
+                              )}
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+
+                      {/* Live Match Summary Bar */}
+                      {hasActiveLedgerSearch && (
+                        <div
+                          className="flex items-center justify-between gap-2 border-t px-0.5 pt-2 text-xs tabular-nums"
+                          style={{ borderColor: 'var(--border)' }}
+                        >
+                          <span
+                            className="font-semibold"
+                            style={{ color: 'var(--muted)' }}
+                          >
+                            符合{' '}
+                            {ledgerView === 'my_paid'
+                              ? filteredMyPaidExpenses.length
+                              : filteredRegularExpenses.length +
+                                filteredPendingExpenses.length}{' '}
+                            筆 ·{' '}
+                            {formatTwd(
+                              ledgerView === 'my_paid'
+                                ? filteredMyPaidTotalTwd
+                                : filteredRegularTotalTwd
+                            )}
+                          </span>
+                          <button
+                            type="button"
+                            data-keep-composer-focus="true"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              clearLedgerSearch();
+                              if (ledgerSearchOpen) {
+                                ledgerSearchInputRef.current?.focus({
+                                  preventScroll: true,
+                                });
+                              }
+                            }}
+                            className="relative inline-flex h-7 items-center rounded-lg px-2 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                            style={{ color: 'var(--brand-text)' }}
+                          >
+                            清除全部
+                          </button>
+                        </div>
+                      )}
+                        </div>
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+
+                  <AnimatePresence mode="popLayout" initial={false}>
+                    {ledgerView === 'my_paid' ? (
+                      <motion.div
+                        key="ledger-my-paid"
+                        initial={{ opacity: 0, y: 4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -4 }}
+                        transition={{
+                          duration: prefersReducedMotion() ? 0.01 : 0.15,
+                          ease: APPLE_EASE,
+                        }}
+                        className="space-y-3"
+                      >
+                        {/* Compact 1-Line Summary Strip + Sleek Filter Chips */}
+                        <div className="space-y-2">
+                          <div
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-2xl px-4 py-2.5 text-xs tabular-nums"
+                            style={{
+                              background: 'var(--card)',
+                              border: '1px solid var(--border)',
+                            }}
+                          >
+                            <span className="font-semibold">
+                              共 {myPaidExpenses.length} 筆 ·{' '}
+                              {formatTwd(myPaidStats.totalTwd)}
+                            </span>
+                            <span style={{ color: 'var(--muted)' }}>
+                              刷卡 {formatTwd(myPaidStats.cardTwd)} · 現金{' '}
+                              {formatTwd(myPaidStats.cashTwd)}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                            {(
+                              [
+                                {
+                                  id: 'all' as const,
+                                  label: `全部 ${myPaidExpenses.length}`,
+                                },
+                                {
+                                  id: 'unreconciled' as const,
+                                  label: `未填實刷 ${myPaidStats.unreconciledCount}`,
+                                },
+                                {
+                                  id: 'pending' as const,
+                                  label: `待補齊 ${myPaidStats.pendingCount}`,
+                                },
+                              ] as const
+                            ).map((chip) => {
+                              const active = myPaidFilter === chip.id;
+                              return (
+                                <button
+                                  key={chip.id}
+                                  type="button"
+                                  aria-pressed={active}
+                                  onClick={() => setMyPaidFilter(chip.id)}
+                                  className="relative h-8 rounded-full px-3 font-semibold tabular-nums transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                                  style={
+                                    active
+                                      ? {
+                                          background: 'var(--brand-soft)',
+                                          color: 'var(--brand-text)',
+                                          border: '1px solid var(--brand)',
+                                        }
+                                      : {
+                                          background: 'var(--card)',
+                                          color: 'var(--muted)',
+                                          border: '1px solid var(--border)',
+                                        }
+                                  }
+                                >
+                                  {chip.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {filteredMyPaidGroups.length === 0 ? (
+                          <div
+                            className="rounded-2xl p-5 text-center space-y-2.5 text-sm"
+                            style={{
+                              background: 'var(--card)',
+                              border: '1px solid var(--border)',
+                              color: 'var(--muted)',
+                            }}
+                          >
+                            <p>
+                              {hasActiveLedgerSearch
+                                ? '找不到符合搜尋條件的我的墊付消費'
+                                : myPaidFilter === 'unreconciled'
+                                  ? '太棒了，所有外幣我的墊付消費都已核對實刷金額。'
+                                  : myPaidFilter === 'pending'
+                                    ? '目前沒有待補齊的我的墊付消費。'
+                                    : '目前還沒有由你墊付的消費紀錄。'}
+                            </p>
+                            {hasActiveLedgerSearch && (
+                              <button
+                                type="button"
+                                onClick={clearLedgerSearch}
+                                className="relative inline-flex h-8 items-center rounded-full px-3.5 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                                style={{
+                                  background: 'var(--subtle)',
+                                  color: 'var(--ink)',
+                                }}
+                              >
+                                清除搜尋條件
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="space-y-3">
+                            {filteredMyPaidGroups.map((group) => (
+                              <div key={group.date} className="space-y-1.5">
+                                <div
+                                  className="flex items-center justify-between px-1 text-xs font-semibold tabular-nums"
+                                  style={{ color: 'var(--muted)' }}
+                                >
+                                  <span>{group.label}</span>
+                                  <span>小計 {formatTwd(group.totalTwd)}</span>
+                                </div>
+                                <div
+                                  className="rounded-2xl divide-y divide-[var(--border)] overflow-hidden"
+                                  style={{
+                                    background: 'var(--card)',
+                                    border: '1px solid var(--border)',
+                                  }}
+                                >
+                                  {group.items.map((exp) => (
+                                    <SwipeableExpenseRow
+                                      key={exp.id}
+                                      expense={exp}
+                                      currentUserId={authStatus.user!.id}
+                                      memberNameMap={memberNameMap}
+                                      memberAvatarMap={memberAvatarMap}
+                                      elderFont={elderFont}
+                                      variant={
+                                        exp.status === 'pending_split'
+                                          ? 'pending'
+                                          : 'regular'
+                                      }
+                                      contained
+                                      canEdit={canEditExpense(exp)}
+                                      onOpen={() => setDetailExpense(exp)}
+                                      onPeek={() => setPeekExpense(exp)}
+                                      onEdit={() => {
+                                        setEditingExpense(exp);
+                                        setPrefillDraft(null);
+                                        setExpenseModalInitialSection(undefined);
+                                        setExpenseModalInitialDetent(undefined);
+                                        setExpenseEditFromHandoff(false);
+                                        setExpenseModalOpen(true);
+                                      }}
+                                      onTogglePin={() =>
+                                        void handleTogglePinExpense(exp)
+                                      }
+                                      onDelete={() =>
+                                        setPendingDeleteExpense(exp)
+                                      }
+                                    />
+                                  ))}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </motion.div>
+                    ) : (
+                      <motion.div
+                        key="ledger-all"
+                        initial={{ opacity: 0, y: 4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -4 }}
+                        transition={{
+                          duration: prefersReducedMotion() ? 0.01 : 0.15,
+                          ease: APPLE_EASE,
+                        }}
+                      >
+                        {regularExpenses.length === 0 && !hasActiveLedgerSearch ? (
+                          <div
+                            className="rounded-2xl p-5 text-center text-sm"
+                            style={{
+                              background: 'var(--card)',
+                              border: '1px solid var(--border)',
+                              color: 'var(--muted)',
+                            }}
+                          >
+                            尚無已分帳紀錄，點右上角「記一筆」開始記帳。
+                          </div>
+                        ) : regularExpenseGroups.length === 0 &&
+                          filteredPendingExpenses.length === 0 ? (
+                          <div
+                            className="rounded-2xl p-5 text-center space-y-2.5"
+                            style={{
+                              background: 'var(--card)',
+                              border: '1px solid var(--border)',
+                            }}
+                          >
+                            <p
+                              className="text-sm"
+                              style={{ color: 'var(--muted)' }}
+                            >
+                              {ledgerSearchTags.length === 0 &&
+                              ledgerSearchQuery.trim()
+                                ? `找不到符合「${ledgerSearchQuery.trim()}」的消費紀錄`
+                                : '找不到符合目前篩選條件的消費紀錄'}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={clearLedgerSearch}
+                              className="relative inline-flex h-8 items-center rounded-full px-3.5 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                              style={{
+                                background: 'var(--subtle)',
+                                color: 'var(--ink)',
+                              }}
+                            >
+                              清除搜尋條件
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="space-y-3">
+                            {regularExpenseGroups.map((group) => (
+                              <div key={group.key} className="space-y-1.5">
+                                <div
+                                  className="flex items-center justify-between px-1 text-xs font-semibold tabular-nums"
+                                  style={{ color: 'var(--muted)' }}
+                                >
+                                  <span>{group.label}</span>
+                                  <span>小計 {formatTwd(group.totalTwd)}</span>
+                                </div>
+                                <div
+                                  className="rounded-2xl divide-y divide-[var(--border)] overflow-hidden"
+                                  style={{
+                                    background: 'var(--card)',
+                                    border: '1px solid var(--border)',
+                                  }}
+                                >
+                                  {group.items.map((exp) => (
+                                    <SwipeableExpenseRow
+                                      key={exp.id}
+                                      expense={exp}
+                                      currentUserId={authStatus.user!.id}
+                                      memberNameMap={memberNameMap}
+                                      memberAvatarMap={memberAvatarMap}
+                                      elderFont={elderFont}
+                                      variant="regular"
+                                      canEdit={canEditExpense(exp)}
+                                      onOpen={() => setDetailExpense(exp)}
+                                      onPeek={() => setPeekExpense(exp)}
+                                      onEdit={() => {
+                                        setEditingExpense(exp);
+                                        setPrefillDraft(null);
+                                        setExpenseModalInitialSection(undefined);
+                                        setExpenseModalInitialDetent(undefined);
+                                        setExpenseEditFromHandoff(false);
+                                        setExpenseModalOpen(true);
+                                      }}
+                                      onTogglePin={() =>
+                                        void handleTogglePinExpense(exp)
+                                      }
+                                      onDelete={() =>
+                                        setPendingDeleteExpense(exp)
+                                      }
+                                    />
+                                  ))}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </section>
               </div>
-            )}
+              </div>
+            </div>
 
-            {activeTab === 'ai' && (
+            {/* Panel 2: 助手 — Real Viewport-Bounded Flex Height (Stable Across Prompt Tap & Keyboard Focus) */}
+            <div
+              ref={(el) => {
+                panelScrollRefs.current.ai = el;
+              }}
+              aria-hidden={activeTab !== 'ai'}
+              inert={activeTab !== 'ai'}
+              className={aiPanel.outerClass}
+              style={aiPanel.outerStyle}
+            >
+              <div
+                className={aiPanel.innerClass}
+                style={aiPanel.innerStyle}
+              >
               <Suspense
                 fallback={
                   <div
@@ -2219,21 +7652,40 @@ export default function App() {
                 }
               >
                 <TranslateTab
-                  key={aiInitialSubMode}
+                  key={AI_INITIAL_SUB_MODE}
                   trip={activeTrip}
                   elderFont={elderFont}
-                  initialSubMode={aiInitialSubMode}
+                  memberCount={activeRegularMemberCount}
+                  initialSubMode={AI_INITIAL_SUB_MODE}
+                  onSubModeChange={setAiSubMode}
                   onTripUpdated={refreshAuthAndTrips}
                   onOpenDrafts={(drafts, label) =>
                     openParsedDrafts(drafts, label)
                   }
                   onNotify={setNotice}
                   onInputFocusChange={handleKeyboardFocusChange}
+                  onGoToAiSettings={() => openPersonalSettings('personal_ai')}
+                  keyboardOpen={keyboardOpen}
+                  compactNav={isCompactNavViewport}
                 />
               </Suspense>
-            )}
+              </div>
+            </div>
 
-            {activeTab === 'settle' && (
+            {/* Panel 3: 結算 */}
+            <div
+              ref={(el) => {
+                panelScrollRefs.current.settle = el;
+              }}
+              aria-hidden={activeTab !== 'settle'}
+              inert={activeTab !== 'settle'}
+              className={settlePanel.outerClass}
+              style={settlePanel.outerStyle}
+            >
+              <div
+                className={settlePanel.innerClass}
+                style={settlePanel.innerStyle}
+              >
               <Suspense
                 fallback={
                   <div
@@ -2253,19 +7705,32 @@ export default function App() {
                   settlement={settlement}
                   elderFont={elderFont}
                   initialSubView={settleInitialSubView}
-                  onModeChange={async (mode) => {
-                    setSettleMode(mode);
-                    await refreshTripData(activeTrip.id, mode);
+                  onRefresh={() => {
+                    markSelfMutation();
+                    return refreshTripData(activeTrip.id);
                   }}
-                  onRefresh={() => refreshTripData(activeTrip.id)}
                   onNotify={setNotice}
-                  onGoToExpenses={() => setActiveTab('expenses')}
+                  onGoToExpenses={() => handleTabSelect('expenses')}
                   onSelectExpense={(exp) => setDetailExpense(exp)}
                 />
               </Suspense>
-            )}
+              </div>
+            </div>
 
-            {activeTab === 'family' && (
+            {/* Panel 4: 設定 */}
+            <div
+              ref={(el) => {
+                panelScrollRefs.current.family = el;
+              }}
+              aria-hidden={activeTab !== 'family'}
+              inert={activeTab !== 'family'}
+              className={familyPanel.outerClass}
+              style={familyPanel.outerStyle}
+            >
+              <div
+                className={familyPanel.innerClass}
+                style={familyPanel.innerStyle}
+              >
               <Suspense
                 fallback={
                   <div
@@ -2279,23 +7744,40 @@ export default function App() {
                 <FamilyTab
                   trip={activeTrip}
                   trips={trips}
-                  isGlobalOwner={authStatus.user.isOwner}
                   members={members}
                   currentUserId={authStatus.user.id}
+                  personalFxFeeBps={authStatus.user.personalFxFeeBps ?? null}
+                  personalCashbackBps={authStatus.user.personalCashbackBps ?? null}
                   stepUpActive={Boolean(authStatus.stepUpActive)}
+                  deviceBindPaused={Boolean(authStatus.deviceBindPaused)}
                   elderFont={elderFont}
                   onSelectTrip={(tripId) => {
                     setActiveTripId(tripId);
+                    setLatestInvite(null);
+                    clearTabStageTimer();
+                    setTabStage({ mode: 'idle' });
                     setActiveTab('expenses');
                   }}
-                  onOpenCreateTrip={() => setCreateTripOpen(true)}
-                  onStartTour={startTourReplay}
+                  onToggleTripJoinPaused={handleToggleTripJoinPaused}
+                  onOpenPersonalSettings={() => openPersonalSettings(null)}
                   onCreateInvite={handleCreateInvite}
                   onMemberAction={handleMemberAction}
                   onPurgeReceipts={handlePurgeReceipts}
                   latestInvite={latestInvite}
-                  syncPrefs={syncPrefs}
-                  onChangeSyncPrefs={updateSyncPrefs}
+                  onClearInvite={() => setLatestInvite(null)}
+                  onEnsureStepUp={() => ensureStepUp(true)}
+                  onTripDeleted={async (deletedTripId) => {
+                    markSelfMutation();
+                    setLatestInvite(null);
+                    setExpenses([]);
+                    setMembers([]);
+                    setSettlement(null);
+                    const remaining = trips.filter((t) => t.id !== deletedTripId);
+                    setTrips(remaining);
+                    setActiveTripId(remaining[0]?.id ?? null);
+                    await refreshAuthAndTrips();
+                    setNotice('已永久刪除此帳本');
+                  }}
                   onTripUpdated={async () => {
                     markSelfMutation();
                     await refreshAuthAndTrips();
@@ -2305,345 +7787,420 @@ export default function App() {
                   busy={busy}
                 />
               </Suspense>
-            )}
-          </>
-        )}
+              </div>
+            </div>
+            </div>
+          </div>
+          );
+        })()}
         </div>
       </div>
+      </div>
 
-      {/* iPhone Floating Pill Bottom 4-Tab Bar (Hidden on iPad & Mac) */}
-      {isAuthedShell && !keyboardFocused && (
-        <div className="safe-bottom-nav pointer-events-none fixed inset-x-0 bottom-0 z-40 px-4 pt-2 md:hidden">
-          <nav
-            className="pointer-events-auto mx-auto grid max-w-md grid-cols-4 rounded-3xl px-2 py-2 shadow-lg backdrop-blur-md"
-            style={{
-              background: 'var(--nav)',
-              border: '1px solid var(--border)',
-            }}
-          >
-            {navItems.map(({ id, label, Icon }) => {
-              const active = activeTab === id;
-              return (
+      {/* Floating Notice Toast Portaled to document.body so it ALWAYS floats above every modal & sheet */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {notice && (
+              <motion.div
+                role={isNoticeError ? 'alert' : 'status'}
+                aria-live={isNoticeError ? 'assertive' : 'polite'}
+                initial={{ opacity: 0, y: -12, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -10, scale: 0.96 }}
+                transition={APPLE_SPRING}
+                className="pointer-events-none fixed inset-x-4 top-[calc(env(safe-area-inset-top)+4.25rem)] z-[90] flex justify-center md:inset-x-auto md:right-6 md:top-[4.5rem]"
+              >
                 <button
-                  key={id}
                   type="button"
-                  data-tour={`nav-${id}`}
-                  onClick={() => setActiveTab(id)}
-                  className="flex flex-col items-center gap-1 text-xs font-semibold transition"
-                  style={{ color: active ? 'var(--brand)' : 'var(--muted)' }}
+                  aria-label="關閉通知"
+                  onClick={() => setNotice(null)}
+                  className="apple-glass pointer-events-auto flex min-h-[44px] max-w-md items-center gap-2.5 rounded-2xl px-4 py-2.5 text-left text-sm font-medium transition hover:opacity-95 cursor-pointer"
+                  style={{
+                    color: 'var(--ink)',
+                    borderColor: isNoticeError ? 'var(--danger)' : undefined,
+                  }}
                 >
-                  <span
-                    className="flex h-8 w-12 items-center justify-center rounded-full transition"
-                    style={{
-                      background: active ? 'var(--brand-soft)' : 'transparent',
-                    }}
-                  >
-                    <Icon className="h-5 w-5" />
-                  </span>
-                  <span>{id === 'ai' ? 'AI' : label}</span>
+                  {isNoticeError && (
+                    <AlertTriangle
+                      className="h-4 w-4 shrink-0"
+                      style={{ color: 'var(--danger)' }}
+                    />
+                  )}
+                  <span className="leading-snug">{notice}</span>
+                  <X
+                    className="h-4 w-4 shrink-0"
+                    style={{ color: 'var(--muted)' }}
+                  />
                 </button>
-              );
-            })}
-          </nav>
-        </div>
-      )}
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body
+        )}
 
-      {/* Spotlight Guided Onboarding Tour */}
-      {isAuthedShell && (
-        <OnboardingTour open={tourOpen} onClose={finishTour} />
-      )}
+      {/* Mobile Profile Bottom Sheet (< sm) rendered outside overflow-hidden mobile shell */}
+      {profileMenuOpen &&
+        isMobileViewport &&
+        isAuthedShell &&
+        activeTrip &&
+        authStatus?.user && (
+          <MobileProfileSheet
+            user={authStatus.user}
+            activeTripRole={activeTrip.role}
+            themeMode={themeMode}
+            elderFont={elderFont}
+            workerVersionId={authStatus.workerVersionId}
+            onChangeThemeMode={setThemeMode}
+            onToggleElderFont={toggleElderFont}
+            onOpenPersonalSettings={() => openPersonalSettings(null)}
+            onOpenCreateTrip={() => setCreateTripOpen(true)}
+            onOpenJoinRoom={() => setJoinRoomOpen(true)}
+            onStartTour={startTourReplay}
+            onLogout={() => void handleLogout()}
+            onCopyVersion={handleCopyVersionId}
+            onDismissStart={handleModalDismissStart}
+            onClose={() => setProfileMenuOpen(false)}
+          />
+        )}
 
-      {/* Lazy-Loaded Modals */}
+      {/* Spotlight Guided Onboarding Tour (Suspense OUTSIDE AnimatePresence for Clean Exit) */}
       <Suspense fallback={null}>
-        {/* Avatar Picker Modal (Owner Init, Invite Join, or Self Profile) */}
-        {avatarPickerMode && (
-          <AvatarPickerModal
-            title="選擇專屬頭像"
-            displayName={
-              avatarPickerMode === 'owner_init'
-                ? ownerName || '我'
-                : avatarPickerMode === 'invite'
-                  ? inviteDisplayName || '我'
-                  : authStatus?.user?.displayName || '我'
-            }
-            userId={
-              avatarPickerMode === 'self' ? authStatus?.user?.id : undefined
-            }
-            initialAvatar={
-              avatarPickerMode === 'owner_init'
-                ? ownerAvatar
-                : avatarPickerMode === 'invite'
-                  ? inviteAvatar
-                  : authStatus?.user?.avatar || ''
-            }
-            saving={savingSelfAvatar}
-            onClose={() => setAvatarPickerMode(null)}
-            onSave={async (nextAvatar) => {
-              if (avatarPickerMode === 'owner_init') {
-                setOwnerAvatar(nextAvatar);
-                setAvatarPickerMode(null);
-                return;
-              }
-              if (avatarPickerMode === 'invite') {
-                setInviteAvatar(nextAvatar);
-                setAvatarPickerMode(null);
-                return;
-              }
-              setSavingSelfAvatar(true);
-              try {
-                const res = await fetch('/api/auth/profile', {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ avatar: nextAvatar }),
-                });
-                if (!res.ok) {
-                  const err = (await res.json()) as { error?: string };
-                  throw new Error(err.error || '更新頭像失敗');
-                }
-                setAvatarPickerMode(null);
-                await refreshAuthAndTrips();
-                if (activeTripId) await refreshTripData(activeTripId);
-                setNotice('已更新我的專屬頭像');
-              } catch (err) {
-                setNotice(err instanceof Error ? err.message : '更新頭像失敗');
-              } finally {
-                setSavingSelfAvatar(false);
-              }
-            }}
-          />
-        )}
+        <AnimatePresence>
+          {isAuthedShell && tourOpen && (
+            <OnboardingTour
+              key="onboarding-tour"
+              open={true}
+              onClose={finishTour}
+            />
+          )}
+        </AnimatePresence>
+      </Suspense>
 
-        {/* Create New Ledger Modal (Pre-configured before entering main screen) */}
-        {createTripOpen && authStatus?.user?.isOwner && (
-          <CreateTripModal
-            onClose={() => setCreateTripOpen(false)}
-            onCreated={async (newTripId, newTripName) => {
-              await refreshAuthAndTrips();
-              setActiveTripId(newTripId);
-              setActiveTab('expenses');
-              setNotice(`已建立新帳本「${newTripName}」`);
-            }}
-          />
-        )}
-
-        {/* In-Place Receipt Capture Modal (No Tab Switching!) */}
-        {receiptCaptureOpen && activeTrip && (
-          <ReceiptCaptureModal
-            trip={activeTrip}
-            onClose={() => setReceiptCaptureOpen(false)}
-            onNotify={setNotice}
-            onReadyDrafts={(drafts, label) => {
-              setReceiptCaptureOpen(false);
-              openParsedDrafts(drafts, label);
-            }}
-          />
-        )}
-
-        {/* Batch Multi-Expense Drafts Review Modal */}
-        {batchDrafts &&
-          batchDrafts.length > 0 &&
-          !expenseModalOpen &&
-          activeTrip &&
-          authStatus?.user && (
-            <BatchDraftsModal
-              trip={activeTrip}
-              members={members}
-              currentUserId={authStatus.user.id}
-              drafts={batchDrafts}
-              sourceLabel={batchSourceLabel}
+      {/* Lazy-Loaded Modals (Suspense OUTSIDE AnimatePresence on Every Sheet) */}
+      <Suspense fallback={null}>
+        {/* Avatar Picker Modal (Owner Init, Invite Join, or Self Profile — Restores PersonalSettings on Close) */}
+        <AnimatePresence>
+          {avatarPickerMode && (
+            <AvatarPickerModal
+              key="avatar-picker-modal"
+              title="選擇專屬頭像"
+              displayName={
+                avatarPickerMode === 'owner_init'
+                  ? ownerName || '你'
+                  : avatarPickerMode === 'register'
+                    ? registerName || '你'
+                    : avatarPickerMode === 'invite'
+                      ? inviteDisplayName || '你'
+                      : authStatus?.user?.displayName || '你'
+              }
+              userId={
+                avatarPickerMode === 'self' ? authStatus?.user?.id : undefined
+              }
+              initialAvatar={
+                avatarPickerMode === 'owner_init'
+                  ? ownerAvatar
+                  : avatarPickerMode === 'register'
+                    ? registerAvatar
+                    : avatarPickerMode === 'invite'
+                      ? inviteAvatar
+                      : authStatus?.user?.avatar || ''
+              }
+              saving={savingSelfAvatar}
+              onDismissStart={
+                resumePersonalSettingsAfterAvatarRef.current
+                  ? undefined
+                  : handleModalDismissStart
+              }
               onClose={() => {
-                setBatchDrafts(null);
-                setBatchSourceLabel(undefined);
-                setEditingBatchIndex(null);
+                setAvatarPickerMode(null);
+                if (resumePersonalSettingsAfterAvatarRef.current) {
+                  resumePersonalSettingsAfterAvatarRef.current = false;
+                  setPersonalSettingsOpen(true);
+                }
               }}
-              onEditOne={(draft, idx) => {
-                setEditingExpense(null);
-                setEditingBatchIndex(idx);
-                setPrefillDraft(draft);
-                setExpenseModalOpen(true);
-              }}
-              onRemoveOne={(idx) => {
-                setBatchDrafts((prev) => {
-                  if (!prev) return null;
-                  const next = prev.filter((_, i) => i !== idx);
-                  return next.length > 0 ? next : null;
-                });
-              }}
-              onSavedAll={async (savedCount) => {
-                markSelfMutation();
-                setBatchDrafts(null);
-                setBatchSourceLabel(undefined);
-                setEditingBatchIndex(null);
-                await refreshTripData(activeTrip.id);
-                setNotice(`已一次入帳 ${savedCount} 筆消費`);
+              onSave={async (nextAvatar) => {
+                if (avatarPickerMode === 'owner_init') {
+                  setOwnerAvatar(nextAvatar);
+                  setAvatarPickerMode(null);
+                  return;
+                }
+                if (avatarPickerMode === 'register') {
+                  setRegisterAvatar(nextAvatar);
+                  setAvatarPickerMode(null);
+                  return;
+                }
+                if (avatarPickerMode === 'invite') {
+                  setInviteAvatar(nextAvatar);
+                  setAvatarPickerMode(null);
+                  return;
+                }
+                setSavingSelfAvatar(true);
+                try {
+                  const res = await fetch('/api/auth/profile', {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ avatar: nextAvatar }),
+                  });
+                  if (!res.ok) {
+                    const err = (await res.json()) as { error?: string };
+                    throw new Error(err.error || '更新頭像失敗');
+                  }
+                  setAvatarPickerMode(null);
+                  if (resumePersonalSettingsAfterAvatarRef.current) {
+                    resumePersonalSettingsAfterAvatarRef.current = false;
+                    setPersonalSettingsOpen(true);
+                  }
+                  await refreshAuthAndTrips();
+                  if (activeTripId) await refreshTripData(activeTripId);
+                  setNotice('已更新我的專屬頭像');
+                } catch (err) {
+                  setNotice(err instanceof Error ? err.message : '更新頭像失敗');
+                } finally {
+                  setSavingSelfAvatar(false);
+                }
               }}
             />
           )}
-      </Suspense>
+        </AnimatePresence>
 
-      {/* Clean Minimalist Quick Natural-Language Expense Modal (Text OR Voice, Single OR Multi) */}
-      {quickTextOpen && activeTrip && (
-        <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 sm:items-center sm:p-4"
-          onClick={closeQuickEntryModal}
-        >
-          <div
-            className="w-full max-w-md rounded-t-3xl p-5 shadow-2xl space-y-4 sm:rounded-3xl"
-            style={{
-              background: 'var(--card)',
-              color: 'var(--ink)',
-              border: '1px solid var(--border)',
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Sparkles
-                  className="h-5 w-5"
-                  style={{ color: 'var(--brand)' }}
-                />
-                <div>
-                  <h2 className="text-base font-bold">一句話快記</h2>
-                  <p className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                    打字或語音說出誰付、金額與誰分 · 一次多筆也行
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={closeQuickEntryModal}
-                className="rounded-full p-1.5"
-                style={{ background: 'var(--subtle)', color: 'var(--muted)' }}
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div
-              className="rounded-2xl p-3 space-y-2"
-              style={{
-                background: 'var(--subtle)',
-                border: '1px solid var(--border)',
+        {/* Create New Ledger Modal */}
+        <AnimatePresence>
+          {createTripOpen && authStatus?.authenticated && (
+            <CreateTripModal
+              key="create-trip-modal"
+              onDismissStart={handleModalDismissStart}
+              onClose={() => setCreateTripOpen(false)}
+              onCreated={async (newTripId, newTripName) => {
+                await refreshAuthAndTrips();
+                setActiveTripId(newTripId);
+                setActiveTab('expenses');
+                setNotice(`已建立新帳本「${newTripName}」`);
               }}
-            >
-              <textarea
-                rows={3}
-                value={quickTextInput}
-                disabled={quickTextBusy || quickRecording}
-                onChange={(e) => setQuickTextInput(e.target.value)}
-                placeholder={
-                  quickRecording
-                    ? '正在聽你說話，說完再點一次停止鍵…'
-                    : activeTrip.targetLanguage === 'ko'
-                      ? '例：明洞烤肉爸爸刷 112000 韓元，阿嬤沒吃；咖啡廳 18000 韓元平分'
-                      : '例：一蘭拉麵爸爸刷 9800 日幣，阿嬤沒吃；星巴克 1200 日幣平分'
-                }
-                className="w-full resize-none bg-transparent text-sm leading-relaxed focus:outline-none disabled:opacity-60"
-                style={{ color: 'var(--ink)' }}
-              />
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={quickTextBusy || quickRecording}
-                  onClick={() =>
-                    setQuickTextInput(
-                      activeTrip.targetLanguage === 'ko'
-                        ? '明洞烤肉爸爸刷 112000 韓元，阿嬤沒吃；咖啡廳我先付 18000 韓元大家平分'
-                        : '一蘭拉麵爸爸刷 9800 日幣，阿嬤沒吃；星巴克我先付 1200 日幣大家平分'
-                    )
-                  }
-                  className="text-[11px] font-medium transition hover:opacity-80 disabled:opacity-40"
-                  style={{ color: 'var(--brand)' }}
-                >
-                  填入範例試試
-                </button>
-                {quickTextInput.trim() && !quickTextBusy && (
-                  <button
-                    type="button"
-                    onClick={() => setQuickTextInput('')}
-                    className="text-[11px]"
-                    style={{ color: 'var(--muted)' }}
-                  >
-                    清除
-                  </button>
-                )}
-              </div>
-            </div>
+            />
+          )}
+        </AnimatePresence>
 
-            {quickTextBusy && (
-              <AiThinkingIndicator
-                steps={[
-                  'AI 正在理解你的消費內容…',
-                  '自動辨識誰付錢與分攤對象…',
-                  '整理金額與分類草稿中…',
-                ]}
+        {/* Scan QR Code / Paste Link to Join Another Ledger */}
+        <AnimatePresence>
+          {joinRoomOpen && authStatus?.authenticated && (
+            <JoinRoomQrModal
+              key="join-room-modal"
+              busy={busy}
+              onDismissStart={handleModalDismissStart}
+              onClose={() => setJoinRoomOpen(false)}
+              onJoin={handleJoinRoomByToken}
+            />
+          )}
+        </AnimatePresence>
+
+        {/* Quick Product Price Calculator Modal */}
+        <AnimatePresence>
+          {priceCalcOpen && activeTrip && (
+            <PriceCalcModal
+              key="price-calc-modal"
+              trip={activeTrip}
+              personalFxFeeBps={
+                activeTrip.myFxFeeBps ?? authStatus?.user?.personalFxFeeBps ?? null
+              }
+              personalCashbackBps={
+                activeTrip.myCashbackBps ?? authStatus?.user?.personalCashbackBps ?? null
+              }
+              onDismissStart={handleModalDismissStart}
+              onClose={() => setPriceCalcOpen(false)}
+              onNotify={setNotice}
+            />
+          )}
+        </AnimatePresence>
+
+        {/* In-Place Receipt Capture Modal with Non-Blocking Background Parse Pill */}
+        <AnimatePresence>
+          {receiptCaptureOpen && activeTrip && (
+            <ReceiptCaptureModal
+              key="receipt-capture-modal"
+              trip={activeTrip}
+              onDismissStart={handleModalDismissStart}
+              onClose={() => setReceiptCaptureOpen(false)}
+              onNotify={setNotice}
+              onGoToAiSettings={() => openPersonalSettings('personal_ai')}
+              onReadyDrafts={(drafts, label) => {
+                setReceiptCaptureOpen(false);
+                openParsedDrafts(drafts, label);
+              }}
+              onStartBackgroundParse={(photos, hintText, audioDataUrl) => {
+                const targetTripId = activeTrip.id;
+                const jobId = bgReceiptJobIdRef.current + 1;
+                bgReceiptJobIdRef.current = jobId;
+                setBgReceiptParse({
+                  status: 'parsing',
+                  jobId,
+                  photoCount: photos.length,
+                });
+                void import('./lib/receipt-draft')
+                  .then(({ parseReceiptsToDrafts }) =>
+                    parseReceiptsToDrafts(
+                      targetTripId,
+                      photos,
+                      hintText,
+                      audioDataUrl,
+                      { notifyOnComplete: true }
+                    )
+                  )
+                  .then(({ drafts, singleMismatch, mismatchCount }) => {
+                    if (bgReceiptJobIdRef.current !== jobId) return;
+                    setBgReceiptParse({
+                      status: 'ready',
+                      jobId,
+                      drafts,
+                      label: '收據辨識草稿',
+                      hasMismatch: Boolean(singleMismatch || mismatchCount > 0),
+                    });
+                  })
+                  .catch((err) => {
+                    if (bgReceiptJobIdRef.current !== jobId) return;
+                    setBgReceiptParse({
+                      status: 'error',
+                      jobId,
+                      message:
+                        err instanceof Error ? err.message : '收據背景辨識失敗',
+                    });
+                  });
+              }}
+            />
+          )}
+        </AnimatePresence>
+
+        {/* Batch Multi-Expense Drafts Review Modal */}
+        <AnimatePresence>
+          {batchDrafts &&
+            batchDrafts.length > 0 &&
+            !expenseModalOpen &&
+            activeTrip &&
+            authStatus?.user && (
+              <BatchDraftsModal
+                key="batch-drafts-modal"
+                trip={activeTrip}
+                members={members}
+                currentUserId={authStatus.user.id}
+                personalCashFxRate={authStatus.user.personalCashFxRate ?? null}
+                drafts={batchDrafts}
+                sourceLabel={batchSourceLabel}
+                onDismissStart={handleModalDismissStart}
+                onClose={() => {
+                  setBatchDrafts(null);
+                  setBatchSourceLabel(undefined);
+                  setEditingBatchIndex(null);
+                }}
+                onEditOne={(draft, idx) => {
+                  setEditingExpense(null);
+                  setEditingBatchIndex(idx);
+                  setExpenseModalInitialSection(undefined);
+                  setExpenseModalInitialDetent(undefined);
+                  setExpenseEditFromHandoff(false);
+                  setPrefillDraft(draft);
+                  setExpenseModalOpen(true);
+                }}
+                onRemoveOne={(idx) => {
+                  setBatchDrafts((prev) => {
+                    if (!prev) return null;
+                    const next = prev.filter((_, i) => i !== idx);
+                    return next.length > 0 ? next : null;
+                  });
+                }}
+                onSavedAll={async (savedCount) => {
+                  markSelfMutation();
+                  setBatchDrafts(null);
+                  setBatchSourceLabel(undefined);
+                  setEditingBatchIndex(null);
+                  await refreshTripData(activeTrip.id);
+                  setNotice(`已一次入帳 ${savedCount} 筆消費`);
+                }}
               />
             )}
+        </AnimatePresence>
+      </Suspense>
 
-            <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                disabled={quickTextBusy}
-                onClick={() => void handleToggleQuickVoiceRecord()}
-                className="inline-flex h-12 shrink-0 items-center justify-center gap-2 rounded-2xl px-4 text-sm font-semibold transition disabled:opacity-45"
-                style={
-                  quickRecording
-                    ? { background: 'var(--danger)', color: '#ffffff' }
-                    : {
-                        background: 'var(--subtle)',
-                        color: 'var(--ink)',
-                        border: '1px solid var(--border)',
-                      }
-                }
-              >
-                {quickRecording ? (
-                  <>
-                    <Square className="h-4 w-4 fill-current" />
-                    <span className="tabular-nums">
-                      0:{String(quickRecordSeconds).padStart(2, '0')} 停止
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <Mic className="h-4 w-4" style={{ color: 'var(--brand)' }} />
-                    <span>語音</span>
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                disabled={quickTextBusy || quickRecording || !quickTextInput.trim()}
-                onClick={handleQuickTextParse}
-                className="inline-flex h-12 flex-1 items-center justify-center gap-1.5 rounded-2xl text-sm font-semibold text-white disabled:opacity-45"
-                style={{ background: 'var(--brand)' }}
-              >
-                {quickTextBusy ? (
-                  <AiThinkingIndicator compact steps={['AI 解析中…']} />
-                ) : (
-                  <>
-                    <Sparkles className="h-4 w-4" />
-                    <span>解析成草稿</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Cohesive Apple Bottom Sheet: Quick Natural-Language Expense Modal */}
+      <AnimatePresence>
+        {quickTextOpen && activeTrip && (
+          <QuickTextExpenseSheet
+            key="quick-text-sheet"
+            trip={activeTrip}
+            defaultCurrency={quickDefaultCurrency}
+            inputText={quickTextInput}
+            busy={quickTextBusy}
+            recording={quickRecording}
+            recordSeconds={quickRecordSeconds}
+            onChangeCurrency={setQuickDefaultCurrency}
+            onChangeInputText={setQuickTextInput}
+            onToggleVoice={() => void handleToggleQuickVoiceRecord()}
+            onSubmit={() => void handleQuickTextParse()}
+            onGoToAiSettings={() => openPersonalSettings('personal_ai')}
+            onDismissStart={handleModalDismissStart}
+            onClose={closeQuickEntryModal}
+          />
+        )}
+      </AnimatePresence>
 
-      {/* Lazy-Loaded Expense Detail & Add/Edit Modals */}
+      {/* iOS Long-Press Expense Quick Peek Overlay */}
+      <AnimatePresence>
+        {peekExpense && authStatus?.user && (
+          <ExpenseQuickPeek
+            key={`peek-${peekExpense.id}`}
+            expense={peekExpense}
+            members={members}
+            currentUserId={authStatus.user.id}
+            canEdit={canEditExpense(peekExpense)}
+            onClose={() => setPeekExpense(null)}
+            onOpenDetail={() => {
+              const target = peekExpense;
+              setPeekExpense(null);
+              setDetailExpense(target);
+            }}
+            onEdit={() => {
+              const target = peekExpense;
+              setPeekExpense(null);
+              setEditingExpense(target);
+              setPrefillDraft(null);
+              setExpenseModalInitialSection(undefined);
+              setExpenseModalInitialDetent(undefined);
+              setExpenseEditFromHandoff(false);
+              setExpenseModalOpen(true);
+            }}
+            onTogglePin={() => {
+              const target = peekExpense;
+              setPeekExpense(null);
+              void handleTogglePinExpense(target);
+            }}
+            onDelete={() => {
+              const target = peekExpense;
+              setPeekExpense(null);
+              setPendingDeleteExpense(target);
+            }}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Lazy-Loaded Expense Detail & Add/Edit Modals (Seamless Detail -> Edit Morph Handoff) */}
       <Suspense fallback={null}>
         {detailExpense && authStatus?.user && (
           <ExpenseDetailModal
             expense={detailExpense}
             members={members}
             currentUserId={authStatus.user.id}
+            canEdit={canEditExpense(detailExpense)}
+            onDismissStart={handleModalDismissStart}
             onClose={() => setDetailExpense(null)}
-            onEdit={() => {
+            onTogglePin={() => void handleTogglePinExpense(detailExpense)}
+            onDelete={() => setPendingDeleteExpense(detailExpense)}
+            onEdit={(section?: ExpenseEditSection, currentDetent?: SheetDetent) => {
               const target = detailExpense;
+              setExpenseEditFromHandoff(true);
               setDetailExpense(null);
               setEditingExpense(target);
               setPrefillDraft(null);
+              setExpenseModalInitialSection(section);
+              setExpenseModalInitialDetent(currentDetent);
               setExpenseModalOpen(true);
             }}
           />
@@ -2654,13 +8211,40 @@ export default function App() {
             trip={activeTrip}
             members={members}
             currentUserId={authStatus.user.id}
+            personalFxFeeBps={
+              activeTrip.myFxFeeBps ?? authStatus.user.personalFxFeeBps ?? null
+            }
+            personalCashbackBps={
+              activeTrip.myCashbackBps ?? authStatus.user.personalCashbackBps ?? null
+            }
+            personalDefaultCurrency={
+              authStatus.user.personalDefaultCurrency ?? null
+            }
+            personalCashFxRate={authStatus.user.personalCashFxRate ?? null}
             editingExpense={editingExpense}
             prefillDraft={prefillDraft}
+            initialSection={expenseModalInitialSection}
+            initialDetent={expenseModalInitialDetent}
+            fromHandoff={expenseEditFromHandoff}
+            onDismissStart={
+              batchDrafts && batchDrafts.length > 0
+                ? undefined
+                : handleModalDismissStart
+            }
             onClose={() => {
               setExpenseModalOpen(false);
+              setExpenseEditFromHandoff(false);
               setEditingExpense(null);
               setPrefillDraft(null);
+              setExpenseModalInitialSection(undefined);
+              setExpenseModalInitialDetent(undefined);
               setEditingBatchIndex(null);
+            }}
+            onQueueSave={enqueueExpenseSave}
+            onNotify={setNotice}
+            onDeleted={async () => {
+              markSelfMutation();
+              await refreshTripData(activeTrip.id);
             }}
             onSaved={async () => {
               markSelfMutation();
@@ -2673,13 +8257,92 @@ export default function App() {
                 });
                 setEditingBatchIndex(null);
               }
-              setNotice(
-                editingExpense ? '已更新帳目並重新計算結算' : '已新增消費紀錄'
-              );
             }}
           />
         )}
       </Suspense>
-    </div>
+
+      {/* Expense Delete Confirmation Dialog (Prevents Accidental 1-Tap Data Loss) */}
+      <ConfirmDialog
+        open={Boolean(pendingDeleteExpense)}
+        title={
+          pendingDeleteExpense
+            ? `刪除「${pendingDeleteExpense.title}」？`
+            : '刪除此筆消費？'
+        }
+        description="刪除後無法復原，並會立即重新計算全團結算金額。"
+        confirmLabel="確認刪除"
+        confirmTone="danger"
+        busy={deletingExpenseBusy}
+        onConfirm={async () => {
+          if (!pendingDeleteExpense) return;
+          setDeletingExpenseBusy(true);
+          try {
+            await handleDeleteExpenseRow(pendingDeleteExpense);
+            setPendingDeleteExpense(null);
+          } finally {
+            setDeletingExpenseBusy(false);
+          }
+        }}
+        onCancel={() => {
+          if (!deletingExpenseBusy) setPendingDeleteExpense(null);
+        }}
+      />
+
+      {/* Personal Settings Modal (Suspense OUTSIDE AnimatePresence) */}
+      <Suspense fallback={null}>
+        <AnimatePresence>
+          {personalSettingsOpen && authStatus?.authenticated && authStatus.user && (
+            <PersonalSettingsModal
+              key="personal-settings-modal"
+              user={authStatus.user}
+              activeTrip={activeTrip}
+              workerVersionId={authStatus.workerVersionId}
+              initialSection={personalSettingsSection}
+              themeMode={themeMode}
+              onChangeThemeMode={setThemeMode}
+              elderFont={elderFont}
+              onToggleElderFont={toggleElderFont}
+              joinChannelPaused={Boolean(authStatus.joinChannelPaused)}
+              deviceBindPaused={Boolean(authStatus.deviceBindPaused)}
+              maintenanceMode={Boolean(authStatus.maintenanceMode)}
+              loginPaused={Boolean(authStatus.loginPaused)}
+              syncPrefs={syncPrefs}
+              onChangeSyncPrefs={updateSyncPrefs}
+              onToggleJoinChannel={handleToggleJoinChannel}
+              onToggleDeviceBind={handleToggleDeviceBind}
+              onToggleMaintenance={handleToggleMaintenance}
+              onToggleLoginPaused={handleToggleLoginPaused}
+              onEnsureStepUp={() => ensureStepUp(true)}
+              onUpdated={async () => {
+                markSelfMutation();
+                await refreshAuthAndTrips();
+                if (activeTripId) await refreshTripData(activeTripId);
+              }}
+              onAccountDeleted={async () => {
+                setTrips([]);
+                setMembers([]);
+                setExpenses([]);
+                setSettlement(null);
+                setLatestInvite(null);
+                setPendingRoomJoin(null);
+                setPersonalSettingsOpen(false);
+                await refreshAuthAndTrips();
+                setNotice('帳號已刪除');
+              }}
+              onNotify={setNotice}
+              onOpenAvatarPicker={() => {
+                resumePersonalSettingsAfterAvatarRef.current = true;
+                setPersonalSettingsOpen(false);
+                setAvatarPickerMode('self');
+              }}
+              onDismissStart={handleModalDismissStart}
+              onClose={() => setPersonalSettingsOpen(false)}
+              busy={busy}
+            />
+          )}
+        </AnimatePresence>
+      </Suspense>
+    </MotionConfig>
   );
 }

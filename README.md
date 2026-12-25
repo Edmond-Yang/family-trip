@@ -50,7 +50,7 @@ Cloudflare Workers + Hono API (src/worker/)
 | `vite.config.ts` | Vite 建置設定，含 `vendor-react` / `vendor-webauthn` / `vendor-icons` 分塊快取與本機 `/api` 代理。 |
 | `index.html` | PWA HTML 入口，宣告 manifest、iOS 主畫面圖示與安全區域 viewport。 |
 | `public/manifest.webmanifest` | PWA 應用程式資訊（名稱、獨立視窗模式、主題色）。 |
-| `public/icon.svg` | 應用程式向量圖示。 |
+| `public/icon-192.png` / `public/icon-dark-192.png` | 應用程式圖示（淺色／深色）。 |
 | `.dev.vars.example` | 本機開發環境變數範本（複製為 `.dev.vars` 後填入 `SESSION_SECRET` 與 `GEMINI_API_KEY`）。 |
 
 ### 資料庫遷移 (`migrations/`)

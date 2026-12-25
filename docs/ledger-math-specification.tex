@@ -1,0 +1,713 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+% Theorem-like environments
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}[section]
+\newtheorem{example}{Example}[section]
+\newtheorem{invariant}{Invariant}[section]
+
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{corollary}[theorem]{Corollary}
+
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}[section]
+
+% Convenience operators
+\DeclareMathOperator{\Alloc}{Alloc}
+\DeclareMathOperator{\AllocCap}{AllocCap}
+\DeclareMathOperator{\round}{round}
+\DeclareMathOperator{\sgn}{sgn}
+
+\title{\textbf{Kairos Travel Ledger: Formal Mathematical Specification of Multi-Currency Expense Accounting, Integer Apportionment, and Debt Settlement}}
+\author{Engineering \& Mathematical Reference Specification\\\texttt{src/shared/ledger-math.ts} \& \texttt{src/worker/ai-routes.ts}}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This specification provides a self-contained, publication-grade mathematical formalization of the Kairos multi-currency group expense and settlement engine. All ledger calculations operate in exact integer minor units to eliminate floating-point accumulation drift. We formally define and prove the core invariants governing: (i) exact signed integer apportionment via the Hamilton (Largest Remainder) method with arbitrary-precision integer Euclidean division; (ii) foreign-currency normalization, included-tax exclusion, mixed-rate (8\%/10\%) line-item tax folding, and receipt optical character recognition (OCR) reconciliation; (iii) base-currency (TWD) conversion supporting both estimated exchange rates and credit-card statement reconciliation with overseas fees, dual-currency tax refunds, and shared versus payer-kept cashback; (iv) all four expense splitting modes, including zero-subtotal fallback and exact capped water-filling integer allocation for asymmetric equal tax refunds; (v) trip-level balance aggregation with prepayments and exclusion rules; and (vi) greedy minimal-transfer and single-hub debt settlement algorithms with formal termination and transfer-count bounds.
+\end{abstract}
+
+\tableofcontents
+\vspace{1em}
+
+% ============================================================================
+\section{Data Model and Integer Minor-Unit Representation}
+\label{sec:data-model}
+% ============================================================================
+
+\subsection{Why Integer Minor Units}
+Binary floating-point arithmetic (IEEE~754 \texttt{binary64}) cannot represent most decimal fractions exactly (e.g., $0.1 + 0.2 \neq 0.3$), causing cumulative rounding drift across multi-item receipts, currency conversions, and multi-day group trips. Even a single-unit discrepancy breaks double-entry ledger balance ($\sum_{u} B_u \neq 0$) and produces irreconcilable settlement transfers.
+
+To eliminate representation drift by construction, Kairos represents every monetary quantity as an \textbf{exact integer in minor currency units}:
+\begin{itemize}[noitemsep]
+    \item $1\text{ minor unit} = 1\text{ JPY}$ (Japanese Yen) or $1\text{ KRW}$ (South Korean Won) for zero-decimal foreign currencies;
+    \item $1\text{ minor unit} = 1\text{ TWD}$ (New Taiwan Dollar, \texttt{NT\$}) for the trip base currency;
+    \item percentage rates for overseas transaction fees and card cashback are represented as non-negative integer \textbf{basis points} ($\text{bps} \in \mathbb{Z}_{\ge 0}$), where $1\text{ bps} = 10^{-4}$ (e.g., $150\text{ bps} = 1.50\%$).
+\end{itemize}
+All integer inputs are validated via \texttt{assertNonNegativeInt}, enforcing $x \in \mathbb{Z}_{\ge 0}$ before arithmetic begins. Exchange rates $r$ (\texttt{fxRate}) are validated to satisfy $r \in \mathbb{R}_{>0}$ and $\operatorname{isFinite}(r)$.
+
+\subsection{Rounding Conventions and Signed-Zero Normalization}
+Whenever continuous quantities (exchange-rate products or basis-point percentages) are mapped into integer minor units, Kairos applies half-up rounding matching JavaScript's \texttt{Math.round} on non-negative operands:
+\begin{equation}
+    \round(x) = \left\lfloor x + \tfrac{1}{2} \right\rfloor \qquad (x \ge 0).
+\end{equation}
+Implied statement exchange rates are formatted to four decimal places via
+\begin{equation}
+    \round_4(x) = \frac{\round(10^4 x)}{10^4}.
+\end{equation}
+Finally, all signed integer allocations normalize IEEE~754 negative zero ($-0$) to canonical integer zero ($0$) so structural equality and serialization remain deterministic across runtimes.
+
+\subsection{Symbol Reference}
+Table~\ref{tab:symbols} maps the mathematical notation used throughout this specification to the canonical TypeScript schema in \texttt{src/shared/ledger-math.ts}.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Symbol} & \textbf{Code Identifier} & \textbf{Domain \& Meaning} \\
+\midrule
+$S$ & \texttt{subtotalMinor} & Foreign item subtotal ($\in \mathbb{Z}_{\ge 0}$) \\
+$\tau_{\text{ext}}$ & \texttt{taxMinor} & Exclusive (additive) foreign tax ($\in \mathbb{Z}_{\ge 0}$) \\
+$\tau_{\text{inc}}$ & \texttt{includedTaxMinor} & Informational tax already included in $S$ ($\in \mathbb{Z}_{\ge 0}$) \\
+$\text{tip}$ & \texttt{tipMinor} & Foreign tip or service charge ($\in \mathbb{Z}_{\ge 0}$) \\
+$d$ & \texttt{discountMinor} & Whole-order / cart-level foreign discount ($\in \mathbb{Z}_{\ge 0}$) \\
+$r_{\text{fx}}$ & \texttt{taxRefundMinor} & Foreign-currency tax refund ($\in \mathbb{Z}_{\ge 0}$) \\
+$R_{\text{base}}$ & \texttt{taxRefundBaseMinor} & Direct base-currency (TWD) tax refund ($\in \mathbb{Z}_{\ge 0}$) \\
+$G, N$ & \texttt{grossForeignMinor}, \texttt{netForeignMinor} & Gross and net foreign totals ($\in \mathbb{Z}_{\ge 0}$) \\
+$r, r_{\text{eff}}$ & \texttt{fxRate}, \texttt{effectiveFxRate} & Configured and implied FX rates ($1\text{ FX} \to r\text{ TWD}$) \\
+$\phi_{\text{bps}}$ & \texttt{fxFeeBps} & Overseas card fee in basis points ($\in \mathbb{Z}_{\ge 0}$) \\
+$c_{\text{bps}}$ & \texttt{cashbackBps} & Percentage card cashback in basis points ($\in \mathbb{Z}_{\ge 0}$) \\
+$c_{\text{fix}}$ & \texttt{cashbackFixedBase} & Fixed base-currency (TWD) cashback ($\in \mathbb{Z}_{\ge 0}$) \\
+$\sigma_{\text{cb}}$ & \texttt{cashbackShared} & $\in \{0, 1\}$; $1$ reduces split total, $0$ payer keeps \\
+$B_{\text{stmt}}$ & \texttt{actualBaseBeforeFeeMinor} & Optional exact billed TWD principal ($\in \mathbb{Z}_{\ge 0} \cup \{\bot\}$) \\
+$F_{\text{stmt}}$ & \texttt{actualFxFeeBaseMinor} & Optional exact billed TWD fee ($\in \mathbb{Z}_{\ge 0} \cup \{\bot\}$) \\
+$B_{\text{ovr}}$ & \texttt{overrideBaseTotalMinor} & Optional final TWD total override ($\in \mathbb{Z}_{\ge 0} \cup \{\bot\}$) \\
+$B_0$ & \texttt{baseBeforeFeeMinor} & Base-currency principal before FX fee ($\in \mathbb{Z}_{\ge 0}$) \\
+$F_{\text{base}}$ & \texttt{fxFeeBaseMinor} & Computed or billed overseas fee in TWD ($\in \mathbb{Z}_{\ge 0}$) \\
+$C_{\text{base}}$ & \texttt{cashbackBaseMinor} & Computed total card cashback in TWD ($\in \mathbb{Z}_{\ge 0}$) \\
+$B_{\text{final}}$ & \texttt{finalBaseTotalMinor} & Final reconciled base-currency expense total ($\in \mathbb{Z}_{\ge 0}$) \\
+$f_u, b_u$ & \texttt{owedForeignMinor}, \texttt{owedBaseMinor} & Participant $u$'s foreign and base-currency share ($\in \mathbb{Z}_{\ge 0}$) \\
+$B_u$ & \texttt{netBalanceBase} & Member $u$'s trip-level net balance ($\in \mathbb{Z}$) \\
+\bottomrule
+\end{tabular}
+\caption{Primary mathematical notation and corresponding fields in \texttt{src/shared/ledger-math.ts}.}
+\label{tab:symbols}
+\end{table}
+
+% ============================================================================
+\section{Hamilton / Largest-Remainder Integer Allocation}
+\label{sec:hamilton}
+% ============================================================================
+
+Every proportional or equal integer split in Kairos reduces to a single deterministic primitive: \texttt{allocateByWeights}, implementing the \textbf{Hamilton (Largest Remainder) method} over arbitrary signed integers.
+
+\subsection{Formal Definition}
+\begin{definition}[Hamilton Integer Allocation $\Alloc$]
+Let $T \in \mathbb{Z}$ be a signed integer total and let $\mathcal{W} = \{(u_1, w_1), \dots, (u_n, w_n)\}$ be a sequence of distinct participant identifiers $u_i$ with finite real weights $w_i \in \mathbb{R}$. Define the active index set $I^+ = \{i \in \{1,\dots,n\} : w_i > 0\}$.
+\begin{itemize}
+    \item If $I^+ = \emptyset$ and $T = 0$, then $a_i = 0$ for all $i \in \{1,\dots,n\}$.
+    \item If $I^+ = \emptyset$ and $T \neq 0$, the allocation is undefined and raises an error.
+    \item Otherwise ($I^+ \neq \emptyset$), let $s = -1$ if $T < 0$ and $s = +1$ if $T \ge 0$, let $A = |T| \in \mathbb{Z}_{\ge 0}$, and let $W = \sum_{i \in I^+} w_i > 0$.
+\end{itemize}
+For every active entry $i \in I^+$, define its exact real quota, integer floor, and fractional remainder:
+\begin{equation}
+    q_i = \frac{A \cdot w_i}{W}, \qquad f_i = \lfloor q_i \rfloor, \qquad \rho_i = q_i - f_i \in [0, 1).
+\end{equation}
+Let the unallocated remainder count be
+\begin{equation}
+    R = A - \sum_{i \in I^+} f_i.
+\end{equation}
+Sort $I^+$ into a strict total order $\pi$ by descending remainder $\rho_i$, breaking ties deterministically by ascending lexicographical order of identifier $u_i$ (\texttt{a.id.localeCompare(b.id)}). Assign bonus $\delta_i = 1$ to the first $R$ entries in $\pi$ and $\delta_i = 0$ to all remaining active entries. The output allocation is
+\begin{equation}
+    a_i = \Alloc(T, \mathcal{W})_{u_i} =
+    \begin{cases}
+        s \cdot (f_i + \delta_i), & i \in I^+, \\
+        0, & i \notin I^+.
+    \end{cases}
+\end{equation}
+\end{definition}
+
+\subsection{Exact Integer Euclidean Arithmetic and Elimination of ULP Drift}
+Whenever all active weights are integers ($w_i \in \mathbb{Z}_{>0}$ for all $i \in I^+$)---which holds universally for \texttt{equal}, \texttt{itemized}, base-currency projection, and integer \texttt{shares}---Kairos computes floors and remainders via exact arbitrary-precision Euclidean division (\texttt{BigInt}):
+\begin{equation}
+    A \cdot w_i = W \cdot f_i + \hat{r}_i, \qquad f_i = \left\lfloor \frac{A \cdot w_i}{W} \right\rfloor, \qquad \hat{r}_i = (A \cdot w_i) \bmod W \in \{0, 1, \dots, W - 1\}.
+\end{equation}
+Because $\rho_i = \hat{r}_i / W$ and $W > 0$ is shared by all active entries, ordering by $\hat{r}_i$ is mathematically identical to ordering by $\rho_i$ while eliminating floating-point rounding artifacts.
+
+\begin{remark}[IEEE~754 Remainder Tie-Breaking Anomaly]
+Consider $T = 100$ with integer weights $(w_a, w_b, w_c) = (1, 1, 4)$ ($W = 6$). The true exact remainders are all equal: $\rho_a = \rho_b = \rho_c = \tfrac{4}{6} = \tfrac{2}{3}$. Under deterministic lexicographical tie-breaking, the $R = 2$ remainder units must go to $a$ and $b$, yielding $(17, 17, 66)$. However, in IEEE~754 \texttt{binary64}, $100/6 - 16 \approx 0.6666666666666679$ whereas $400/6 - 66 \approx 0.6666666666666714$ due to a 2-bit exponent shift during subtraction, which would falsely award a bonus unit to $c$. Exact \texttt{BigInt} Euclidean division evaluates $\hat{r}_a = \hat{r}_b = \hat{r}_c = 4$ exactly and guarantees deterministic lexicographical tie-breaking. For non-integer share weights (e.g., $w_i \in \mathbb{R}_{>0} \setminus \mathbb{Z}$), the engine falls back to \texttt{binary64} quotas with a defensive negative-residual guard ensuring exact sum preservation even under extreme floating-point under-summing.
+\end{remark}
+
+\subsection{Proof of Exact Sum Invariant and Structural Properties}
+\begin{theorem}[Exact Sum Invariant and Quota Property of $\Alloc$]
+\label{thm:hamilton}
+For every integer $T \in \mathbb{Z}$ and every finite weight set $\mathcal{W}$ with $I^+ \neq \emptyset$ (assuming exact rational quotas, as realized for all integer weights):
+\begin{enumerate}[label=(\roman*)]
+    \item Let $P = \{i \in I^+ : \rho_i > 0\}$ be the set of active entries with strictly positive remainder. Then $R \in \mathbb{Z}$ satisfies
+    \begin{equation}
+        R = 0 \quad \text{if } P = \emptyset, \qquad\text{and}\qquad 1 \le R \le |P| - 1 < |I^+| \quad \text{if } P \neq \emptyset.
+    \end{equation}
+    \item \textbf{Exact Sum Conservation:} $\displaystyle \sum_{i=1}^{n} a_i = T$.
+    \item \textbf{Lower/Upper Quota and Zero-Remainder Preservation:} For every $i \in I^+$, $\lfloor q_i \rfloor \le |a_i| \le \lceil q_i \rceil$; moreover, if $\rho_i = 0$ then $\delta_i = 0$ and $|a_i| = f_i = q_i$.
+    \item \textbf{Sign Equivariance:} $\Alloc(-T, \mathcal{W})_{u_i} = -\Alloc(T, \mathcal{W})_{u_i}$ for all $i$.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+Since $W = \sum_{i \in I^+} w_i$, the exact quotas sum to $A$:
+\begin{equation}
+    \sum_{i \in I^+} q_i = \frac{A}{W} \sum_{i \in I^+} w_i = A.
+\end{equation}
+Therefore,
+\begin{equation}
+    R = A - \sum_{i \in I^+} f_i = \sum_{i \in I^+} (q_i - f_i) = \sum_{i \in I^+} \rho_i = \sum_{i \in P} \rho_i.
+\end{equation}
+Because $A$ and every $f_i$ are integers, $R \in \mathbb{Z}$. If $P = \emptyset$, then $R = 0$. If $P \neq \emptyset$, then $0 < \rho_i < 1$ for every $i \in P$, which implies
+\begin{equation}
+    0 < \sum_{i \in P} \rho_i < \sum_{i \in P} 1 = |P|.
+\end{equation}
+Since $R$ is an integer strictly between $0$ and $|P|$, it follows that $1 \le R \le |P| - 1 < |I^+|$, establishing (i).
+
+Because $R \le |I^+|$, exactly $R$ distinct active entries receive $\delta_i = 1$ and the rest receive $\delta_i = 0$, so $\sum_{i \in I^+} \delta_i = R$. Thus:
+\begin{equation}
+    \sum_{i=1}^{n} a_i = \sum_{i \in I^+} s \cdot (f_i + \delta_i) = s \cdot \left(\sum_{i \in I^+} f_i + R\right) = s \cdot A = T,
+\end{equation}
+proving (ii).
+
+For (iii), since $\delta_i \in \{0, 1\}$, we have $f_i \le f_i + \delta_i \le f_i + 1$. If $\rho_i = 0$, then $i \notin P$. Because $\pi$ ranks entries by descending $\rho_i$ and $R < |P|$ whenever $P \neq \emptyset$ (or $R = 0$ when $P = \emptyset$), every one of the top $R$ entries lies strictly inside $P$. Hence $\delta_i = 0$ and $|a_i| = f_i = q_i = \lceil q_i \rceil$. If $\rho_i > 0$, then $\lceil q_i \rceil = f_i + 1$, so $\lfloor q_i \rfloor \le |a_i| \le \lceil q_i \rceil$.
+
+Finally, (iv) follows directly because $A = |-T| = |T|$, $f_i$, $\rho_i$, $R$, and the ranking $\pi$ depend only on $A$ and $\mathcal{W}$, while $s$ flips sign identically (and $-0$ is normalized to $0$).
+\end{proof}
+
+\begin{corollary}[Bounded Proportional Sub-Allocation]
+\label{cor:bounded}
+Let $w_1, \dots, w_n \in \mathbb{Z}_{\ge 0}$ with $W = \sum_{i=1}^{n} w_i > 0$, and let $A \in \mathbb{Z}$ satisfy $0 \le A \le W$. Then $a_i = \Alloc(A, \{(u_i, w_i)\})_{u_i}$ satisfies $0 \le a_i \le w_i$ for every $i \in \{1, \dots, n\}$.
+\end{corollary}
+
+\begin{proof}
+If $w_i = 0$, then $i \notin I^+$ so $a_i = 0 = w_i$. If $w_i > 0$ and $A < W$, then $0 \le q_i = \frac{A \cdot w_i}{W} < w_i$. Since $w_i \in \mathbb{Z}$, $q_i < w_i$ implies $\lceil q_i \rceil \le w_i$, and Theorem~\ref{thm:hamilton}(iii) gives $0 \le a_i \le \lceil q_i \rceil \le w_i$. If $w_i > 0$ and $A = W$, then $q_i = w_i \in \mathbb{Z}$ has $\rho_i = 0$, so Theorem~\ref{thm:hamilton}(iii) yields $a_i = w_i$.
+\end{proof}
+
+% ============================================================================
+\section{Foreign-Currency Normalization and Receipt OCR Reconciliation}
+\label{sec:foreign-ocr}
+% ============================================================================
+
+\subsection{Gross and Net Foreign Totals}
+Given non-negative integer receipt components $(S, \tau_{\text{ext}}, \tau_{\text{inc}}, \text{tip}, d, r_{\text{fx}})$, the gross and net foreign-currency totals are defined by:
+\begin{align}
+    G &= S + \tau_{\text{ext}} + \text{tip} - d, \qquad \text{subject to } G \ge 0, \label{eq:gross-foreign} \\
+    N &= G - r_{\text{fx}}, \qquad\qquad\;\;\; \text{subject to } N \ge 0. \label{eq:net-foreign}
+\end{align}
+Violating either inequality ($d > S + \tau_{\text{ext}} + \text{tip}$ or $r_{\text{fx}} > G$) is rejected immediately as an invalid expense.
+
+\subsubsection{Exclusion of Included Tax (\texorpdfstring{$\tau_{\text{inc}}$}{includedTaxMinor})}
+Retail receipts in East Asia frequently display tax-inclusive prices (e.g., Japanese \emph{zeikomi} / \emph{uchizei} or Korean VAT / \emph{bugase}) alongside an informational breakdown of the embedded consumption tax. Recording that tax in $\tau_{\text{inc}}$ (\texttt{includedTaxMinor}) preserves audit transparency while strictly excluding $\tau_{\text{inc}}$ from Equations~\eqref{eq:gross-foreign}--\eqref{eq:net-foreign}, preventing double taxation.
+
+\subsubsection{Per-Item Discounts versus Whole-Order Discounts}
+Discounts are partitioned into two mutually exclusive categories to prevent double deduction:
+\begin{enumerate}[label=\textbf{Case \arabic*:}, leftmargin=4.2em]
+    \item \textbf{Per-item discount:} A line-specific markdown $d_k$ printed directly under item $k$ (list price $a_k^{\text{orig}}$) is folded into that item's net line amount $a_k = \max(0, a_k^{\text{orig}} - d_k)$ so only participants sharing item $k$ receive the discount; $d_k$ is \emph{not} added to $d$.
+    \item \textbf{Whole-order discount:} A receipt-wide coupon, member discount, or loyalty point redemption $d$ is recorded in \texttt{discountMinor} while leaving line items at their pre-coupon values $a_k$ with $\sum_{k=1}^{m} a_k = S$.
+\end{enumerate}
+Tax-free refunds ($r_{\text{fx}}$) are always stored separately from $d$ because tax refunds carry their own allocation policy (\texttt{proportional} vs.\ \texttt{equal}) and interact distinctively with credit-card statement reconciliation (Section~\ref{sec:base-conversion}).
+
+\subsection{Receipt OCR Reconciliation Invariant}
+When multimodal receipt parsing (\texttt{POST /api/trips/:tripId/ai/parse-image} in \texttt{src/worker/ai-routes.ts}) extracts line items $\{a_k\}_{k=1}^{m}$, additive tax $\tau_{\text{ext}}$, whole-order discount $d$, tax refund $r_{\text{fx}}$, and the receipt's printed payable total $P_{\text{printed}}$ (\texttt{receiptTotalMinor}), the backend enforces two deterministic checks.
+
+\subsubsection{Automatic Included-Tax Reclassification}
+If OCR extracts both $\tau_{\text{ext}} > 0$ and $P_{\text{printed}} > 0$, the parser compares the best residual discrepancy with and without adding $\tau_{\text{ext}}$ (where $S = \sum_{k=1}^{m} a_k$ when $m > 0$):
+\begin{align}
+    \varepsilon_{\text{with}} &= \min\!\Big(\big|S + \tau_{\text{ext}} - d - P_{\text{printed}}\big|,\; \big|S + \tau_{\text{ext}} - d - r_{\text{fx}} - P_{\text{printed}}\big|\Big), \\
+    \varepsilon_{\text{without}} &= \min\!\Big(\big|S - d - P_{\text{printed}}\big|,\; \big|S - d - r_{\text{fx}} - P_{\text{printed}}\big|\Big).
+\end{align}
+Whenever $\varepsilon_{\text{without}} < \varepsilon_{\text{with}}$, the extracted tax is strictly confirmed to be already embedded in the line items; the backend reclassifies $\tau_{\text{inc}} \leftarrow \tau_{\text{ext}}$ (if $\tau_{\text{inc}} = 0$) and resets $\tau_{\text{ext}} \leftarrow 0$.
+
+\subsubsection{OCR Balance Equation and Second-Pass Visual Verification}
+Let $S_{\text{ocr}} = \sum_{k=1}^{m} a_k$ when $m > 0$ (and $S_{\text{ocr}} = \texttt{subtotalMinor}$ when $m = 0$), and $N_{\text{ocr}} = S_{\text{ocr}} + \tau_{\text{ext}} - d - r_{\text{fx}}$ (receipts without a separate printed tip line). During extraction, the model invokes the deterministic server-side calculator tool \texttt{verify\_receipt\_math} across a bounded tool-calling loop to self-check candidate totals before emitting JSON. The backend then independently evaluates the OCR reconciliation discrepancy:
+\begin{equation}
+    \Delta = P_{\text{printed}} - \left(S_{\text{ocr}} + \tau_{\text{ext}} - d - r_{\text{fx}}\right).
+    \label{eq:ocr-reconcile}
+\end{equation}
+\begin{invariant}[Receipt OCR Reconciliation]
+A parsed receipt satisfies automatic arithmetic reconciliation (\texttt{mathCheck.ok = true}) if and only if $\Delta = 0$. Whenever $\Delta \neq 0$ with $P_{\text{printed}} > 0$ (whether $m > 0$ or $m = 0$), the server invokes an automated second-pass visual verification against the original receipt photo(s)---also equipped with \texttt{verify\_receipt\_math} and the exact residual $\Delta$---and adopts the revised extraction only if $|\Delta'|$ strictly improves upon $|\Delta|$. If $\Delta' \neq 0$ persists after the retry, the client displays a persistent reconciliation warning until the user balances the expense ($\Delta = 0$).
+\end{invariant}
+
+\subsection{Mixed-Tax (8\% / 10\%) Item Folding and Quantity Expansion}
+Japanese convenience stores, supermarkets, and drugstores routinely issue tax-exclusive receipts mixing reduced-rate food/beverages ($\gamma_k = 8\%$) with standard-rate consumer goods ($\gamma_k = 10\%$). Placing the combined consumption tax $\tau_{\text{ext}} = \tau_8 + \tau_{10}$ into a single global \texttt{taxMinor} field would misallocate tax in \texttt{itemized} mode because Section~\ref{sec:split-modes} distributes \texttt{taxMinor} proportionally to pre-tax subtotals at a single blended rate $\frac{\tau_8 + \tau_{10}}{S}$, over-taxing 8\% food buyers and under-taxing 10\% goods buyers.
+
+To preserve exact per-participant tax accuracy without complicating the core ledger schema, Kairos applies \textbf{mixed-tax item folding} at extraction time:
+\begin{enumerate}[noitemsep]
+    \item For each item $k \in \{1, \dots, m\}$ with pre-tax amount $a_k$ and applicable tax rate $\gamma_k \in \{0.08, 0.10\}$, compute the folded tax-inclusive line amount $\tilde{a}_k = \round(a_k (1 + \gamma_k))$ for $k < m$, and place any single-yen rounding residual on the last item so that
+    \begin{equation}
+        \sum_{k=1}^{m} \tilde{a}_k = \sum_{k=1}^{m} a_k + \tau_8 + \tau_{10}.
+    \end{equation}
+    \item Set $\tau_{\text{ext}} \leftarrow 0$ and record the total consumption tax in $\tau_{\text{inc}} \leftarrow \tau_8 + \tau_{10}$.
+\end{enumerate}
+Similarly, multi-quantity lines ($q \in \{2, \dots, 6\}$ units with total $A_{\text{line}}$) are expanded into $q$ individual unit items whose amounts sum identically to $A_{\text{line}}$ (assigning any remainder yen to the first unit), enabling per-unit participant assignment without altering $S$ or $\Delta$.
+
+% ============================================================================
+\section{Base-Currency (TWD) Conversion, Statement Reconciliation, Fees, Refunds, and Cashback}
+\label{sec:base-conversion}
+% ============================================================================
+
+After establishing $(G, N)$, the engine computes the base-currency (TWD) accounting breakdown $(B_0, r_{\text{eff}}, R_{\text{fx}\to\text{base}}, F_{\text{base}}, C_{\text{base}}, B_{\text{final}})$ in three sequential stages.
+
+\subsection{Stage 1: Base Principal Before Fee and Foreign Tax-Refund Valuation}
+Conversion operates in one of two mutually exclusive regimes depending on whether the user has entered the exact TWD principal billed on their credit-card SMS or monthly statement ($B_{\text{stmt}}$):
+
+\begin{enumerate}[label=\textbf{(\alph*)}]
+    \item \textbf{Estimated FX Regime ($B_{\text{stmt}} = \bot$):}
+    Because $r_{\text{fx}}$ has already been subtracted from $G$ in $N = G - r_{\text{fx}}$, the net foreign spend is converted directly at $r$:
+    \begin{equation}
+        B_0 = \round(N \cdot r), \qquad r_{\text{eff}} = r, \qquad R_{\text{fx}\to\text{base}} = 0.
+        \label{eq:base-estimated}
+    \end{equation}
+
+    \item \textbf{Statement-Reconciled Regime ($B_{\text{stmt}} \in \mathbb{Z}_{\ge 0}$):}
+    When a cardholder swipes abroad at tax-inclusive gross $G$ and receives a separate foreign-currency tax refund $r_{\text{fx}}$ (e.g., cash at an airport counter or a separate card credit), the bank statement bills $B_{\text{stmt}}$ corresponding to $G$. Accordingly:
+    \begin{align}
+        B_0 &= B_{\text{stmt}}, \label{eq:base-stmt} \\
+        r_{\text{eff}} &=
+        \begin{cases}
+            \round_4\!\left(\dfrac{B_0}{G}\right), & \text{if } G > 0, \\[8pt]
+            r, & \text{if } G = 0,
+        \end{cases} \label{eq:eff-fx} \\
+        R_{\text{fx}\to\text{base}} &=
+        \begin{cases}
+            \round\!\left(\dfrac{B_0 \cdot r_{\text{fx}}}{G}\right), & \text{if } r_{\text{fx}} > 0 \text{ and } G > 0, \\[8pt]
+            0, & \text{otherwise}.
+        \end{cases} \label{eq:fx-refund-base}
+    \end{align}
+\end{enumerate}
+Note that Equation~\eqref{eq:fx-refund-base} values the foreign tax refund at the card's exact unrounded implied rate $B_0 / G$ rather than the rounded display rate $r_{\text{eff}}$, preventing double-rounding error. Conversely, setting $R_{\text{fx}\to\text{base}} = 0$ in Equation~\eqref{eq:base-estimated} guarantees that $r_{\text{fx}}$ is never deducted twice.
+
+\subsection{Stage 2: Overseas Transaction Fee and Card Cashback}
+Card issuers assess overseas processing fees and percentage cashback on the billed principal $B_0$:
+\begin{align}
+    F_{\text{base}} &=
+    \begin{cases}
+        F_{\text{stmt}}, & \text{if } F_{\text{stmt}} \neq \bot, \\[4pt]
+        \round\!\left(\dfrac{B_0 \cdot \phi_{\text{bps}}}{10000}\right), & \text{if } F_{\text{stmt}} = \bot,
+    \end{cases} \label{eq:fx-fee} \\[6pt]
+    C_{\text{base}} &= \round\!\left(\dfrac{B_0 \cdot c_{\text{bps}}}{10000}\right) + c_{\text{fix}}. \label{eq:cashback}
+\end{align}
+For cash expenses, $\phi_{\text{bps}} = 0$, $c_{\text{bps}} = 0$, $c_{\text{fix}} = 0$, and $F_{\text{stmt}} = \bot$, yielding $F_{\text{base}} = C_{\text{base}} = 0$.
+
+\subsection{Stage 3: Final Base-Currency Total and Cashback Sharing Policy}
+Let $R_{\text{base}} \in \mathbb{Z}_{\ge 0}$ denote any direct base-currency (TWD) tax refund credited independently of $r_{\text{fx}}$. The final reconciled base total is:
+\begin{equation}
+    B_{\text{final}} =
+    \begin{cases}
+        B_{\text{ovr}}, & \text{if } B_{\text{ovr}} \neq \bot, \\[6pt]
+        \max\!\Big(0,\; B_0 + F_{\text{base}} - R_{\text{fx}\to\text{base}} - R_{\text{base}} - \sigma_{\text{cb}} \cdot C_{\text{base}}\Big), & \text{if } B_{\text{ovr}} = \bot.
+    \end{cases}
+    \label{eq:final-base}
+\end{equation}
+\begin{itemize}[noitemsep]
+    \item \textbf{Shared cashback ($\sigma_{\text{cb}} = 1$):} The entire group benefits from the payer's card rewards; $C_{\text{base}}$ is subtracted before computing participant shares.
+    \item \textbf{Payer-kept cashback ($\sigma_{\text{cb}} = 0$):} $C_{\text{base}}$ is still computed and surfaced in \texttt{ExpenseBreakdown.cashbackBaseMinor} for informational visibility, while the payer retains the reward and $B_{\text{final}}$ is unaffected.
+    \item \textbf{Total override ($B_{\text{ovr}} \neq \bot$):} Takes strict precedence over the computed net total while retaining $(B_0, F_{\text{base}}, C_{\text{base}}, r_{\text{eff}})$ for audit transparency.
+\end{itemize}
+
+\begin{remark}[Consistency of Pending-Split Preview]
+Expenses in status \texttt{pending\_split} have no finalized participant assignments yet; the server preview helper (\texttt{tryComputeBreakdown} in \texttt{src/worker/expenses-routes.ts}) evaluates Equations~\eqref{eq:gross-foreign}--\eqref{eq:final-base} identically with an empty \texttt{splits} list so UI totals match post-settlement totals exactly.
+\end{remark}
+
+% ============================================================================
+\section{Four Expense Split Modes and Proof of Zero-Drift Conservation}
+\label{sec:split-modes}
+% ============================================================================
+
+For every split-ready expense $e$, the engine computes a non-negative integer foreign-currency allocation $\{f_u\}_{u \in U_e}$ summing identically to $N$, followed by a proportional base-currency projection $\{b_u\}_{u \in U_e}$ summing identically to $B_{\text{final}}$.
+
+\subsection{Modes 1--3: Equal, Weighted Shares, and Exact Foreign Amounts}
+\begin{enumerate}[label=\textbf{Mode \arabic*:}, leftmargin=4.8em]
+    \item \textbf{Equal Split (\texttt{equal}).}
+    Let $U_e$ be the deduplicated non-empty participant set ($|U_e| \ge 1$). Then:
+    \begin{equation}
+        f_u = \Alloc\!\big(N,\; \{(v, 1) : v \in U_e\}\big)_u.
+    \end{equation}
+
+    \item \textbf{Weighted Shares (\texttt{shares}).}
+    Given a weight map $\{w_u\}$, let $U_e = \{u : \operatorname{isFinite}(w_u) \land w_u > 0\}$ ($|U_e| \ge 1$). Then:
+    \begin{equation}
+        f_u = \Alloc\!\big(N,\; \{(v, w_v) : v \in U_e\}\big)_u.
+    \end{equation}
+
+    \item \textbf{Exact Foreign Amounts (\texttt{exact}).}
+    Given non-empty user-supplied non-negative integers $\{x_u\}_{u \in U_e}$ validated to satisfy $\sum_{u \in U_e} x_u = N$:
+    \begin{equation}
+        f_u = x_u.
+    \end{equation}
+\end{enumerate}
+
+\subsection{Mode 4: Itemized Split (\texorpdfstring{\texttt{itemized}}{itemized})}
+\label{sec:itemized}
+Let an itemized expense consist of $m \ge 1$ line items $\{(a_k, P_k)\}_{k=1}^{m}$ where $a_k \in \mathbb{Z}_{\ge 0}$, $P_k$ is a non-empty deduplicated participant set, and $\sum_{k=1}^{m} a_k = S$. Let $U_e = \bigcup_{k=1}^{m} P_k$ be the set of all participating members (ordered canonically by ascending user ID).
+
+\subsubsection{Stage 4a: Line-Item Allocation and Participant Subtotals}
+Each line item is split equally among its own participants via Hamilton allocation, and summed per member:
+\begin{equation}
+    s_u = \sum_{\substack{k=1 \\ u \in P_k}}^{m} \Alloc\!\big(a_k,\; \{(v, 1) : v \in P_k\}\big)_u.
+\end{equation}
+By Theorem~\ref{thm:hamilton}(ii), $s_u \in \mathbb{Z}_{\ge 0}$ for all $u \in U_e$ and $\sum_{u \in U_e} s_u = \sum_{k=1}^{m} a_k = S$.
+
+\subsubsection{Stage 4b: Whole-Order Adjustments with Zero-Subtotal Fallback}
+Define the net signed whole-order foreign adjustment $\delta = \tau_{\text{ext}} + \text{tip} - d \in \mathbb{Z}$. Note that $\delta$ may be negative when a cart-level discount exceeds tax plus tip, and $S$ may be $0$ (e.g., complimentary $\yen 0$ items accompanied by a tip or service charge). Define the adjustment weight vector:
+\begin{equation}
+    w_u^{\text{adj}} =
+    \begin{cases}
+        s_u, & \text{if } S > 0 \text{ (i.e., } \exists v \in U_e : s_v > 0\text{)}, \\
+        1, & \text{if } S = 0 \text{ (equal fallback across } U_e\text{)}.
+    \end{cases}
+\end{equation}
+Each member's adjustment and gross foreign share are then:
+\begin{equation}
+    \alpha_u = \Alloc\!\big(\delta,\; \{(v, w_v^{\text{adj}}) : v \in U_e\}\big)_u, \qquad g_u = s_u + \alpha_u.
+\end{equation}
+
+\begin{lemma}[Non-Negativity and Conservation of Itemized Gross Shares]
+\label{lem:gross-nonneg}
+For every valid itemized expense ($G = S + \delta \ge 0$), the participant gross shares satisfy $g_u \in \mathbb{Z}_{\ge 0}$ for all $u \in U_e$ and $\sum_{u \in U_e} g_u = G$.
+\end{lemma}
+
+\begin{proof}
+Because $U_e \neq \emptyset$, at least one weight $w_u^{\text{adj}}$ is strictly positive in both branches ($S > 0$ and $S = 0$). By Theorem~\ref{thm:hamilton}(ii),
+\begin{equation}
+    \sum_{u \in U_e} g_u = \sum_{u \in U_e} s_u + \sum_{u \in U_e} \alpha_u = S + \delta = G.
+\end{equation}
+For non-negativity, consider three exhaustive cases:
+\begin{itemize}[noitemsep]
+    \item If $\delta \ge 0$, then $\alpha_u \ge 0$ for all $u$, so $g_u = s_u + \alpha_u \ge 0$.
+    \item If $S = 0$, then $G = \delta \ge 0$ forces $\delta \ge 0$, already covered above.
+    \item If $S > 0$ and $\delta < 0$, let $A = -\delta > 0$. Since $G = S - A \ge 0$, we have $0 < A \le S = \sum_{u \in U_e} s_u$. By Theorem~\ref{thm:hamilton}(iv) and Corollary~\ref{cor:bounded} applied to weights $s_u \in \mathbb{Z}_{\ge 0}$, $|\alpha_u| = -\alpha_u \le s_u$ for every $u \in U_e$, hence $g_u = s_u + \alpha_u \ge 0$. \qedhere
+\end{itemize}
+\end{proof}
+
+\subsubsection{Stage 4c: Capped Water-Filling Integer Allocation for Tax Refunds}
+When $r_{\text{fx}} > 0$ and \texttt{taxRefundMode = 'equal'}, naively computing $r_u = \Alloc(r_{\text{fx}}, \{(v, 1)\})_u$ and clamping $f_u = \max(0, g_u - r_u)$ violates foreign-currency conservation whenever any small-item participant has $g_u < r_u$: the excess refund $r_u - g_u$ is discarded, causing $\sum_{u \in U_e} f_u > N$.
+
+Kairos eliminates this defect using \textbf{exact capped water-filling integer allocation} (\texttt{allocateByWeightsWithCaps}).
+
+\begin{definition}[Capped Water-Filling Integer Allocation $\AllocCap$]
+\label{def:waterfill}
+Given a non-negative integer total $R \in \mathbb{Z}_{\ge 0}$ and entries $\{(u_i, w_i, c_i)\}_{i=1}^{n}$ with finite weights $w_i \in \mathbb{R}$, integer capacities $c_i \in \mathbb{Z}_{\ge 0}$, and feasibility condition $R \le \sum_{i : w_i > 0} c_i$:
+\begin{enumerate}[noitemsep]
+    \item Initialize $r_i \leftarrow 0$ for all $i \in \{1, \dots, n\}$. If $R = 0$, return $\{r_i\}$.
+    \item Initialize remaining mass $R^{(0)} \leftarrow R$ and active set $A^{(0)} \leftarrow \{i : w_i > 0 \land c_i > 0\}$.
+    \item For iteration $t = 0, 1, 2, \dots$ while $R^{(t)} > 0$ and $A^{(t)} \neq \emptyset$:
+    \begin{enumerate}[label=(\alph*), noitemsep]
+        \item Compute tentative Hamilton allocation $\hat{x}^{(t)} = \Alloc\!\big(R^{(t)},\; \{(u_i, w_i) : i \in A^{(t)}\}\big)$.
+        \item Identify the overflow set $O^{(t)} = \{i \in A^{(t)} : \hat{x}^{(t)}_i > c_i\}$.
+        \item If $O^{(t)} = \emptyset$: set $r_i \leftarrow \hat{x}^{(t)}_i$ for all $i \in A^{(t)}$, set $R^{(t+1)} \leftarrow 0$, and terminate.
+        \item Otherwise ($O^{(t)} \neq \emptyset$): for every $i \in O^{(t)}$, fix $r_i \leftarrow c_i$; update
+        \begin{equation}
+            R^{(t+1)} \leftarrow R^{(t)} - \sum_{i \in O^{(t)}} c_i, \qquad A^{(t+1)} \leftarrow A^{(t)} \setminus O^{(t)},
+        \end{equation}
+        and continue to iteration $t + 1$.
+    \end{enumerate}
+\end{enumerate}
+\end{definition}
+
+In \texttt{itemized} mode, Kairos invokes $\AllocCap$ with capacities $c_u = g_u$ and base weights
+\begin{equation}
+    w_u^{\text{ref}} =
+    \begin{cases}
+        1, & \text{if } \texttt{taxRefundMode} = \texttt{equal}, \\
+        g_u, & \text{if } \texttt{taxRefundMode} = \texttt{proportional},
+    \end{cases}
+\end{equation}
+and defines each participant's net foreign share directly (without clamping) as
+\begin{equation}
+    r_u = \AllocCap\!\big(r_{\text{fx}},\; \{(v, w_v^{\text{ref}}, g_v) : v \in U_e\}\big)_u, \qquad f_u = g_u - r_u.
+\end{equation}
+
+\begin{theorem}[Feasibility, Conservation, Termination, and Threshold Fidelity of $\AllocCap$]
+\label{thm:waterfill}
+Suppose $R \in \mathbb{Z}_{\ge 0}$, $c_i \in \mathbb{Z}_{\ge 0}$, and $R \le \sum_{i : w_i > 0} c_i$. Then Definition~\ref{def:waterfill} satisfies:
+\begin{enumerate}[label=(\roman*)]
+    \item \textbf{Loop Invariant:} At the start of every iteration $t \ge 0$ with $R > 0$, $0 < R^{(t)} \le \sum_{i \in A^{(t)}} c_i$ and $A^{(t)} \neq \emptyset$.
+    \item \textbf{Finite Termination:} The loop terminates at the $O^{(t)} = \emptyset$ branch in at most $|A^{(0)}| \le n$ iterations.
+    \item \textbf{Capacity Feasibility and Exact Conservation:} Upon termination, $0 \le r_i \le c_i$ for all $i \in \{1, \dots, n\}$ and $\sum_{i=1}^{n} r_i = R$.
+    \item \textbf{Continuous Water-Filling Threshold Fidelity:} Every entry capped at step $t$ ($i \in O^{(t)}$) strictly exceeds its capacity in the continuous quota $q_i^{(t)} = R^{(t)} w_i / \sum_{j \in A^{(t)}} w_j > c_i$; no entry is ever spuriously capped.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+If $R = 0$, (iii) holds trivially in zero iterations. Assume $R > 0$.
+
+\emph{Proof of (i):} By induction on $t$. For $t = 0$, $0 < R = R^{(0)} \le \sum_{i : w_i > 0} c_i = \sum_{i \in A^{(0)}} c_i$, so $A^{(0)} \neq \emptyset$. Assume the invariant holds at step $t$ and $O^{(t)} \neq \emptyset$. Because $\hat{x}_i^{(t)} > c_i$ strictly for every $i \in O^{(t)}$ and $\hat{x}_i^{(t)} \ge 0$ with $\sum_{i \in A^{(t)}} \hat{x}_i^{(t)} = R^{(t)}$ (Theorem~\ref{thm:hamilton}(ii)):
+\begin{equation}
+    \sum_{i \in O^{(t)}} c_i < \sum_{i \in O^{(t)}} \hat{x}_i^{(t)} \le \sum_{i \in A^{(t)}} \hat{x}_i^{(t)} = R^{(t)} \implies R^{(t+1)} = R^{(t)} - \sum_{i \in O^{(t)}} c_i > 0.
+\end{equation}
+Subtracting $\sum_{i \in O^{(t)}} c_i$ from both sides of the induction hypothesis yields
+\begin{equation}
+    \sum_{i \in A^{(t+1)}} c_i = \sum_{i \in A^{(t)}} c_i - \sum_{i \in O^{(t)}} c_i \ge R^{(t)} - \sum_{i \in O^{(t)}} c_i = R^{(t+1)} > 0,
+\end{equation}
+which also forces $A^{(t+1)} \neq \emptyset$.
+
+\emph{Proof of (ii):} Whenever $O^{(t)} \neq \emptyset$, $|O^{(t)}| \ge 1$ so $|A^{(t+1)}| \le |A^{(t)}| - 1$. Since $|A^{(t)}| \ge 1$ by (i), at most $|A^{(0)}| - 1$ non-terminal iterations can occur; when $|A^{(t)}| = 1$, say $A^{(t)} = \{i^*\}$, $\hat{x}_{i^*}^{(t)} = R^{(t)} \le c_{i^*}$ forces $O^{(t)} = \emptyset$. Thus termination occurs at $O^{(T^*)} = \emptyset$ in $T^* + 1 \le |A^{(0)}| \le n$ iterations.
+
+\emph{Proof of (iii):} Every excluded entry ($i \notin A^{(0)}$) has $r_i = 0 \le c_i$. Every capped entry ($i \in \bigcup_{t < T^*} O^{(t)}$) has $r_i = c_i \in [0, c_i]$. Every remaining entry ($i \in A^{(T^*)}$) satisfies $0 \le \hat{x}_i^{(T^*)} \le c_i$ because $O^{(T^*)} = \emptyset$. Summing over the disjoint partition of fixed and final entries gives:
+\begin{equation}
+    \sum_{i=1}^{n} r_i = \sum_{t=0}^{T^*-1} \sum_{i \in O^{(t)}} c_i + \sum_{i \in A^{(T^*)}} \hat{x}_i^{(T^*)} = \big(R - R^{(T^*)}\big) + R^{(T^*)} = R.
+\end{equation}
+
+\emph{Proof of (iv):} Suppose $i \in O^{(t)}$, so $\hat{x}_i^{(t)} > c_i$. Since $c_i \in \mathbb{Z}$: if $q_i^{(t)} < c_i$, then $\lceil q_i^{(t)} \rceil \le c_i$, so Theorem~\ref{thm:hamilton}(iii) yields $\hat{x}_i^{(t)} \le c_i$ (contradiction). If $q_i^{(t)} = c_i$, then $\rho_i^{(t)} = 0$, so Theorem~\ref{thm:hamilton}(iii) yields $\hat{x}_i^{(t)} = c_i$ (contradiction). Hence $q_i^{(t)} > c_i$ strictly.
+\end{proof}
+
+\begin{remark}[Why Reset-and-Reallocate Beats Naive Incremental Redistribution]
+A naive alternative would keep the initial tentative values $\hat{x}_i^{(0)}$ for uncapped members and redistribute only the overflow $\sum_{i \in O^{(0)}} (\hat{x}_i^{(0)} - c_i)$ in a second call to $\Alloc$. That incremental scheme suffers quota drift: for capacities $(100, 1000, 1000)$, equal weights $(1, 1, 1)$, and $R = 302$, iteration~1 yields $(101, 101, 100)$, clamping $a$ to $100$ leaves overflow $1$, and awarding that $1$ to $b$ by lexicographical tie-break produces $(100, 102, 100)$---a gap of $2$ units between equally weighted uncapped members! By contrast, Definition~\ref{def:waterfill} resets uncapped members and allocates $R^{(1)} = 202$ across $\{b, c\}$, yielding the exact water-filling solution $(100, 101, 101)$. Note also that under \texttt{proportional} refunds ($w_u^{\text{ref}} = g_u$), Corollary~\ref{cor:bounded} ensures $O^{(0)} = \emptyset$, so $\AllocCap$ terminates in a single iteration.
+\end{remark}
+
+\subsection{Base-Currency Projection and Zero-Drift Conservation}
+Given $\{f_u\}_{u \in U_e}$ in canonical ascending user-ID order, each participant's base-currency (TWD) share is obtained by proportional Hamilton projection:
+\begin{equation}
+    b_u = \Alloc\!\left(B_{\text{final}},\; \Big\{\big(v,\; w_v^{\text{base}}\big) : v \in U_e\Big\}\right)_u,
+    \qquad
+    w_v^{\text{base}} =
+    \begin{cases}
+        1, & \text{if } N = 0, \\
+        f_v, & \text{if } N > 0.
+    \end{cases}
+    \label{eq:base-projection}
+\end{equation}
+The $N = 0$ fallback prevents division by zero when a 100\%-refunded or $\yen 0$ expense still carries a non-zero base fee or manual $B_{\text{ovr}} > 0$.
+
+\begin{theorem}[Per-Expense Zero-Drift Conservation]
+\label{thm:per-expense}
+For every valid expense $e$ under any of the four split modes (\texttt{equal}, \texttt{shares}, \texttt{exact}, \texttt{itemized}), the computed splits $\{(f_u, b_u)\}_{u \in U_e}$ satisfy:
+\begin{equation}
+    f_u \in \mathbb{Z}_{\ge 0}, \qquad b_u \in \mathbb{Z}_{\ge 0}, \qquad \sum_{u \in U_e} f_u = N, \qquad \sum_{u \in U_e} b_u = B_{\text{final}}.
+\end{equation}
+\end{theorem}
+
+\begin{proof}
+For \texttt{equal} and \texttt{shares}, $N \ge 0$ and Theorem~\ref{thm:hamilton}(ii) yield $f_u \in \mathbb{Z}_{\ge 0}$ and $\sum_{u \in U_e} f_u = N$. For \texttt{exact}, input validation directly enforces $f_u \in \mathbb{Z}_{\ge 0}$ and $\sum_{u \in U_e} f_u = N$. For \texttt{itemized}, Lemma~\ref{lem:gross-nonneg} yields $g_u \in \mathbb{Z}_{\ge 0}$ with $\sum_u g_u = G \ge r_{\text{fx}}$; both \texttt{equal} ($w_u = 1$) and \texttt{proportional} ($w_u = g_u$) satisfy $\sum_{w_u > 0} g_u = G \ge r_{\text{fx}}$, so Theorem~\ref{thm:waterfill}(iii) gives $0 \le r_u \le g_u$ and $\sum_u r_u = r_{\text{fx}}$. Therefore $f_u = g_u - r_u \in \mathbb{Z}_{\ge 0}$ and $\sum_u f_u = G - r_{\text{fx}} = N$.
+
+Finally, in Equation~\eqref{eq:base-projection}, if $N = 0$ then $w_v^{\text{base}} = 1 > 0$ for all $v \in U_e \neq \emptyset$; if $N > 0$ then $\sum_{v \in U_e} f_v = N > 0$ guarantees at least one $v \in U_e$ has $f_v > 0$. In either case $I^+ \neq \emptyset$ and $B_{\text{final}} \in \mathbb{Z}_{\ge 0}$, so Theorem~\ref{thm:hamilton}(ii) guarantees $b_u \in \mathbb{Z}_{\ge 0}$ and $\sum_{u \in U_e} b_u = B_{\text{final}}$.
+\end{proof}
+
+% ============================================================================
+\section{Trip Ledger Balances, Prepayments, and Exclusion Rules}
+\label{sec:trip-balances}
+% ============================================================================
+
+Let $M$ denote the set of all participating trip members (the union of registered trip members and any user IDs appearing as payer, split participant, or prepayment counterparty), and let $\mathcal{E}$ denote all expense records in a trip.
+
+\subsection{Status and Visibility Exclusion Rules}
+The subset of expenses eligible to enter group debt settlement is strictly defined as:
+\begin{equation}
+    \mathcal{E}_{\text{settled}} = \big\{e \in \mathcal{E} : \operatorname{status}(e) = \texttt{settled\_split} \;\land\; \operatorname{paidBy}(e) \neq \text{null}\big\}.
+\end{equation}
+Expenses failing this predicate are excluded from group debt and accounted for as follows:
+\begin{itemize}[noitemsep]
+    \item \textbf{Pending splits} ($\operatorname{status}(e) = \texttt{pending\_split}$) and \textbf{payer-unassigned settled splits} ($\operatorname{paidBy}(e) = \text{null}$) increment \texttt{pendingSplitCount} and contribute $0$ to all balances.
+    \item \textbf{Personal expenses} ($\operatorname{status}(e) = \texttt{personal}$) increment \texttt{personalCount} and never enter group balances.
+    \item \textbf{Group spend metric:} Only non-private settled expenses contribute to \texttt{totalGroupSpendBase}:
+    \begin{equation}
+        \text{TotalGroupSpend} = \sum_{\substack{e \in \mathcal{E}_{\text{settled}} \\ \operatorname{visibility}(e) \neq \texttt{private}}} B_{\text{final}}(e).
+    \end{equation}
+\end{itemize}
+
+\subsection{Paid Totals, Owed Totals, Prepayments, and Public Pool}
+For each member $u \in M$, define their aggregate paid and owed base-currency totals:
+\begin{equation}
+    \text{Paid}_u = \sum_{\substack{e \in \mathcal{E}_{\text{settled}} \\ \operatorname{paidBy}(e) = u}} B_{\text{final}}(e),
+    \qquad
+    \text{Owed}_u = \sum_{e \in \mathcal{E}_{\text{settled}}} b_{e,u}.
+\end{equation}
+Let $\mathcal{P} = \{(u^{\text{from}}_k, u^{\text{to}}_k, m_k)\}_{k=1}^{q}$ be the list of recorded base-currency prepayments or public-pool (kitty) contributions, where $m_k \in \mathbb{Z}_{\ge 0}$. Self-transfers ($u^{\text{from}}_k = u^{\text{to}}_k$) and zero-amount entries ($m_k = 0$) are ignored. Each member's net prepayment position is:
+\begin{equation}
+    \text{PrepaidNet}_u = \sum_{\substack{k \in \mathcal{P} \\ u^{\text{from}}_k = u}} m_k \;-\; \sum_{\substack{k \in \mathcal{P} \\ u^{\text{to}}_k = u}} m_k.
+    \label{eq:prepaid-net}
+\end{equation}
+Notice that prepayments model both bilateral advances (e.g., reimbursing an organizer upfront for airfare) and shared public cash pools (all members prepay into a designated custodian $h$, who then pays expenses from the pool) \emph{without} double-counting or inflating $\text{TotalGroupSpend}$.
+
+The trip-level net balance of member $u \in M$ is:
+\begin{equation}
+    B_u = \text{Paid}_u - \text{Owed}_u + \text{PrepaidNet}_u.
+    \label{eq:net-balance}
+\end{equation}
+By sign convention, $B_u > 0$ designates a \textbf{creditor} (entitled to receive $B_u$), $B_u < 0$ designates a \textbf{debtor} (required to pay $-B_u$), and $B_u = 0$ is settled.
+
+\begin{theorem}[Global Trip Zero-Sum Conservation]
+\label{thm:zero-sum}
+For every valid trip ledger $(\mathcal{E}, \mathcal{P}, M)$,
+\begin{equation}
+    \sum_{u \in M} B_u = 0.
+\end{equation}
+\end{theorem}
+
+\begin{proof}
+Summing Equation~\eqref{eq:net-balance} over $M$ and swapping summation order yields:
+\begin{align}
+    \sum_{u \in M} B_u &= \sum_{u \in M} \text{Paid}_u - \sum_{u \in M} \text{Owed}_u + \sum_{u \in M} \text{PrepaidNet}_u \nonumber \\
+    &= \sum_{e \in \mathcal{E}_{\text{settled}}} \left(B_{\text{final}}(e) - \sum_{u \in U_e} b_{e,u}\right) + \sum_{k \in \mathcal{P}} (m_k - m_k).
+\end{align}
+By Theorem~\ref{thm:per-expense}, $B_{\text{final}}(e) - \sum_{u \in U_e} b_{e,u} = 0$ for every $e \in \mathcal{E}_{\text{settled}}$, and each prepayment $k \in \mathcal{P}$ contributes $+m_k$ to $u^{\text{from}}_k$ and $-m_k$ to $u^{\text{to}}_k$, cancelling identically. Hence $\sum_{u \in M} B_u = 0$.
+\end{proof}
+
+In \texttt{calculateTripSettlement}, Theorem~\ref{thm:zero-sum} is also verified at runtime as an explicit fail-fast ledger assertion before generating any settlement transfers.
+
+% ============================================================================
+\section{Debt Simplification and Settlement Transfer Algorithms}
+\label{sec:settlement}
+% ============================================================================
+
+\begin{definition}[Valid Settlement Transfer Schedule]
+A list of directed transfers $\mathcal{T} = \{(v_j \to u_j, t_j)\}_{j=1}^{K}$ with $v_j, u_j \in M$, $v_j \neq u_j$, and $t_j \in \mathbb{Z}_{>0}$ \textbf{settles} the balance vector $\{B_u\}_{u \in M}$ if applying all transfers drives every member's post-settlement balance to zero:
+\begin{equation}
+    B_u + \sum_{\substack{j=1 \\ v_j = u}}^{K} t_j - \sum_{\substack{j=1 \\ u_j = u}}^{K} t_j = 0 \qquad \forall u \in M.
+    \label{eq:settle-def}
+\end{equation}
+\end{definition}
+
+Kairos provides two deterministic settlement algorithms: \texttt{minimal} (default) and \texttt{single\_hub}.
+
+\subsection{Algorithm 1: Greedy Max-Creditor / Max-Debtor Matching (\texorpdfstring{\texttt{minimal}}{minimal})}
+Partition all non-zero balances into initial creditor and debtor multisets:
+\begin{equation}
+    C_0 = \big\{(u, B_u) : u \in M,\, B_u > 0\big\}, \qquad D_0 = \big\{(v, -B_v) : v \in M,\, B_v < 0\big\}.
+\end{equation}
+Initialize $C \leftarrow C_0$, $D \leftarrow D_0$, and $\mathcal{T} \leftarrow \emptyset$. While $C \neq \emptyset$ and $D \neq \emptyset$:
+\begin{enumerate}[label=(\roman*), noitemsep]
+    \item Sort $C$ and $D$ by descending remaining amount, breaking ties deterministically by ascending lexicographical \texttt{userId}.
+    \item Select the maximum creditor $(u^*, c^*) \in C$ and maximum debtor $(v^*, d^*) \in D$.
+    \item Set $t = \min(c^*, d^*) > 0$ and append transfer $(v^* \to u^*, t)$ to $\mathcal{T}$.
+    \item Update $c^* \leftarrow c^* - t$ and $d^* \leftarrow d^* - t$; remove $(u^*, c^*)$ from $C$ if $c^* = 0$, and remove $(v^*, d^*)$ from $D$ if $d^* = 0$.
+\end{enumerate}
+
+\begin{theorem}[Termination, Correctness, and Transfer Count Upper Bound]
+\label{thm:greedy-settlement}
+For any zero-sum balance vector $\{B_u\}_{u \in M}$ ($\sum_{u \in M} B_u = 0$), Algorithm~1 terminates in finite steps with a valid settlement transfer schedule $\mathcal{T}$ satisfying:
+\begin{equation}
+    |\mathcal{T}| = 0 \quad \text{if } |C_0| + |D_0| = 0, \qquad\text{and}\qquad |\mathcal{T}| \le |C_0| + |D_0| - 1 \le |M| - 1 \quad \text{otherwise}.
+    \label{eq:transfer-bound}
+\end{equation}
+\end{theorem}
+
+\begin{proof}
+\emph{Invariant preservation:} Initially, Theorem~\ref{thm:zero-sum} implies
+\begin{equation}
+    \sum_{(u, c) \in C_0} c \;-\; \sum_{(v, d) \in D_0} d = \sum_{u \in M} B_u = 0 \implies \sum_{(u, c) \in C_0} c = \sum_{(v, d) \in D_0} d.
+\end{equation}
+Each step subtracts the identical positive integer $t = \min(c^*, d^*)$ from both $\sum_C c$ and $\sum_D d$, preserving $\sum_{(u,c) \in C} c = \sum_{(v,d) \in D} d$ and keeping all remaining amounts strictly positive.
+
+\emph{Termination and upper bound:} Define the integer potential function $\Phi = |C| + |D| \ge 0$, initialized to $\Phi_0 = |C_0| + |D_0| \le |M|$. If $\Phi_0 = 0$, the loop executes $0$ times and $|\mathcal{T}| = 0$. Otherwise, $C_0$ and $D_0$ are both non-empty (so $\Phi_0 \ge 2$). Because $t = \min(c^*, d^*)$, at least one of $c^* - t$ or $d^* - t$ reaches $0$ on every iteration, strictly decreasing $\Phi$ by at least $1$ per transfer. Moreover, because $\sum_C c = \sum_D d > 0$ holds throughout, the algorithm can never reach $|C| = 0, |D| > 0$ or $|C| > 0, |D| = 0$; consequently, the final iteration must eliminate \emph{both} the last creditor and the last debtor simultaneously ($c^* = d^*$), reducing $\Phi$ by $2$ on the final step (from $\Phi \ge 2$ to $0$). Let $K = |\mathcal{T}|$ be the total number of transfers. Summing the potential drops gives:
+\begin{equation}
+    \Phi_0 - 0 \ge (K - 1) \cdot 1 + 1 \cdot 2 = K + 1 \implies K \le \Phi_0 - 1 = |C_0| + |D_0| - 1 \le |M| - 1.
+\end{equation}
+
+\emph{Settlement correctness:} Upon termination, $C = D = \emptyset$. Every creditor $u$ initially holding $B_u > 0$ appears only as a transfer recipient ($u_j = u$) and had their remaining amount decremented from $B_u$ to $0$, so $\sum_{j : u_j = u} t_j = B_u$. Symmetrically, every debtor $v$ initially holding $B_v < 0$ appears only as a transfer sender ($v_j = v$) with $\sum_{j : v_j = v} t_j = -B_v$, and every member with $B_w = 0$ appears in no transfer. Thus Equation~\eqref{eq:settle-def} holds identically for every $u \in M$, and $v_j \neq u_j$ holds because $C_0 \cap D_0 = \emptyset$.
+\end{proof}
+
+\begin{remark}[Computational Complexity and Global Minimum Transfer Count]
+Algorithm~1 runs in $O(|M|^2 \log |M|)$ time. Finding the absolute minimum number of transfers corresponds to partitioning $C_0 \cup D_0$ into the maximum number of disjoint zero-sum subsets, which is strongly $\mathsf{NP}$-hard (reducible from 3-Partition). In practice, greedy max-creditor/max-debtor matching executes instantaneously, always satisfies the $|C_0| + |D_0| - 1$ bound, and naturally captures exact-match cancellations whenever the largest creditor and debtor coincide.
+\end{remark}
+
+\subsection{Algorithm 2: Single-Hub Star Settlement (\texorpdfstring{\texttt{single\_hub}}{single\_hub})}
+When families prefer routing all cash or bank transfers through one designated organizer (hub $h \in M$), Kairos emits a star topology:
+\begin{equation}
+    \mathcal{T}_{\text{hub}} =
+    \big\{(v \to h,\; -B_v) : v \in M \setminus \{h\},\, B_v < 0\big\}
+    \;\cup\;
+    \big\{(h \to u,\; B_u) : u \in M \setminus \{h\},\, B_u > 0\big\}.
+\end{equation}
+
+\begin{proposition}[Single-Hub Correctness and Bound]
+For any hub $h \in M$, $\mathcal{T}_{\text{hub}}$ settles every member in $M$ to zero using exactly $|\{u \in M \setminus \{h\} : B_u \neq 0\}| \le |M| - 1$ transfers.
+\end{proposition}
+
+\begin{proof}
+Every non-hub debtor $v \neq h$ sends $-B_v$ (post-balance $B_v + (-B_v) = 0$) and every non-hub creditor $u \neq h$ receives $B_u$ (post-balance $B_u - B_u = 0$). For the hub $h$, applying Theorem~\ref{thm:zero-sum} gives its post-settlement balance:
+\begin{equation}
+    B_h + \sum_{\substack{u \neq h \\ B_u > 0}} B_u - \sum_{\substack{v \neq h \\ B_v < 0}} (-B_v)
+    = B_h + \sum_{u \in M \setminus \{h\}} B_u = \sum_{u \in M} B_u = 0.
+\end{equation}
+Exactly one transfer is emitted per non-zero member in $M \setminus \{h\}$, bounding $|\mathcal{T}_{\text{hub}}| \le |M| - 1$.
+\end{proof}
+
+% ============================================================================
+\subsection{Worked End-to-End Numerical Example}
+\label{sec:worked-example}
+% ============================================================================
+
+Consider a four-member family trip $M = \{u_1\text{ (Alice)}, u_2\text{ (Bob)}, u_3\text{ (Carol)}, u_4\text{ (Dave)}\}$ with three settled JPY expenses and one upfront TWD prepayment.
+
+\subsubsection{Expense 1: Itemized Split + Equal Tax Refund (2-Round Capped Water-Filling)}
+Alice ($u_1$) pays at a Tokyo department store with $r = 0.215$, $\phi_{\text{bps}} = 150$ ($1.5\%$), $\tau_{\text{ext}} = \text{tip} = d = 0$, $r_{\text{fx}} = 1{,}161\text{ JPY}$, and \texttt{taxRefundMode = 'equal'}. Individual items are: $u_1$: $100$, $u_2$: $350$, $u_3$: $4{,}550$, $u_4$: $5{,}000$ ($S = G = 10{,}000\text{ JPY}$, $N = 8{,}839\text{ JPY}$).
+\begin{itemize}[noitemsep]
+    \item \emph{Capped water-filling ($\AllocCap$ for $R = 1{,}161$):}
+    \begin{enumerate}[label=Iter.~\arabic*:, leftmargin=4.2em, noitemsep]
+        \item $A^{(0)} = \{u_1, u_2, u_3, u_4\}$, $R^{(0)} = 1{,}161$: $\hat{x}^{(0)} = (291, 290, 290, 290)$. Only $u_1$ overflows ($291 > 100$); fix $r_{u_1} = 100$, $R^{(1)} = 1{,}061$.
+        \item $A^{(1)} = \{u_2, u_3, u_4\}$, $R^{(1)} = 1{,}061$: $\hat{x}^{(1)} = (354, 354, 353)$. Now $u_2$ overflows ($354 > 350$); fix $r_{u_2} = 350$, $R^{(2)} = 711$.
+        \item $A^{(2)} = \{u_3, u_4\}$, $R^{(2)} = 711$: $\hat{x}^{(2)} = (356, 355)$. No overflow ($356 \le 4{,}550$, $355 \le 5{,}000$); terminate with $r = (100, 350, 356, 355)$.
+    \end{enumerate}
+    \item \emph{Net foreign shares:} $f = g - r = (0, 0, 4{,}194, 4{,}645)$, conserving $4{,}194 + 4{,}645 = 8{,}839 = N$.
+    \item \emph{Base conversion (estimated FX):} $B_0 = \round(8{,}839 \times 0.215) = 1{,}900\text{ TWD}$, $F_{\text{base}} = \round(1{,}900 \times 150 / 10{,}000) = 29\text{ TWD}$, $B_{\text{final}} = 1{,}929\text{ TWD}$.
+    \item \emph{Base projection:} Exact Euclidean division of $1{,}929$ across weights $(0, 0, 4{,}194, 4{,}645)$ ($W = 8{,}839$) gives $u_3: \lfloor 8{,}090{,}226 / 8{,}839 \rfloor = 915$ ($\hat{r} = 2{,}541$) and $u_4: \lfloor 8{,}960{,}205 / 8{,}839 \rfloor = 1{,}013$ ($\hat{r} = 6{,}298$). Because $6{,}298 > 2{,}541$, $u_4$ receives the remainder unit: $b = (0, 0, 915, 1{,}014)$ ($\sum b_u = 1{,}929$).
+\end{itemize}
+
+\subsubsection{Expense 2: Statement Reconciliation + Dual Refunds + Shared Cashback (\texorpdfstring{\texttt{shares}}{shares})}
+Bob ($u_2$) pays a boutique bill with $S = 20{,}000$, $\tau_{\text{ext}} = 2{,}000$, $d = 2{,}000$ ($G = 20{,}000$), $r_{\text{fx}} = 2{,}000$ ($N = 18{,}000$), $R_{\text{base}} = 50\text{ TWD}$, statement principal $B_{\text{stmt}} = 4{,}400\text{ TWD}$, $\phi_{\text{bps}} = 150$, $c_{\text{bps}} = 300$, $c_{\text{fix}} = 18\text{ TWD}$, $\sigma_{\text{cb}} = 1$, and shares $(1, 2, 1, 1)$.
+\begin{itemize}[noitemsep]
+    \item $B_0 = 4{,}400$, $r_{\text{eff}} = \round_4(4{,}400 / 20{,}000) = 0.2200$, $R_{\text{fx}\to\text{base}} = \round(4{,}400 \times 2{,}000 / 20{,}000) = 440$.
+    \item $F_{\text{base}} = \round(4{,}400 \times 150 / 10{,}000) = 66$, $C_{\text{base}} = \round(4{,}400 \times 300 / 10{,}000) + 18 = 150$.
+    \item $B_{\text{final}} = 4{,}400 + 66 - 440 - 50 - 150 = 3{,}826\text{ TWD}$.
+    \item Foreign shares: $f = (3{,}600, 7{,}200, 3{,}600, 3{,}600)$. Base projection of $3{,}826$ across $(1, 2, 1, 1)$ gives exact quotas $(765.2, 1{,}530.4, 765.2, 765.2)$; $u_2$ holds the strictly largest remainder ($0.4 > 0.2$), yielding $b = (765, 1{,}531, 765, 765)$ ($\sum b_u = 3{,}826$).
+\end{itemize}
+
+\subsubsection{Expense 3: Zero-Subtotal Itemized Tip Fallback}
+Carol ($u_3$) pays a $600\text{ JPY}$ service tip on complimentary $\yen 0$ tea items shared by $\{u_1, u_2\}$ and $\{u_3, u_4\}$ ($S = 0$, $\text{tip} = 600$, $r = 0.215$, $\phi_{\text{bps}} = 0$). Because $S = 0$, Stage~4b activates the equal-weight fallback across $U_e = \{u_1, u_2, u_3, u_4\}$, yielding $f = (150, 150, 150, 150)$ ($N = 600$). Base total is $B_{\text{final}} = \round(600 \times 0.215) = 129\text{ TWD}$; Hamilton allocation with lexicographical tie-breaking awards the single remainder unit to $u_1$: $b = (33, 32, 32, 32)$ ($\sum b_u = 129$).
+
+\subsubsection{Prepayment, Trip Balances, and Settlement Comparison}
+Dave ($u_4$) also prepaid $1{,}000\text{ TWD}$ to Alice ($u_1$) upfront. Total group spend is $1{,}929 + 3{,}826 + 129 = 5{,}884\text{ TWD}$ (uninflated by the prepayment). Table~\ref{tab:worked-balances} summarizes the resulting ledger balances.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Member} & $\text{Paid}_u$ & $\text{Owed}_u$ & $\text{PrepaidNet}_u$ & $B_u = \text{Paid}_u - \text{Owed}_u + \text{PrepaidNet}_u$ \\
+\midrule
+$u_1$ (Alice) & $1{,}929$ & $798$   & $-1{,}000$ & $+131$ \\
+$u_2$ (Bob)   & $3{,}826$ & $1{,}563$ & $0$        & $+2{,}263$ \\
+$u_3$ (Carol) & $129$   & $1{,}712$ & $0$        & $-1{,}583$ \\
+$u_4$ (Dave)  & $0$     & $1{,}811$ & $+1{,}000$ & $-811$ \\
+\midrule
+\textbf{Sum}  & $\mathbf{5{,}884}$ & $\mathbf{5{,}884}$ & $\mathbf{0}$ & $\mathbf{0}$ \\
+\bottomrule
+\end{tabular}
+\caption{Trip-level base-currency balances (TWD) for the worked example, verifying $\sum_{u \in M} B_u = 0$.}
+\label{tab:worked-balances}
+\end{table}
+
+\begin{itemize}[noitemsep]
+    \item \textbf{Greedy \texttt{minimal} settlement} ($C_0 = \{(u_2, 2{,}263), (u_1, 131)\}$, $D_0 = \{(u_3, 1{,}583), (u_4, 811)\}$; bound $|C_0| + |D_0| - 1 = 3$):
+    \begin{enumerate}[label=Step \arabic*:, leftmargin=4.2em, noitemsep]
+        \item Match max creditor $u_2$ ($2{,}263$) with max debtor $u_3$ ($1{,}583$): emit $(u_3 \to u_2,\; 1{,}583)$. Remaining: $u_2: 680$, $u_1: 131$, $u_4: 811$.
+        \item Match max creditor $u_2$ ($680$) with max debtor $u_4$ ($811$): emit $(u_4 \to u_2,\; 680)$. Remaining: $u_1: 131$, $u_4: 131$.
+        \item Match $u_1$ ($131$) with $u_4$ ($131$): emit $(u_4 \to u_1,\; 131)$. Both clear simultaneously ($C = D = \emptyset$).
+    \end{enumerate}
+    Total transfers: $3 \le 3$, settling every member identically to $0$.
+
+    \item \textbf{Single-hub settlement} (designated hub $h = u_1$):
+    emit $(u_3 \to u_1,\; 1{,}583)$, $(u_4 \to u_1,\; 811)$, and $(u_1 \to u_2,\; 2{,}263)$.
+    Net cash flow retained by hub $u_1$ is $1{,}583 + 811 - 2{,}263 = +131 = B_{u_1}$, settling all four members to $0$ in $3 \le |M| - 1$ transfers.
+\end{itemize}
+
+\end{document}

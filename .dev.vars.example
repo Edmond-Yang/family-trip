@@ -1,7 +1,11 @@
 # Local development secrets (copy to .dev.vars; never commit .dev.vars)
-GEMINI_API_KEY=replace_with_your_gemini_api_key
 SESSION_SECRET=replace_with_at_least_32_random_bytes_hex
 DATA_ENCRYPTION_KEY=replace_with_at_least_32_random_bytes_for_aes256_gcm
+
+# Optional Web Push (VAPID P-256 keypair in base64url; generate with: npx web-push generate-vapid-keys)
+# VAPID_PUBLIC_KEY=
+# VAPID_PRIVATE_KEY=
+# VAPID_SUBJECT=mailto:admin@example.com
 
 # Optional overrides (defaults are derived from request host if unset)
 # RP_ID=localhost

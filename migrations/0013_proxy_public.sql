@@ -1,0 +1,1 @@
+ALTER TABLE users ADD COLUMN proxy_is_public INTEGER NOT NULL DEFAULT 0;

@@ -1,16 +1,18 @@
-import { useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronRight,
   Image as ImageIcon,
   Lock,
+  Pencil,
   Pin,
   PinOff,
   Trash2,
 } from 'lucide-react';
+import { prefersReducedMotion } from '../lib/motion';
 import {
   formatForeign,
-  formatMemberLabel,
   formatShortDateTime,
+  formatTimezoneLabel,
   formatTwd,
   type ExpenseRecord,
 } from '../types';
@@ -23,14 +25,24 @@ interface Props {
   memberAvatarMap: Map<string, string>;
   elderFont: boolean;
   variant: 'pending' | 'regular';
+  /** Set true when rendered inside a grouped bordered card so pending rows avoid double borders */
+  contained?: boolean;
+  canEdit?: boolean;
   onOpen: () => void;
+  onPeek?: () => void;
+  onEdit?: () => void;
   onTogglePin: () => void;
   onDelete: () => void;
 }
 
-const ACTION_WIDTH = 84;
+const LEFT_ACTION_WIDTH = 84;
+const SINGLE_RIGHT_WIDTH = 84;
+const DUAL_RIGHT_WIDTH = 148;
 const SNAP_THRESHOLD = 42;
 const FULL_PIN_THRESHOLD = 80;
+const LONG_PRESS_VISUAL_MS = 130;
+const LONG_PRESS_TRIGGER_MS = 420;
+const LONG_PRESS_MOVE_TOLERANCE = 8;
 
 export function SwipeableExpenseRow({
   expense,
@@ -39,35 +51,90 @@ export function SwipeableExpenseRow({
   memberAvatarMap,
   elderFont,
   variant,
+  contained = false,
+  canEdit = true,
   onOpen,
+  onPeek,
+  onEdit,
   onTogglePin,
   onDelete,
 }: Props) {
+  const rightActionWidth = onEdit ? DUAL_RIGHT_WIDTH : SINGLE_RIGHT_WIDTH;
   const [offsetX, setOffsetX] = useState(0);
   const [dragging, setDragging] = useState(false);
+  const [pressing, setPressing] = useState(false);
 
   const startXRef = useRef(0);
   const startYRef = useRef(0);
   const startOffsetRef = useRef(0);
   const axisRef = useRef<'none' | 'x' | 'y'>('none');
   const didSwipeRef = useRef(false);
+  const didLongPressRef = useRef(false);
+  const suppressClickUntilRef = useRef(0);
+  const capturedPointerIdRef = useRef<number | null>(null);
+  const pressVisualTimerRef = useRef<number | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const onPeekRef = useRef(onPeek);
+  onPeekRef.current = onPeek;
+
+  const clearLongPressTimers = useCallback(() => {
+    if (pressVisualTimerRef.current !== null) {
+      window.clearTimeout(pressVisualTimerRef.current);
+      pressVisualTimerRef.current = null;
+    }
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    setPressing(false);
+  }, []);
+
+  useEffect(() => {
+    return () => clearLongPressTimers();
+  }, [clearLongPressTimers]);
 
   function clampOffset(val: number) {
-    return Math.max(-ACTION_WIDTH - 12, Math.min(ACTION_WIDTH + 12, val));
+    return Math.max(
+      -rightActionWidth - 12,
+      Math.min(LEFT_ACTION_WIDTH + 12, val)
+    );
   }
 
   function handlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
-    // Only handle primary button or touch
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    // Ignore clicks starting on desktop inline action buttons
-    if ((e.target as HTMLElement).closest('button[data-row-action="true"]')) {
-      return;
-    }
     startXRef.current = e.clientX;
     startYRef.current = e.clientY;
     startOffsetRef.current = offsetX;
     axisRef.current = 'none';
     didSwipeRef.current = false;
+    didLongPressRef.current = false;
+    capturedPointerIdRef.current = null;
+    clearLongPressTimers();
+
+    if (onPeekRef.current && offsetX === 0) {
+      pressVisualTimerRef.current = window.setTimeout(() => {
+        pressVisualTimerRef.current = null;
+        if (axisRef.current === 'none') {
+          setPressing(true);
+        }
+      }, LONG_PRESS_VISUAL_MS);
+
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressTimerRef.current = null;
+        if (axisRef.current !== 'none') return;
+        didLongPressRef.current = true;
+        suppressClickUntilRef.current = performance.now() + 650;
+        setPressing(false);
+        try {
+          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            navigator.vibrate(12);
+          }
+        } catch {
+          // Ignore unsupported haptics
+        }
+        onPeekRef.current?.();
+      }, LONG_PRESS_TRIGGER_MS);
+    }
   }
 
   function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
@@ -75,12 +142,27 @@ export function SwipeableExpenseRow({
     const dx = e.clientX - startXRef.current;
     const dy = e.clientY - startYRef.current;
 
+    if (
+      Math.abs(dx) >= LONG_PRESS_MOVE_TOLERANCE ||
+      Math.abs(dy) >= LONG_PRESS_MOVE_TOLERANCE
+    ) {
+      clearLongPressTimers();
+    }
+
+    if (!canEdit || didLongPressRef.current) return;
+
     if (axisRef.current === 'none') {
       if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
       if (Math.abs(dx) > Math.abs(dy) * 1.15) {
         axisRef.current = 'x';
         didSwipeRef.current = true;
         setDragging(true);
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          capturedPointerIdRef.current = e.pointerId;
+        } catch {
+          // Ignore synthetic events without active pointerId
+        }
       } else {
         axisRef.current = 'y';
         return;
@@ -92,7 +174,20 @@ export function SwipeableExpenseRow({
     }
   }
 
-  function finishDrag() {
+  function finishDrag(e: React.PointerEvent<HTMLDivElement>) {
+    clearLongPressTimers();
+
+    if (capturedPointerIdRef.current !== null) {
+      try {
+        if (e.currentTarget.hasPointerCapture(capturedPointerIdRef.current)) {
+          e.currentTarget.releasePointerCapture(capturedPointerIdRef.current);
+        }
+      } catch {
+        // Ignore release errors
+      }
+      capturedPointerIdRef.current = null;
+    }
+
     if (axisRef.current !== 'x') {
       axisRef.current = 'none';
       return;
@@ -106,17 +201,44 @@ export function SwipeableExpenseRow({
       return;
     }
     if (offsetX >= SNAP_THRESHOLD) {
-      setOffsetX(ACTION_WIDTH);
+      setOffsetX(LEFT_ACTION_WIDTH);
       return;
     }
     if (offsetX <= -SNAP_THRESHOLD) {
-      setOffsetX(-ACTION_WIDTH);
+      setOffsetX(-rightActionWidth);
       return;
     }
     setOffsetX(0);
   }
 
+  function handlePointerLeave(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.pointerType === 'mouse' && axisRef.current === 'none') {
+      clearLongPressTimers();
+    }
+  }
+
+  function handleContextMenu(e: React.MouseEvent<HTMLDivElement>) {
+    if (!onPeekRef.current) return;
+    e.preventDefault();
+    clearLongPressTimers();
+    if (
+      offsetX === 0 &&
+      !didLongPressRef.current &&
+      performance.now() >= suppressClickUntilRef.current
+    ) {
+      suppressClickUntilRef.current = performance.now() + 300;
+      onPeekRef.current();
+    }
+  }
+
   function handleRowClick() {
+    if (
+      didLongPressRef.current ||
+      performance.now() < suppressClickUntilRef.current
+    ) {
+      didLongPressRef.current = false;
+      return;
+    }
     if (didSwipeRef.current) {
       didSwipeRef.current = false;
       return;
@@ -128,21 +250,24 @@ export function SwipeableExpenseRow({
     onOpen();
   }
 
+  void currentUserId;
   const textMain = elderFont ? 'text-base' : 'text-sm';
-  const payerText = expense.paidBy
-    ? `${formatMemberLabel(expense.paidBy, currentUserId, memberNameMap)}付的`
-    : '待確認';
   const isPending = variant === 'pending';
+  const leftRevealed = offsetX > 20;
+  const rightRevealed = offsetX < -20;
 
   const pendingReason = (() => {
     if (!isPending) return null;
     const missing: string[] = [];
     if (expense.subtotalMinor <= 0) missing.push('缺金額');
-    if (!expense.paidBy) missing.push('缺誰付');
+    if (!expense.paidBy) missing.push('缺付款人');
     if (expense.splitMode === 'equal') {
       if (expense.participantIds.length === 0) missing.push('未選分攤人');
     } else if (expense.splitMode === 'shares') {
-      const sumW = Object.values(expense.shares ?? {}).reduce((a, b) => a + b, 0);
+      const sumW = Object.values(expense.shares ?? {}).reduce(
+        (a, b) => a + b,
+        0
+      );
       if (sumW <= 0) missing.push('未設份數');
     } else if (expense.splitMode === 'exact') {
       const sumE = Object.values(expense.exactForeignAmounts ?? {}).reduce(
@@ -164,190 +289,281 @@ export function SwipeableExpenseRow({
     return missing.length > 0 ? missing.join(' · ') : '待補齊';
   })();
 
-  const splitSummaryTag =
-    expense.status === 'personal'
-      ? null
-      : expense.splitMode === 'itemized'
-        ? `按項目 ${expense.items.length} 項`
-        : expense.splitMode === 'shares'
-          ? '按份數分攤'
-          : expense.splitMode === 'exact'
-            ? '指定金額'
-            : expense.participantIds.length === 1 &&
-                expense.participantIds[0] === expense.paidBy
-              ? '個人'
-              : expense.participantIds.length > 0
-                ? `${expense.participantIds.length} 人平分`
-                : null;
-
   const dateTimeLabel = formatShortDateTime(expense.spentAt);
+  const tzLabel = expense.spentTimezone
+    ? formatTimezoneLabel(expense.spentTimezone)
+    : '';
+  const reducedMotion = prefersReducedMotion();
 
   return (
     <div
       className={`group relative overflow-hidden select-none ${
-        isPending ? 'rounded-2xl' : ''
+        isPending && !contained ? 'rounded-2xl' : ''
       }`}
       style={
-        isPending
+        isPending && !contained
           ? { border: '1px solid var(--border)' }
           : { borderColor: 'var(--border)' }
       }
     >
-      {/* Left Revealed Action: Swipe Right -> Pin / Unpin */}
-      <button
-        type="button"
-        onClick={() => {
-          setOffsetX(0);
-          onTogglePin();
-        }}
-        className="absolute inset-y-0 left-0 flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-white"
-        style={{
-          width: `${ACTION_WIDTH}px`,
-          background: 'var(--brand)',
-          opacity: offsetX > 6 ? 1 : 0,
-          pointerEvents: offsetX > 20 ? 'auto' : 'none',
-        }}
-      >
-        {expense.isPinned ? (
-          <>
-            <PinOff className="h-4 w-4" />
-            <span>取消釘選</span>
-          </>
-        ) : (
-          <>
-            <Pin className="h-4 w-4" />
-            <span>釘選</span>
-          </>
-        )}
-      </button>
+      {canEdit && (
+        <>
+          {/* Left Revealed Action: Swipe Right -> Pin / Unpin */}
+          <button
+            type="button"
+            tabIndex={leftRevealed ? 0 : -1}
+            aria-hidden={!leftRevealed}
+            onClick={() => {
+              setOffsetX(0);
+              onTogglePin();
+            }}
+            className="absolute inset-y-0 left-0 flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-white cursor-pointer"
+            style={{
+              width: `${LEFT_ACTION_WIDTH}px`,
+              background: 'var(--brand-fill, var(--brand))',
+              color: '#ffffff',
+              opacity:
+                offsetX > 0 ? Math.min(1, offsetX / 36) : 0,
+              transition:
+                dragging || reducedMotion
+                  ? 'none'
+                  : offsetX > 0
+                    ? 'opacity 160ms ease-out'
+                    : 'opacity 200ms cubic-bezier(0.7, 0, 1, 1)',
+              pointerEvents: leftRevealed ? 'auto' : 'none',
+            }}
+          >
+            {expense.isPinned ? (
+              <>
+                <PinOff className="h-4 w-4" />
+                <span>取消釘選</span>
+              </>
+            ) : (
+              <>
+                <Pin className="h-4 w-4" />
+                <span>釘選</span>
+              </>
+            )}
+          </button>
 
-      {/* Right Revealed Action: Swipe Left -> Delete */}
-      <button
-        type="button"
-        onClick={() => {
-          setOffsetX(0);
-          onDelete();
-        }}
-        className="absolute inset-y-0 right-0 flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-white"
-        style={{
-          width: `${ACTION_WIDTH}px`,
-          background: 'var(--danger)',
-          opacity: offsetX < -6 ? 1 : 0,
-          pointerEvents: offsetX < -20 ? 'auto' : 'none',
-        }}
-      >
-        <Trash2 className="h-4 w-4" />
-        <span>刪除</span>
-      </button>
+          {/* Right Revealed Actions: Swipe Left -> Edit + Delete */}
+          <div
+            aria-hidden={!rightRevealed}
+            className="absolute inset-y-0 right-0 flex"
+            style={{
+              width: `${rightActionWidth}px`,
+              opacity:
+                offsetX < 0 ? Math.min(1, Math.abs(offsetX) / 36) : 0,
+              transition:
+                dragging || reducedMotion
+                  ? 'none'
+                  : offsetX < 0
+                    ? 'opacity 160ms ease-out'
+                    : 'opacity 200ms cubic-bezier(0.7, 0, 1, 1)',
+              pointerEvents: rightRevealed ? 'auto' : 'none',
+            }}
+          >
+            {onEdit && (
+              <button
+                type="button"
+                tabIndex={rightRevealed ? 0 : -1}
+                onClick={() => {
+                  setOffsetX(0);
+                  onEdit();
+                }}
+                className="flex flex-1 flex-col items-center justify-center gap-1 text-[11px] font-semibold text-white cursor-pointer"
+                style={{
+                  background: 'var(--brand-fill, var(--brand))',
+                  color: '#ffffff',
+                }}
+              >
+                <Pencil className="h-4 w-4" />
+                <span>編輯</span>
+              </button>
+            )}
+            <button
+              type="button"
+              tabIndex={rightRevealed ? 0 : -1}
+              onClick={() => {
+                setOffsetX(0);
+                onDelete();
+              }}
+              className="flex flex-1 flex-col items-center justify-center gap-1 text-[11px] font-semibold text-white cursor-pointer"
+              style={{
+                background: 'var(--danger-fill, var(--danger))',
+                color: '#ffffff',
+              }}
+            >
+              <Trash2 className="h-4 w-4" />
+              <span>刪除</span>
+            </button>
+          </div>
+        </>
+      )}
 
       {/* Foreground Swipeable Content */}
       <div
-        role="button"
-        tabIndex={0}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishDrag}
         onPointerCancel={finishDrag}
-        onClick={handleRowClick}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onOpen();
-          }
-        }}
-        className="relative flex w-full items-center justify-between gap-3 p-4 text-left touch-pan-y cursor-pointer"
+        onPointerLeave={handlePointerLeave}
+        onContextMenu={handleContextMenu}
+        className="relative touch-pan-y will-change-transform"
         style={{
-          background: isPending ? 'var(--warn-soft)' : 'var(--card)',
-          transform: `translateX(${offsetX}px)`,
-          transition: dragging ? 'none' : 'transform 180ms ease-out',
+          background: isPending
+            ? 'linear-gradient(var(--warn-soft), var(--warn-soft)), var(--card)'
+            : 'var(--card)',
+          transform:
+            pressing && offsetX === 0 && !reducedMotion
+              ? 'translate3d(0, 0, 0) scale(0.985)'
+              : `translate3d(${offsetX}px, 0, 0)`,
+          transition:
+            dragging || reducedMotion
+              ? 'none'
+              : 'transform 200ms cubic-bezier(0.32, 0.72, 0, 1)',
         }}
       >
-        <div className="flex items-center gap-3 min-w-0">
-          {expense.paidBy ? (
-            <MemberAvatar
-              name={memberNameMap.get(expense.paidBy) || '員'}
-              avatar={memberAvatarMap.get(expense.paidBy)}
-              userId={expense.paidBy}
-              size="md"
-            />
-          ) : (
-            <span
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-bold"
-              style={{ background: 'var(--subtle)', color: 'var(--muted)' }}
-            >
-              ?
-            </span>
-          )}
-          <div className="min-w-0 space-y-1">
-          <div className="flex items-center gap-1.5">
-            {expense.isPinned && (
-              <Pin
-                className="h-3.5 w-3.5 shrink-0"
-                style={{ color: 'var(--brand)' }}
-              />
-            )}
-            <p className={`truncate font-semibold ${textMain}`}>
-              {expense.title}
-            </p>
-            {expense.visibility === 'private' && (
-              <span
-                className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold"
-                style={{
-                  background: 'var(--subtle)',
-                  color: 'var(--muted)',
-                }}
-              >
-                <Lock className="h-3 w-3" />
-                私帳
-              </span>
-            )}
-            {expense.receiptR2Keys.length > 0 && (
-              <ImageIcon
-                className="h-3.5 w-3.5 shrink-0"
-                style={{ color: isPending ? 'var(--warn)' : 'var(--brand)' }}
-              />
-            )}
-          </div>
-          <p className="text-xs tabular-nums" style={{ color: 'var(--muted)' }}>
-            {dateTimeLabel ? `${dateTimeLabel} · ` : ''}
-            {expense.category}
-            {expense.status !== 'personal' ? ` · ${payerText}` : ''}
-            {!isPending && splitSummaryTag ? ` · ${splitSummaryTag}` : ''}
-            {expense.taxRefundMinor > 0 ? ' · 已退稅' : ''}
-            {pendingReason ? (
-              <span
-                className="ml-1.5 font-semibold"
-                style={{ color: 'var(--warn)' }}
-              >
-                · {pendingReason}
-              </span>
-            ) : null}
-          </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          <div className="text-right tabular-nums">
-            <p className={`font-bold ${textMain}`}>
-              {formatForeign(
-                expense.currency,
-                isPending
-                  ? expense.subtotalMinor
-                  : (expense.breakdown?.netForeignMinor ?? expense.subtotalMinor)
+        <button
+          type="button"
+          onClick={handleRowClick}
+          className="flex min-h-[56px] w-full min-w-0 items-center justify-between gap-3 px-4 py-2.5 text-left cursor-pointer active:opacity-80 select-none"
+          style={{ WebkitTouchCallout: 'none' }}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+              {expense.paidBy ? (
+                <MemberAvatar
+                  name={memberNameMap.get(expense.paidBy) || '員'}
+                  avatar={memberAvatarMap.get(expense.paidBy)}
+                  userId={expense.paidBy}
+                  size="md"
+                />
+              ) : (
+                <span
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-bold"
+                  style={{
+                    background: 'var(--subtle)',
+                    color: 'var(--muted)',
+                  }}
+                >
+                  ?
+                </span>
               )}
-            </p>
-            <p className="text-xs" style={{ color: 'var(--muted)' }}>
-              {formatTwd(expense.breakdown?.finalBaseTotalMinor ?? 0)}
-            </p>
-          </div>
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-1.5">
+                  {expense.isPinned && (
+                    <Pin
+                      className="h-3.5 w-3.5 shrink-0"
+                      style={{ color: 'var(--brand-text)' }}
+                    />
+                  )}
+                  <p className={`truncate font-semibold ${textMain}`}>
+                    {expense.title}
+                  </p>
+                  {expense.receiptR2Keys.length > 0 && (
+                    <ImageIcon
+                      className="h-3.5 w-3.5 shrink-0"
+                      style={{
+                        color: isPending ? 'var(--warn)' : 'var(--brand-text)',
+                      }}
+                    />
+                  )}
+                </div>
 
-          {!isPending && (
-            <ChevronRight
-              className="h-4 w-4"
-              style={{ color: 'var(--muted)' }}
-            />
-          )}
-        </div>
+                {/* Subtitle line: date/time, timezone, category + calm 行前/私帳/pending badges */}
+                <div
+                  className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs tabular-nums"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  <span className="truncate">
+                    {dateTimeLabel ? `${dateTimeLabel} ` : ''}
+                    {tzLabel ? `${tzLabel} ` : ''}
+                    {dateTimeLabel || tzLabel ? '· ' : ''}
+                    {expense.category}
+                  </span>
+                  {expense.isPreTrip && (
+                    <span
+                      className="inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[11px] font-semibold leading-none"
+                      style={{
+                        background: 'var(--brand-soft)',
+                        color: 'var(--brand-text)',
+                      }}
+                    >
+                      行前
+                    </span>
+                  )}
+                  {expense.visibility === 'private' && (
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold leading-none"
+                      style={{
+                        background: 'var(--subtle)',
+                        color: 'var(--muted)',
+                      }}
+                    >
+                      <Lock className="h-3 w-3" />
+                      私帳
+                    </span>
+                  )}
+                  {pendingReason && (
+                    <span
+                      className="font-semibold"
+                      style={{ color: 'var(--warn)' }}
+                    >
+                      · {pendingReason}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {expense.currency === 'TWD' ? (
+                <div className="flex flex-col items-end justify-center leading-tight tabular-nums whitespace-nowrap">
+                  <span
+                    className={`font-bold ${
+                      elderFont ? 'text-lg' : 'text-[15px]'
+                    }`}
+                    style={{ color: 'var(--ink)' }}
+                  >
+                    {formatTwd(expense.breakdown?.finalBaseTotalMinor ?? 0)}
+                  </span>
+                </div>
+              ) : (
+                <div className="flex flex-col items-end justify-center leading-tight tabular-nums whitespace-nowrap">
+                  <span
+                    className={`font-bold ${
+                      elderFont ? 'text-lg' : 'text-[15px]'
+                    }`}
+                    style={{ color: 'var(--ink)' }}
+                  >
+                    {formatForeign(
+                      expense.currency,
+                      expense.breakdown?.netForeignMinor ??
+                        Math.max(
+                          0,
+                          expense.subtotalMinor +
+                            expense.taxMinor +
+                            expense.tipMinor -
+                            expense.discountMinor -
+                            expense.taxRefundMinor
+                        )
+                    )}
+                  </span>
+                  <span
+                    className="mt-0.5 text-[11px] font-medium"
+                    style={{ color: 'var(--muted)' }}
+                  >
+                    {formatTwd(expense.breakdown?.finalBaseTotalMinor ?? 0)}
+                  </span>
+                </div>
+              )}
+
+              <ChevronRight
+                className="h-4 w-4 shrink-0"
+                style={{ color: isPending ? 'var(--warn)' : 'var(--muted)' }}
+              />
+            </div>
+        </button>
       </div>
     </div>
   );

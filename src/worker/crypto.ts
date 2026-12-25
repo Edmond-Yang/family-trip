@@ -17,14 +17,14 @@ function resolveMasterSecret(env: Env, reqUrl?: string): string {
   if (dedicated && dedicated.length >= 16) {
     return `dek:${dedicated}`;
   }
+  if (reqUrl && isHttpsUrl(reqUrl)) {
+    throw new Error(
+      'DATA_ENCRYPTION_KEY must be configured independently on HTTPS deployments'
+    );
+  }
   const sessionSecret = env.SESSION_SECRET?.trim();
   if (sessionSecret && sessionSecret.length >= 16) {
     return `fallback-session:${sessionSecret}`;
-  }
-  if (reqUrl && isHttpsUrl(reqUrl)) {
-    throw new Error(
-      'DATA_ENCRYPTION_KEY or SESSION_SECRET must be configured on HTTPS deployments'
-    );
   }
   return 'local-dev-only-dek-do-not-use-in-prod';
 }

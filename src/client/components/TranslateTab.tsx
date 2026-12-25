@@ -1,5 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
+  AlertCircle,
   ArrowUp,
   Camera,
   Images,
@@ -8,8 +11,10 @@ import {
   MapPin,
   Maximize2,
   Mic,
+  Minus,
   Plus,
   Receipt,
+  RotateCcw,
   Sparkles,
   Square,
   SquarePen,
@@ -17,17 +22,26 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { BUILTIN_PHRASES } from '../data/phrases';
+import {
+  buildWaitlistPhrase,
+  clampPartySize,
+  getBuiltinPhrases,
+} from '../data/phrases';
 import { detectClientEnv } from '../lib/env-detect';
 import {
   compressImageFile,
   type CompressedImageResult,
 } from '../lib/image-compress';
 import {
+  APPLE_EASE,
+  APPLE_SPRING,
+  RAIL_SPRING,
+  TAP_SPRING,
+} from '../lib/motion';
+import { parseReceiptsToDrafts } from '../lib/receipt-draft';
+import {
   blobToDataUrl,
   pickSupportedAudioMimeType,
-  resolveSpeechLang,
-  speakText,
 } from '../lib/speech';
 import type {
   CustomPhrase,
@@ -35,20 +49,30 @@ import type {
   TargetLang,
   TripDetail,
 } from '../types';
+import { AiProviderBadge } from './AiProviderBadge';
 import { AiThinkingIndicator } from './AiThinkingIndicator';
+import { ConfirmDialog } from './ConfirmDialog';
 import { MarkdownMessage } from './MarkdownMessage';
 import { PhotoLightbox } from './PhotoLightbox';
+import { ServicePausedCard } from './ServicePausedCard';
 
-const CHAT_IDLE_RESET_MS = 20 * 60 * 1000;
+const CHAT_IDLE_RESET_MS = 15 * 60 * 1000;
+
+type ChatIntent = 'general' | 'menu' | 'product' | 'nearby';
 
 interface Props {
   trip: TripDetail;
   elderFont: boolean;
+  memberCount?: number;
   initialSubMode?: 'chat' | 'translate';
+  onSubModeChange?: (mode: 'chat' | 'translate') => void;
   onTripUpdated: () => Promise<void>;
   onOpenDrafts: (drafts: ExpenseDraftPrefill[], sourceLabel?: string) => void;
   onNotify: (msg: string) => void;
   onInputFocusChange?: (focused: boolean) => void;
+  onGoToAiSettings?: () => void;
+  keyboardOpen?: boolean;
+  compactNav?: boolean;
 }
 
 interface ChatMsg {
@@ -57,34 +81,195 @@ interface ChatMsg {
   images?: string[];
 }
 
-const MENU_OR_PRODUCT_PROMPT =
-  '請先辨識我附上的圖片內容：如果是餐廳菜單，請逐項完整翻譯，保留原文名稱、繁體中文翻譯與標示價格，並註明招牌必點、會辣、生食、含牛肉或適合長輩的餐點；如果是商品、藥妝或零食，請詳細介紹商品名稱、主要用途與特色、成分或過敏原注意事項，以及是否推薦購買。';
+interface ChatErrorState {
+  message: string;
+  text: string;
+  photos: CompressedImageResult[];
+  intent: ChatIntent;
+  audioDataUrl?: string;
+}
+
+type SpeechLangCode = 'ja-JP' | 'ko-KR' | 'en-US' | 'zh-TW';
+
+function resolveDefaultLangFromTrip(trip: TripDetail): TargetLang {
+  if (trip.targetLanguage === 'ko') return 'ko';
+  if (trip.targetLanguage === 'ja') return 'ja';
+  if (trip.targetLanguage === 'en') return 'en';
+  const cur = (trip.defaultForeignCurrency || '').trim().toUpperCase();
+  if (cur === 'KRW') return 'ko';
+  if (cur === 'JPY') return 'ja';
+  return 'en';
+}
+
+function targetLangToSpeechCode(target: TargetLang): SpeechLangCode {
+  if (target === 'ko') return 'ko-KR';
+  if (target === 'en') return 'en-US';
+  return 'ja-JP';
+}
+
+function resolveSpeechLangForTarget(
+  detectedSourceLang: string | undefined,
+  targetLang: TargetLang
+): SpeechLangCode {
+  if (
+    detectedSourceLang === 'ja' ||
+    detectedSourceLang === 'ko' ||
+    detectedSourceLang === 'en'
+  ) {
+    return 'zh-TW';
+  }
+  return targetLangToSpeechCode(targetLang);
+}
+
+function speakCardText(text: string, langCode: SpeechLangCode): boolean {
+  if (
+    typeof window === 'undefined' ||
+    !('speechSynthesis' in window) ||
+    !text.trim()
+  ) {
+    return false;
+  }
+  try {
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text.trim());
+    utterance.lang = langCode;
+    utterance.rate = 0.94;
+    const voices = window.speechSynthesis.getVoices();
+    const prefix = langCode.slice(0, 2).toLowerCase();
+    const match =
+      voices.find((v) => v.lang.toLowerCase() === langCode.toLowerCase()) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+    if (match) {
+      utterance.voice = match;
+    }
+    window.speechSynthesis.speak(utterance);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const MENU_PROMPT =
+  '請逐項翻譯這份菜單，保留原文、繁體中文與價格，並標出招牌、會辣、生食、含牛肉或適合長輩的餐點。';
+
+const EN_MENU_PROMPT =
+  '請逐項翻譯這份英文菜單，保留英文原文、繁體中文與價格，並標出招牌、會辣、生食、含牛肉、過敏原或適合長輩的餐點。';
 
 interface QuickPromptPreset {
   id: string;
   label: string;
   prompt: string;
+  intent: ChatIntent;
   accent?: boolean;
   needsPhotoHint?: boolean;
+}
+
+function getThinkingSteps(
+  parsingReceipt: boolean,
+  intent: ChatIntent,
+  hasPhotos: boolean,
+  hasVoice: boolean
+): string[] {
+  if (parsingReceipt) {
+    return [
+      '正在加密上傳收據照片',
+      'AI 正在辨識收據品項與金額',
+      '核對付款人與分攤對象',
+    ];
+  }
+  if (intent === 'menu') {
+    return [
+      '正在辨識菜單品項與價格',
+      '標註招牌、辣度與長輩友善提醒',
+      '整理成好讀的中文菜單',
+    ];
+  }
+  if (intent === 'product') {
+    return [
+      '正在辨識商品特色與標價',
+      '換算台幣並查核檢疫託運規定',
+      '彙整評價與優缺點重點',
+    ];
+  }
+  if (intent === 'nearby') {
+    return [
+      '正在整理附近順路口袋名單',
+      '挑選高評價與交通便利的店家',
+      '彙整實用推薦重點',
+    ];
+  }
+  if (hasVoice) {
+    return ['正在聆聽你的語音提問', 'AI 正在思考整理中', '馬上就好，請稍候'];
+  }
+  if (hasPhotos) {
+    return ['正在檢視你附加的照片', 'AI 正在辨識並整理重點', '馬上就好，請稍候'];
+  }
+  return ['AI 正在思考整理中', '為大家彙整最實用的重點', '馬上就好，請稍候'];
 }
 
 export function TranslateTab({
   trip,
   elderFont,
+  memberCount,
   initialSubMode = 'chat',
+  onSubModeChange,
   onTripUpdated,
   onOpenDrafts,
   onNotify,
   onInputFocusChange,
+  onGoToAiSettings,
+  keyboardOpen = false,
+  compactNav = true,
 }: Props) {
+  const reducedMotion = useReducedMotion();
+  const aiAvailable = Boolean(trip.aiStatus?.available);
+  const audioSupported = trip.aiStatus?.supportsAudio !== false;
+  const localLang = resolveDefaultLangFromTrip(trip);
+  const langOptions = useMemo<
+    readonly { id: TargetLang; label: string; aria: string }[]
+  >(() => {
+    if (localLang === 'ja') {
+      return [
+        { id: 'ja', label: '日文', aria: '切換為日文' },
+        { id: 'en', label: '英文', aria: '切換為英文' },
+      ];
+    }
+    if (localLang === 'ko') {
+      return [
+        { id: 'ko', label: '韓文', aria: '切換為韓文' },
+        { id: 'en', label: '英文', aria: '切換為英文' },
+      ];
+    }
+    return [{ id: 'en', label: '英文', aria: '目前語言：英文' }];
+  }, [localLang]);
   const [subMode, setSubMode] = useState<'chat' | 'translate'>(initialSubMode);
-  const [lang, setLang] = useState<TargetLang>(
-    trip.targetLanguage === 'ko' ? 'ko' : 'ja'
-  );
+  const [welcomeOverflows, setWelcomeOverflows] = useState(false);
+  const welcomeContentRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    onSubModeChange?.(subMode);
+  }, [subMode, onSubModeChange]);
+  const [lang, setLang] = useState<TargetLang>(localLang);
   const [lightbox, setLightbox] = useState<{
     images: string[];
     index: number;
   } | null>(null);
+
+  // Dynamic group party size for wait-list phrase card (prop -> trip.memberCount -> 2)
+  const tripMemberCount = (trip as TripDetail & { memberCount?: number })
+    .memberCount;
+  const defaultPartySize = clampPartySize(
+    typeof memberCount === 'number' && memberCount > 0
+      ? memberCount
+      : typeof tripMemberCount === 'number' && tripMemberCount > 0
+        ? tripMemberCount
+        : 2
+  );
+  const [partySize, setPartySize] = useState(defaultPartySize);
+
+  useEffect(() => {
+    setPartySize(defaultPartySize);
+  }, [defaultPartySize, trip.id]);
 
   const destination = (trip.destination || '').trim();
   const destinationList = useMemo(
@@ -98,68 +283,185 @@ export function TranslateTab({
   const singleDestLabel =
     destinationList.length === 1 ? destinationList[0]! : null;
   const homeCountry = (trip.homeCountry || '').trim() || '台灣';
-  const countryName = lang === 'ko' ? '韓國' : '日本';
+  const countryName =
+    lang === 'ko' ? '韓國' : lang === 'en' ? '當地' : '日本';
+  const headingRegion =
+    lang === 'en'
+      ? singleDestLabel || destinationList[0] || '當地'
+      : countryName;
   const locationContext =
     destinationList.length > 0
-      ? `${countryName}「${destinationList.join('、')}」`
+      ? lang === 'en'
+        ? `「${destinationList.join('、')}」`
+        : `${countryName}「${destinationList.join('、')}」`
       : countryName;
 
   const initialGreeting = useMemo<ChatMsg>(
     () => ({
       role: 'assistant',
-      text: `嗨，這趟前往${locationContext}，想問咖啡廳、餐廳、伴手禮、能不能帶回${homeCountry}，或直接拍照翻譯整個菜單、介紹商品都可以問我。`,
+      text:
+        lang === 'en'
+          ? `這趟前往${locationContext}，可拍照翻譯英文菜單與告示、介紹商品與能否帶回${homeCountry}，或詢問點餐、小費與當地禮儀。`
+          : `這趟前往${locationContext}，可拍照翻譯菜單、介紹商品與能否帶回${homeCountry}，或找附近咖啡廳與伴手禮。`,
     }),
-    [locationContext, homeCountry]
+    [lang, locationContext, homeCountry]
   );
+  const initialGreetingRef = useRef(initialGreeting);
+  initialGreetingRef.current = initialGreeting;
+  const storageKey = `ft_ai_chat_v1_${trip.id}`;
 
-  // 1. Multimodal AI Chat State (Private, Ephemeral, Never Persisted)
-  const [messages, setMessages] = useState<ChatMsg[]>([initialGreeting]);
+  // 1. Multimodal AI Chat State (Private, 15-min Local Persistence across tab switches)
+  const [messages, setMessages] = useState<ChatMsg[]>(() => {
+    try {
+      const raw = localStorage.getItem(`ft_ai_chat_v1_${trip.id}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          messages?: ChatMsg[];
+          updatedAt?: number;
+        };
+        if (
+          Array.isArray(parsed.messages) &&
+          parsed.messages.length > 1 &&
+          typeof parsed.updatedAt === 'number' &&
+          Date.now() - parsed.updatedAt < CHAT_IDLE_RESET_MS
+        ) {
+          return parsed.messages;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return [initialGreeting];
+  });
+  const [pendingIntent, setPendingIntent] = useState<ChatIntent>('general');
+  const [activeRequestMeta, setActiveRequestMeta] = useState<{
+    intent: ChatIntent;
+    hasPhotos: boolean;
+    hasVoice: boolean;
+  }>({ intent: 'general', hasPhotos: false, hasVoice: false });
   const [chatInput, setChatInput] = useState('');
   const [attachedPhotos, setAttachedPhotos] = useState<CompressedImageResult[]>(
     []
   );
   const [chatBusy, setChatBusy] = useState(false);
+  const [chatError, setChatError] = useState<ChatErrorState | null>(null);
   const [parsingReceipt, setParsingReceipt] = useState(false);
   const [chatRecording, setChatRecording] = useState(false);
   const [chatRecordSeconds, setChatRecordSeconds] = useState(0);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [inspirationOpen, setInspirationOpen] = useState(false);
+
+  const chatAbortRef = useRef<AbortController | null>(null);
   const chatRecorderRef = useRef<MediaRecorder | null>(null);
   const chatRecordChunksRef = useRef<Blob[]>([]);
   const chatRecordTimerRef = useRef<number | null>(null);
+  const discardChatRecordRef = useRef(false);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
+  const inspirationRef = useRef<HTMLDivElement | null>(null);
   const chatCameraInputRef = useRef<HTMLInputElement | null>(null);
   const chatGalleryInputRef = useRef<HTMLInputElement | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
-  const isMobile =
-    detectClientEnv().isIos ||
-    (typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent));
+  const isMobile = useMemo(
+    () =>
+      detectClientEnv().isIos ||
+      (typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)),
+    []
+  );
 
   useEffect(() => {
-    if (!attachMenuOpen) return;
+    if (!attachMenuOpen && !inspirationOpen) return;
     function onPointerDown(e: PointerEvent) {
+      const target = e.target as Node;
       if (
+        attachMenuOpen &&
         attachMenuRef.current &&
-        !attachMenuRef.current.contains(e.target as Node)
+        !attachMenuRef.current.contains(target)
       ) {
         setAttachMenuOpen(false);
       }
+      if (
+        inspirationOpen &&
+        inspirationRef.current &&
+        !inspirationRef.current.contains(target)
+      ) {
+        setInspirationOpen(false);
+      }
     }
-    document.addEventListener('pointerdown', onPointerDown);
-    return () => document.removeEventListener('pointerdown', onPointerDown);
-  }, [attachMenuOpen]);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [attachMenuOpen, inspirationOpen]);
 
-  // Sync language & wipe ephemeral chat when switching trips
+  // Sync language automatically when switching trips or updating trip language/currency
   useEffect(() => {
-    setLang(trip.targetLanguage === 'ko' ? 'ko' : 'ja');
-    setMessages([initialGreeting]);
+    setLang(localLang);
+  }, [trip.id, localLang]);
+
+  // Restore (or reset if expired) chat when switching trips
+  useEffect(() => {
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
     setAttachedPhotos([]);
     setChatInput('');
+    setPendingIntent('general');
+    setChatError(null);
+    setInspirationOpen(false);
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          messages?: ChatMsg[];
+          updatedAt?: number;
+        };
+        if (
+          Array.isArray(parsed.messages) &&
+          parsed.messages.length > 1 &&
+          typeof parsed.updatedAt === 'number' &&
+          Date.now() - parsed.updatedAt < CHAT_IDLE_RESET_MS
+        ) {
+          setMessages(parsed.messages);
+          lastActivityRef.current = parsed.updatedAt;
+          return;
+        }
+        localStorage.removeItem(storageKey);
+      }
+    } catch {
+      // ignore
+    }
+    setMessages([initialGreetingRef.current]);
     lastActivityRef.current = Date.now();
-  }, [trip.id, trip.targetLanguage, initialGreeting]);
+  }, [trip.id, storageKey]);
 
-  // Privacy guard: auto-clear private chat after 20 minutes of inactivity
+  // Keep fresh-chat welcome greeting aligned when user switches language or destination
+  useEffect(() => {
+    setMessages((prev) =>
+      prev.length === 1 && prev[0]?.role === 'assistant'
+        ? [initialGreeting]
+        : prev
+    );
+  }, [initialGreeting]);
+
+  // Persist active chat locally (stripping base64 photos) so tab switches keep context for 15 min
+  useEffect(() => {
+    try {
+      if (messages.length > 1) {
+        localStorage.setItem(
+          storageKey,
+          JSON.stringify({
+            messages: messages.map(({ role, text }) => ({ role, text })),
+            updatedAt: lastActivityRef.current,
+          })
+        );
+      } else {
+        localStorage.removeItem(storageKey);
+      }
+    } catch {
+      // ignore quota errors
+    }
+  }, [messages, storageKey]);
+
+  // Privacy guard: auto-clear private chat after 15 minutes of inactivity
   useEffect(() => {
     function maybeResetIfIdle() {
       if (
@@ -170,10 +472,18 @@ export function TranslateTab({
         setMessages([initialGreeting]);
         setAttachedPhotos([]);
         setChatInput('');
+        setPendingIntent('general');
+        setChatError(null);
+        setInspirationOpen(false);
         lastActivityRef.current = Date.now();
+        try {
+          localStorage.removeItem(storageKey);
+        } catch {
+          // ignore
+        }
       }
     }
-    const timer = window.setInterval(maybeResetIfIdle, 60_000);
+    const timer = window.setInterval(maybeResetIfIdle, 30_000);
     const onVis = () => {
       if (document.visibilityState === 'visible') maybeResetIfIdle();
     };
@@ -182,10 +492,12 @@ export function TranslateTab({
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [messages.length, chatBusy, initialGreeting]);
+  }, [messages.length, chatBusy, initialGreeting, storageKey]);
 
   useEffect(() => {
     return () => {
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
       if (chatRecordTimerRef.current !== null) {
         window.clearInterval(chatRecordTimerRef.current);
       }
@@ -193,109 +505,235 @@ export function TranslateTab({
         chatRecorderRef.current &&
         chatRecorderRef.current.state !== 'inactive'
       ) {
+        discardChatRecordRef.current = true;
         chatRecorderRef.current.stop();
       }
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = composerRef.current;
     if (!el) return;
+    if (!chatInput) {
+      el.style.height = '';
+      return;
+    }
+    const prevHeight = el.style.height;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(132, el.scrollHeight)}px`;
+    const nextHeight =
+      el.scrollHeight > 0
+        ? `${Math.max(32, Math.min(132, el.scrollHeight))}px`
+        : prevHeight;
+    el.style.height = nextHeight;
   }, [chatInput, subMode]);
 
-  const generalPrompts = useMemo<QuickPromptPreset[]>(
-    () => [
+  const generalPrompts = useMemo<QuickPromptPreset[]>(() => {
+    if (lang === 'en') {
+      return [
+        {
+          id: 'menu',
+          label: '翻譯英文菜單',
+          prompt: EN_MENU_PROMPT,
+          intent: 'menu',
+          accent: true,
+          needsPhotoHint: true,
+        },
+        {
+          id: 'product',
+          label: '介紹商品・評價與換算',
+          prompt: `請介紹這件商品的用途特色、常見評價與優缺點，若照片中有金額請順便換算成新台幣，並說明能否帶回${homeCountry}，包含檢疫與託運規定。`,
+          intent: 'product',
+          accent: true,
+          needsPhotoHint: true,
+        },
+        {
+          id: 'cafe',
+          label: singleDestLabel ? `${singleDestLabel}咖啡廳` : '附近咖啡廳',
+          prompt:
+            '想找附近的咖啡廳或早午餐歇腳，請先問我們目前在哪個車站、商場或街區附近再推薦。',
+          intent: 'nearby',
+        },
+        {
+          id: 'tipping',
+          label: '小費與點餐禮儀',
+          prompt: `請簡明整理${headingRegion}餐廳小費比例、實用英文點餐句型與當地用餐禮儀。`,
+          intent: 'general',
+        },
+        {
+          id: 'souvenir',
+          label: singleDestLabel ? `${singleDestLabel}伴手禮` : '附近伴手禮',
+          prompt: `想買附近的伴手禮，請先問我們目前在哪個車站、商場或街區附近，再推薦適合帶回${homeCountry}的品項。`,
+          intent: 'nearby',
+        },
+        {
+          id: 'tax_free',
+          label: '退稅與購物須知',
+          prompt: `請簡明整理${headingRegion}退稅或免稅門檻、必備證件與機場辦理重點。`,
+          intent: 'general',
+        },
+      ];
+    }
+    return [
       {
-        id: 'menu_product',
-        label: '翻譯菜單 / 介紹商品',
-        prompt: `${MENU_OR_PRODUCT_PROMPT}如果是食品或商品，也請順便說明能否帶回${homeCountry}。`,
+        id: 'menu',
+        label: '翻譯菜單',
+        prompt: MENU_PROMPT,
+        intent: 'menu',
+        accent: true,
+        needsPhotoHint: true,
+      },
+      {
+        id: 'product',
+        label: '介紹商品・評價與換算',
+        prompt: `請介紹這件商品的用途特色、常見評價與優缺點，若照片中有金額請順便換算成新台幣，並說明能否帶回${homeCountry}，包含檢疫與託運規定。`,
+        intent: 'product',
         accent: true,
         needsPhotoHint: true,
       },
       {
         id: 'cafe',
-        label: singleDestLabel ? `${singleDestLabel}咖啡廳` : '在地咖啡廳',
-        prompt: `我們目前在${locationContext}，請推薦附近氣氛舒服、適合 6 位家人歇腳聊天的在地特色咖啡廳或甜點店，附上招牌品項、大概價位與好不好找座位的建議。`,
+        label: singleDestLabel ? `${singleDestLabel}咖啡廳` : '附近咖啡廳',
+        prompt:
+          '想找附近的咖啡廳歇腳，請先問我們目前在哪個車站、百貨公司或街道附近再推薦。',
+        intent: 'nearby',
       },
       {
         id: 'souvenir',
-        label: singleDestLabel ? `${singleDestLabel}伴手禮` : '必買伴手禮',
-        prompt: `我們目前在${locationContext}，請整理附近人氣必買伴手禮與藥妝清單，依長輩喜歡、零食點心、實用好物分類，附上大概價位、保存期限，並特別標出哪些可以順利帶回${homeCountry}、哪些有海關檢疫限制。`,
-      },
-      {
-        id: 'bring_home',
-        label: `可帶回${homeCountry}嗎`,
-        prompt: `請幫我確認以下商品或食品是否可以合法帶回${homeCountry}，請明確說明肉品與生鮮檢疫限制、隨身行李或託運規定、以及免稅額度注意事項：`,
+        label: singleDestLabel ? `${singleDestLabel}伴手禮` : '附近伴手禮',
+        prompt: `想買附近的伴手禮，請先問我們目前在哪個車站、百貨公司或街道附近，再推薦適合帶回${homeCountry}的品項。`,
+        intent: 'nearby',
       },
       {
         id: 'restaurant',
         label: '長輩友善餐廳',
-        prompt: `我們目前在${locationContext}，請推薦附近適合 6 位家人聚餐、對長輩友善的餐廳，希望座位寬敞、口味不會太重或太辣，請列出推薦菜色、大概價位與候位或訂位建議。`,
+        prompt:
+          '想找適合多人同行與長輩的附近餐廳，請先問我們目前在哪個車站、百貨或街道附近再推薦。',
+        intent: 'nearby',
       },
       {
         id: 'tax_free',
         label: '免稅退稅攻略',
-        prompt: `請簡明整理${countryName}目前最新的免稅與退稅門檻、結帳必備證件、消耗品與一般品包裝規定，以及機場退稅注意事項。`,
+        prompt: `請簡明整理${countryName}免稅退稅門檻、必備證件與包裝規定。`,
+        intent: 'general',
       },
-    ],
-    [countryName, singleDestLabel, homeCountry, locationContext]
-  );
+    ];
+  }, [lang, countryName, headingRegion, singleDestLabel, homeCountry]);
 
-  const photoPrompts = useMemo<QuickPromptPreset[]>(
-    () => [
+  const photoPrompts = useMemo<QuickPromptPreset[]>(() => {
+    if (lang === 'en') {
+      return [
+        {
+          id: 'photo_menu',
+          label: '翻譯英文菜單',
+          prompt: EN_MENU_PROMPT,
+          intent: 'menu',
+          accent: true,
+        },
+        {
+          id: 'photo_product',
+          label: '介紹商品・評價與換算',
+          prompt: `請介紹圖片中商品的用途特色、常見評價與優缺點，若照片中有標示價格請順便換算成新台幣，並說明能否合法帶回${homeCountry}及託運注意事項。`,
+          intent: 'product',
+          accent: true,
+        },
+        {
+          id: 'photo_sign',
+          label: '翻譯告示與標牌',
+          prompt:
+            '請翻譯這張照片中的英文告示、注意事項或交通標示，整理出旅客最需要留意的操作與規則。',
+          intent: 'general',
+        },
+      ];
+    }
+    return [
       {
-        id: 'photo_menu_product',
-        label: '翻譯菜單 / 介紹商品',
-        prompt: `${MENU_OR_PRODUCT_PROMPT}如果是食品或商品，也請說明能否順利帶回${homeCountry}。`,
+        id: 'photo_menu',
+        label: '翻譯菜單',
+        prompt: MENU_PROMPT,
+        intent: 'menu',
         accent: true,
       },
       {
-        id: 'photo_bring_home',
-        label: `可帶回${homeCountry}嗎`,
-        prompt: `請辨識圖片中的食品、藥妝或商品成分，告訴我能不能合法帶回${homeCountry}，以及是否需注意肉品檢疫、液體託運或免稅額度限制。`,
+        id: 'photo_product',
+        label: '介紹商品・評價與換算',
+        prompt: `請介紹圖片中商品的用途特色、常見評價與優缺點，若照片中有標示價格請順便換算成新台幣，並說明能否合法帶回${homeCountry}及託運注意事項。`,
+        intent: 'product',
+        accent: true,
       },
       {
         id: 'photo_menu_pick',
         label: '招牌與長輩推薦',
         prompt:
-          '請從這張菜單中挑出最值得點的招牌菜色，並特別標出清淡、不辣、軟嫩且適合長輩與 6 位家人分食的品項與建議點餐份量。',
+          '請從這張菜單挑出招牌菜色，並標出清淡、不辣且適合多人分食的品項。',
+        intent: 'menu',
       },
-    ],
-    [homeCountry]
-  );
+    ];
+  }, [lang, homeCountry]);
+
+  function focusComposerAtEnd(expectedLength?: number) {
+    const el = composerRef.current;
+    if (!el || el.disabled) return;
+    if (document.activeElement !== el) {
+      el.focus({ preventScroll: true });
+    }
+    onInputFocusChange?.(true);
+    window.requestAnimationFrame(() => {
+      if (document.activeElement !== el) return;
+      const end = expectedLength ?? el.value.length;
+      try {
+        el.setSelectionRange(end, end);
+      } catch {
+        // ignore unsupported input types
+      }
+    });
+  }
 
   function fillPromptIntoComposer(preset: QuickPromptPreset) {
     setChatInput(preset.prompt);
+    setPendingIntent(preset.intent);
     setAttachMenuOpen(false);
+    setInspirationOpen(false);
+    focusComposerAtEnd(preset.prompt.length);
     if (preset.needsPhotoHint && attachedPhotos.length === 0) {
-      onNotify('已帶入完整提示詞，可先點左側＋號拍照或選相簿附圖後送出');
+      onNotify('已帶入提示詞，可點左側＋號拍照或選相簿附圖後送出');
     }
-    setTimeout(() => {
-      const el = composerRef.current;
-      if (el) {
-        el.focus();
-        el.selectionStart = el.value.length;
-        el.selectionEnd = el.value.length;
-      }
-    }, 10);
   }
 
   function scrollChatToBottom() {
     window.requestAnimationFrame(() => {
       const box = chatScrollRef.current;
       if (box) {
-        box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' });
+        box.scrollTo({
+          top: box.scrollHeight,
+          behavior: reducedMotion ? 'auto' : 'smooth',
+        });
       }
     });
   }
+
   function handleNewChat() {
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setChatBusy(false);
     setMessages([initialGreeting]);
     setChatInput('');
     setAttachedPhotos([]);
+    setPendingIntent('general');
+    setChatError(null);
+    setInspirationOpen(false);
     lastActivityRef.current = Date.now();
-    onNotify('已清除舊對話並開啟全新私密對話');
+    try {
+      localStorage.removeItem(storageKey);
+    } catch {
+      // ignore
+    }
+    onNotify('已開啟全新私密對話');
+  }
+
+  function handleStopGeneration() {
+    if (chatAbortRef.current) {
+      chatAbortRef.current.abort();
+    }
   }
 
   async function handleAttachPhotos(e: React.ChangeEvent<HTMLInputElement>) {
@@ -319,20 +757,30 @@ export function TranslateTab({
     }
   }
 
-  async function handleSendChat(presetText?: string, audioDataUrl?: string) {
+  async function handleSendChat(
+    presetText?: string,
+    audioDataUrl?: string,
+    retryOverride?: {
+      text: string;
+      photos: CompressedImageResult[];
+      intent: ChatIntent;
+      audioDataUrl?: string;
+    }
+  ) {
     if (chatBusy || parsingReceipt) return;
-    const rawText = (presetText ?? chatInput).trim();
-    const photosToSend = attachedPhotos;
-    const hasVoice = Boolean(audioDataUrl);
+    const rawText = (retryOverride?.text ?? presetText ?? chatInput).trim();
+    const photosToSend = retryOverride?.photos ?? attachedPhotos;
+    const audioToSend = retryOverride?.audioDataUrl ?? audioDataUrl;
+    const hasVoice = Boolean(audioToSend);
     if (!rawText && photosToSend.length === 0 && !hasVoice) return;
 
+    const intentToSend = retryOverride?.intent ?? pendingIntent;
     const text =
       rawText ||
-      (hasVoice
-        ? '語音提問'
-        : MENU_OR_PRODUCT_PROMPT);
+      (hasVoice ? '語音提問' : lang === 'en' ? EN_MENU_PROMPT : MENU_PROMPT);
+    const prevMessages = messages;
     const nextHistory: ChatMsg[] = [
-      ...messages,
+      ...prevMessages,
       {
         role: 'user',
         text,
@@ -342,9 +790,21 @@ export function TranslateTab({
             : undefined,
       },
     ];
+
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+
+    setChatError(null);
+    setInspirationOpen(false);
+    setActiveRequestMeta({
+      intent: intentToSend,
+      hasPhotos: photosToSend.length > 0,
+      hasVoice,
+    });
     setMessages(nextHistory);
     setChatInput('');
     setAttachedPhotos([]);
+    setPendingIntent('general');
     setChatBusy(true);
     lastActivityRef.current = Date.now();
     scrollChatToBottom();
@@ -353,21 +813,23 @@ export function TranslateTab({
       const res = await fetch(`/api/trips/${trip.id}/ai/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           messages: nextHistory.map(({ role, text: msgText }) => ({
             role,
             text: msgText,
           })),
           lang,
+          intent: intentToSend,
           ...(photosToSend.length > 0
             ? { images: photosToSend.map((p) => ({ dataUrl: p.dataUrl })) }
             : {}),
-          ...(audioDataUrl ? { audioDataUrl } : {}),
+          ...(audioToSend ? { audioDataUrl: audioToSend } : {}),
         }),
       });
       const data = (await res.json()) as { reply?: string; error?: string };
       if (!res.ok || !data.reply) {
-        throw new Error(data.error || 'AI 暫時無法回應');
+        throw new Error(data.error || 'AI 暫時無法回應，請稍後再試');
       }
       setMessages((prev) => [
         ...prev,
@@ -375,15 +837,54 @@ export function TranslateTab({
       ]);
       scrollChatToBottom();
     } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          text: err instanceof Error ? err.message : '連線失敗，請稍後再試',
-        },
-      ]);
+      // Restore unsent user input/photos and roll back optimistic user turn
+      const isAborted =
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        controller.signal.aborted;
+      setMessages(prevMessages);
+      if (rawText) {
+        setChatInput(rawText);
+      }
+      if (photosToSend.length > 0) {
+        setAttachedPhotos(photosToSend);
+      }
+      setPendingIntent(intentToSend);
+
+      if (isAborted) {
+        onNotify('已停止生成，已保留剛剛的內容');
+      } else {
+        setChatError({
+          message:
+            err instanceof Error ? err.message : '連線失敗，請稍後再試',
+          text: rawText,
+          photos: photosToSend,
+          intent: intentToSend,
+          audioDataUrl: audioToSend,
+        });
+        scrollChatToBottom();
+      }
     } finally {
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null;
+      }
       setChatBusy(false);
+    }
+  }
+
+  function cancelChatVoiceRecord() {
+    discardChatRecordRef.current = true;
+    if (chatRecordTimerRef.current !== null) {
+      window.clearInterval(chatRecordTimerRef.current);
+      chatRecordTimerRef.current = null;
+    }
+    if (
+      chatRecorderRef.current &&
+      chatRecorderRef.current.state !== 'inactive'
+    ) {
+      chatRecorderRef.current.stop();
+    } else {
+      setChatRecording(false);
+      setChatRecordSeconds(0);
     }
   }
 
@@ -391,6 +892,7 @@ export function TranslateTab({
     if (chatBusy || parsingReceipt) return;
 
     if (chatRecording && chatRecorderRef.current) {
+      discardChatRecordRef.current = false;
       chatRecorderRef.current.stop();
       return;
     }
@@ -411,6 +913,7 @@ export function TranslateTab({
         ? new MediaRecorder(stream, { mimeType })
         : new MediaRecorder(stream);
 
+      discardChatRecordRef.current = false;
       chatRecordChunksRef.current = [];
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) chatRecordChunksRef.current.push(ev.data);
@@ -426,7 +929,12 @@ export function TranslateTab({
         setChatRecordSeconds(0);
         chatRecorderRef.current = null;
 
-        if (chatRecordChunksRef.current.length === 0) return;
+        if (
+          discardChatRecordRef.current ||
+          chatRecordChunksRef.current.length === 0
+        ) {
+          return;
+        }
         const blob = new Blob(chatRecordChunksRef.current, {
           type: recorder.mimeType || mimeType || 'audio/mp4',
         });
@@ -441,6 +949,7 @@ export function TranslateTab({
       chatRecordTimerRef.current = window.setInterval(() => {
         setChatRecordSeconds((prev) => {
           if (prev >= 29) {
+            discardChatRecordRef.current = false;
             recorder.stop();
             return 30;
           }
@@ -455,114 +964,23 @@ export function TranslateTab({
   async function handleParseAttachedReceipt() {
     if (attachedPhotos.length === 0 || chatBusy || parsingReceipt) return;
     setParsingReceipt(true);
+    scrollChatToBottom();
     try {
-      const r2Keys: string[] = [];
-      for (const p of attachedPhotos) {
-        const upRes = await fetch(`/api/trips/${trip.id}/receipts`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ dataUrl: p.dataUrl }),
-        });
-        if (upRes.ok) {
-          const upData = (await upRes.json()) as { r2Key?: string };
-          if (upData.r2Key) r2Keys.push(upData.r2Key);
-        }
-      }
-
-      const res = await fetch(`/api/trips/${trip.id}/ai/parse-image`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'receipt',
-          images: attachedPhotos.map((p) => ({ dataUrl: p.dataUrl })),
-          hintText: chatInput.trim() || undefined,
-        }),
-      });
-      interface ParsedReceiptPayload {
-        merchant: string;
-        title: string;
-        category: string;
-        status?: 'pending_split' | 'settled_split' | 'personal';
-        currency: string;
-        spentAt: string;
-        isCash?: boolean;
-        paidByUserId?: string | null;
-        splitMode?: 'equal' | 'itemized';
-        participantIds?: string[];
-        subtotalMinor: number;
-        taxMinor: number;
-        discountMinor: number;
-        taxRefundMinor: number;
-        note?: string;
-        items: Array<{
-          id: string;
-          label: string;
-          translatedLabel: string | null;
-          amountMinor: number;
-          participantIds: string[];
-        }>;
-      }
-      const data = (await res.json()) as {
-        draft?: ParsedReceiptPayload;
-        mathCheck?: { ok: boolean; mismatchMinor: number };
-        drafts?: Array<{
-          photoIndices?: number[];
-          draft: ParsedReceiptPayload;
-          mathCheck?: { ok: boolean; mismatchMinor: number };
-        }>;
-        error?: string;
-      };
-      const rawList =
-        Array.isArray(data.drafts) && data.drafts.length > 0
-          ? data.drafts
-          : data.draft
-            ? [{ photoIndices: attachedPhotos.map((_, i) => i), draft: data.draft, mathCheck: data.mathCheck }]
-            : [];
-      if (!res.ok || rawList.length === 0) {
-        throw new Error(data.error || '收據辨識失敗');
-      }
+      const { drafts, singleMismatch } = await parseReceiptsToDrafts(
+        trip.id,
+        attachedPhotos,
+        chatInput
+      );
       setAttachedPhotos([]);
       setChatInput('');
-      if (rawList.length === 1 && rawList[0]?.mathCheck && !rawList[0].mathCheck.ok) {
+      if (singleMismatch) {
         onNotify(
-          `收據金額有 ${rawList[0].mathCheck.mismatchMinor} 差額，已帶入草稿供確認`
+          `收據金額有 ${singleMismatch.mismatchMinor} 差額，已帶入草稿供確認`
         );
       }
-      const prefillList: ExpenseDraftPrefill[] = rawList.map((entry) => {
-        const matchedKeys =
-          entry.photoIndices && entry.photoIndices.length > 0
-            ? entry.photoIndices
-                .map((idx) => r2Keys[idx])
-                .filter((k): k is string => Boolean(k))
-            : r2Keys;
-        return {
-          title: entry.draft.title,
-          merchant: entry.draft.merchant,
-          category: entry.draft.category,
-          currency: entry.draft.currency,
-          spentAt: entry.draft.spentAt,
-          subtotalMinor: entry.draft.subtotalMinor,
-          taxMinor: entry.draft.taxMinor,
-          discountMinor: entry.draft.discountMinor,
-          taxRefundMinor: entry.draft.taxRefundMinor,
-          isCash: entry.draft.isCash,
-          paidBy:
-            entry.draft.paidByUserId !== undefined
-              ? entry.draft.paidByUserId
-              : undefined,
-          splitMode:
-            entry.draft.splitMode ??
-            (entry.draft.items.length > 0 ? 'itemized' : 'equal'),
-          participantIds: entry.draft.participantIds,
-          items: entry.draft.items,
-          note: entry.draft.note,
-          receiptR2Keys: matchedKeys.length > 0 ? matchedKeys : r2Keys,
-          status: entry.draft.status ?? 'pending_split',
-        };
-      });
       onOpenDrafts(
-        prefillList,
-        prefillList.length > 1 ? '已自動拆分多張收據' : undefined
+        drafts,
+        drafts.length > 1 ? '已自動拆分多張收據' : undefined
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '收據辨識發生錯誤');
@@ -585,11 +1003,27 @@ export function TranslateTab({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
+  const discardTranslateRecordRef = useRef(false);
   const [staffCard, setStaffCard] = useState<{
     target: string;
     zh: string;
-    speechLang: 'ja-JP' | 'ko-KR' | 'zh-TW';
+    speechLang: SpeechLangCode;
+    dynamicPartySize?: boolean;
+    lang?: TargetLang;
   } | null>(null);
+
+  useEffect(() => {
+    if (!staffCard) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setStaffCard(null);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [staffCard]);
 
   useEffect(() => {
     return () => {
@@ -597,16 +1031,31 @@ export function TranslateTab({
         window.clearInterval(recordTimerRef.current);
       }
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        discardTranslateRecordRef.current = true;
         recorderRef.current.stop();
       }
     };
   }, []);
 
+  function cancelTranslateVoiceRecord() {
+    discardTranslateRecordRef.current = true;
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    } else {
+      setRecording(false);
+      setRecordSeconds(0);
+    }
+  }
+
   async function handleToggleVoiceRecord() {
     if (transBusy) return;
 
-    // Stop active recording -> triggers onstop upload
     if (recording && recorderRef.current) {
+      discardTranslateRecordRef.current = false;
       recorderRef.current.stop();
       return;
     }
@@ -627,6 +1076,7 @@ export function TranslateTab({
         ? new MediaRecorder(stream, { mimeType })
         : new MediaRecorder(stream);
 
+      discardTranslateRecordRef.current = false;
       recordChunksRef.current = [];
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) recordChunksRef.current.push(ev.data);
@@ -643,7 +1093,7 @@ export function TranslateTab({
         recorderRef.current = null;
 
         const chunks = recordChunksRef.current;
-        if (chunks.length === 0) return;
+        if (discardTranslateRecordRef.current || chunks.length === 0) return;
 
         setTransBusy(true);
         try {
@@ -690,6 +1140,7 @@ export function TranslateTab({
       recordTimerRef.current = window.setInterval(() => {
         setRecordSeconds((prev) => {
           if (prev >= 29) {
+            discardTranslateRecordRef.current = false;
             recorder.stop();
             return 30;
           }
@@ -701,7 +1152,7 @@ export function TranslateTab({
     }
   }
 
-  // Custom phrase form
+  // Custom phrase form & deletion guard
   const [showAddPhrase, setShowAddPhrase] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newZh, setNewZh] = useState('');
@@ -709,6 +1160,9 @@ export function TranslateTab({
   const [newPhraseNote, setNewPhraseNote] = useState('');
   const [translatingPhrase, setTranslatingPhrase] = useState(false);
   const [savingPhrase, setSavingPhrase] = useState(false);
+  const [pendingDeletePhrase, setPendingDeletePhrase] =
+    useState<CustomPhrase | null>(null);
+  const [deletingPhrase, setDeletingPhrase] = useState(false);
 
   async function handleAiTranslateCustomPhrase() {
     const source = (newZh.trim() || newTitle.trim()).trim();
@@ -753,10 +1207,27 @@ export function TranslateTab({
   }
 
   const visiblePhrases = useMemo(() => {
-    const builtins = BUILTIN_PHRASES.filter((p) => p.lang === lang);
+    const builtins = getBuiltinPhrases(partySize).filter(
+      (p) => p.lang === lang
+    );
     const customs = (trip.customPhrases ?? []).filter((p) => p.lang === lang);
     return { builtins, customs };
-  }, [lang, trip.customPhrases]);
+  }, [lang, partySize, trip.customPhrases]);
+
+  function adjustStaffPartySize(delta: number) {
+    const next = clampPartySize(partySize + delta);
+    setPartySize(next);
+    setStaffCard((prev) => {
+      if (!prev?.dynamicPartySize) return prev;
+      const cardLang = prev.lang ?? lang;
+      const updated = buildWaitlistPhrase(cardLang, next);
+      return {
+        ...prev,
+        target: updated.targetText,
+        zh: updated.zhText,
+      };
+    });
+  }
 
   async function handleTranslate() {
     if (!sourceText.trim() || transBusy) return;
@@ -791,7 +1262,7 @@ export function TranslateTab({
   }
 
   async function handleSaveCustomPhrase() {
-    if (!newTitle.trim() || !newTarget.trim()) return;
+    if (!newTitle.trim() || !newTarget.trim() || savingPhrase) return;
     setSavingPhrase(true);
     try {
       const nextPhrase: CustomPhrase = {
@@ -808,972 +1279,1870 @@ export function TranslateTab({
           customPhrases: [...(trip.customPhrases ?? []), nextPhrase],
         }),
       });
-      if (res.ok) {
-        setNewTitle('');
-        setNewZh('');
-        setNewTarget('');
-        setNewPhraseNote('');
-        setShowAddPhrase(false);
-        await onTripUpdated();
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        throw new Error(data.error || '新增自訂字卡失敗，請稍後再試');
       }
+      setNewTitle('');
+      setNewZh('');
+      setNewTarget('');
+      setNewPhraseNote('');
+      setShowAddPhrase(false);
+      await onTripUpdated();
+      onNotify('已加入自訂字卡');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '新增自訂字卡失敗');
     } finally {
       setSavingPhrase(false);
     }
   }
 
-  async function handleDeleteCustomPhrase(id: string) {
-    const res = await fetch(`/api/trips/${trip.id}/settings`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        customPhrases: (trip.customPhrases ?? []).filter((p) => p.id !== id),
-      }),
-    });
-    if (res.ok) await onTripUpdated();
+  async function confirmDeleteCustomPhrase() {
+    if (!pendingDeletePhrase || deletingPhrase) return;
+    setDeletingPhrase(true);
+    try {
+      const res = await fetch(`/api/trips/${trip.id}/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customPhrases: (trip.customPhrases ?? []).filter(
+            (p) => p.id !== pendingDeletePhrase.id
+          ),
+        }),
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        throw new Error(data.error || '移除自訂字卡失敗，請稍後再試');
+      }
+      setPendingDeletePhrase(null);
+      await onTripUpdated();
+      onNotify('已移除自訂字卡');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '移除自訂字卡失敗');
+    } finally {
+      setDeletingPhrase(false);
+    }
   }
 
   const textMain = elderFont ? 'text-base' : 'text-sm';
-  const langLabel = lang === 'ja' ? '日文' : '韓文';
-  const isFreshChat = messages.length === 1 && !chatBusy;
+  const activeLang: TargetLang = langOptions.some((opt) => opt.id === lang)
+    ? lang
+    : localLang;
+  const langLabel =
+    activeLang === 'ko' ? '韓文' : activeLang === 'en' ? '英文' : '日文';
+  const isFreshChat =
+    messages.length === 1 && !chatBusy && !parsingReceipt && !chatError;
   const hasPhotos = attachedPhotos.length > 0;
+  const lockFreshWelcomeScroll =
+    subMode === 'chat' &&
+    (!aiAvailable || (isFreshChat && !hasPhotos)) &&
+    !welcomeOverflows;
+
+  // Measure fresh welcome stage vs scrollport so normal phones/tablets/laptops lock vertical
+  // pull-down completely on entry, while ultra-short/300%-zoom viewports still scroll safely.
+  useLayoutEffect(() => {
+    if (subMode !== 'chat' || (aiAvailable && (!isFreshChat || hasPhotos))) {
+      setWelcomeOverflows(false);
+      return;
+    }
+    const scroller = chatScrollRef.current;
+    const inner = welcomeContentRef.current;
+    if (!scroller || !inner) {
+      setWelcomeOverflows(false);
+      return;
+    }
+    const checkOverflow = () => {
+      const needed = inner.offsetHeight;
+      const composerReserve = hasPhotos ? 132 : 58;
+      const available = Math.max(0, scroller.clientHeight - composerReserve);
+      const next = available > 0 && needed > available - 2;
+      setWelcomeOverflows((prev) => (prev === next ? prev : next));
+    };
+    checkOverflow();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(checkOverflow);
+    ro.observe(scroller);
+    ro.observe(inner);
+    return () => ro.disconnect();
+  }, [subMode, aiAvailable, isFreshChat, hasPhotos, activeLang, elderFont]);
 
   return (
-    <div className="flex flex-1 min-h-0 flex-col gap-4">
-      {/* Clean 2-Way Sub-mode Switcher + JP/KR Pill */}
-      <div className="flex shrink-0 items-center justify-between gap-2 md:justify-start md:gap-3">
+    <div className="flex flex-1 min-h-0 flex-col gap-2">
+      {/* Crisp Apple Unified 34px Top Bar: 2-Segment Control + Local/English Switcher + New Chat */}
+      <div className="flex shrink-0 items-center justify-between gap-1.5 sm:gap-2">
+        {/* 2-Segment Control: 對話 | 翻譯字卡 */}
         <div
-          className="grid flex-1 md:flex-none md:w-80 grid-cols-2 gap-1 rounded-2xl p-1 text-xs font-semibold"
-          style={{ background: 'var(--subtle)' }}
+          role="tablist"
+          aria-label="助手功能切換"
+          className="inline-flex h-[34px] min-w-0 items-center rounded-full p-[3px]"
+          style={{
+            background: 'var(--subtle)',
+            border: '1px solid var(--border)',
+          }}
         >
-          {[
-            { id: 'chat', label: '推薦或詢問' },
-            { id: 'translate', label: '翻譯字卡' },
-          ].map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              onClick={() => setSubMode(m.id as typeof subMode)}
-              className="rounded-xl py-2 transition"
-              style={
-                subMode === m.id
-                  ? { background: 'var(--card)', color: 'var(--ink)' }
-                  : { color: 'var(--muted)' }
-              }
-            >
-              {m.label}
-            </button>
-          ))}
+          {(
+            [
+              { id: 'chat', label: '對話' },
+              { id: 'translate', label: '翻譯字卡' },
+            ] as const
+          ).map((seg) => {
+            const active = subMode === seg.id;
+            return (
+              <button
+                key={seg.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setSubMode(seg.id)}
+                className="relative h-7 rounded-full px-2 min-[375px]:px-2.5 sm:px-3 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                style={{ color: active ? 'var(--ink)' : 'var(--muted)' }}
+              >
+                {active && (
+                  <motion.span
+                    layoutId="translate-submode-pill"
+                    transition={
+                      reducedMotion ? { duration: 0.01 } : RAIL_SPRING
+                    }
+                    className="absolute inset-0 rounded-full shadow-sm"
+                    style={{
+                      background: 'var(--card)',
+                      border: '1px solid var(--border)',
+                    }}
+                  />
+                )}
+                <span className="relative z-10">{seg.label}</span>
+              </button>
+            );
+          })}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setLang((l) => (l === 'ja' ? 'ko' : 'ja'))}
-          className="shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold"
-          style={{
-            background: 'var(--card)',
-            border: '1px solid var(--border)',
-            color: 'var(--brand)',
-          }}
-        >
-          {langLabel}
-        </button>
-      </div>
-
-      {/* Mode 1: Full-Height Multimodal AI Chat (Fixed Safe Height Above Mobile Bottom Menu Bar) */}
-      {subMode === 'chat' && (
-        <div
-          className="flex h-[calc(100dvh-15.5rem-env(safe-area-inset-bottom))] min-h-[340px] md:h-[calc(100dvh-11.5rem)] md:min-h-0 w-full max-w-4xl 2xl:max-w-5xl md:mx-auto flex-col md:rounded-3xl md:p-6"
-          style={{
-            background: 'var(--chat-surface)',
-            border: 'var(--chat-border)',
-          }}
-        >
-          <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-1.5" style={{ color: 'var(--muted)' }}>
-              <span className="inline-flex items-center gap-1">
-                <Lock className="h-3 w-3" style={{ color: 'var(--brand)' }} />
-                個人私密 · 不保留紀錄
-              </span>
-              {destinationList.length > 0 && (
-                <span
-                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                  style={{ background: 'var(--subtle)', color: 'var(--ink)' }}
-                >
-                  <MapPin className="h-3 w-3" style={{ color: 'var(--brand)' }} />
-                  {destinationList.length <= 2
-                    ? destinationList.join(' · ')
-                    : `${destinationList[0]} 等 ${destinationList.length} 區`}
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              disabled={chatBusy || parsingReceipt}
-              onClick={handleNewChat}
-              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 font-semibold transition"
+        {/* Right Actions: Local Language | English Switcher + New Chat */}
+        <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+          {langOptions.length > 1 ? (
+            <div
+              role="group"
+              aria-label="語言切換"
+              className="inline-flex h-[34px] items-center rounded-full p-[3px]"
               style={{
-                background: 'var(--card)',
+                background: 'var(--subtle)',
                 border: '1px solid var(--border)',
-                color: 'var(--ink)',
               }}
             >
-              <SquarePen
-                className="h-3.5 w-3.5"
-                style={{ color: 'var(--brand)' }}
-              />
-              開新對話
-            </button>
-          </div>
+              {langOptions.map((item) => {
+                const active = activeLang === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-pressed={active}
+                    aria-label={item.aria}
+                    onClick={() => setLang(item.id)}
+                    className="relative h-7 rounded-full px-2.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                    style={{
+                      color: active
+                        ? 'var(--brand-text, var(--brand))'
+                        : 'var(--muted)',
+                    }}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="translate-lang-pill"
+                        transition={
+                          reducedMotion ? { duration: 0.01 } : RAIL_SPRING
+                        }
+                        className="absolute inset-0 rounded-full shadow-sm"
+                        style={{
+                          background: 'var(--card)',
+                          border: '1px solid var(--border)',
+                        }}
+                      />
+                    )}
+                    <span className="relative z-10">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <span
+              aria-label={langOptions[0]?.aria ?? '目前語言：英文'}
+              className="inline-flex h-[34px] items-center rounded-full px-3 text-xs font-semibold whitespace-nowrap"
+              style={{
+                background: 'var(--subtle)',
+                border: '1px solid var(--border)',
+                color: 'var(--brand-text, var(--brand))',
+              }}
+            >
+              {langOptions[0]?.label ?? '英文'}
+            </span>
+          )}
 
-          <div
-            ref={chatScrollRef}
-            className={`flex-1 min-h-0 overflow-y-auto pr-1 ${
-              isFreshChat
-                ? 'flex flex-col justify-center items-center py-4 md:py-10'
-                : 'space-y-3.5 pb-4'
-            }`}
-          >
-            {isFreshChat ? (
-              <div className="w-full max-w-2xl text-center space-y-5">
-                <div
-                  className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl"
+          <AnimatePresence initial={false}>
+            {subMode === 'chat' && (
+              <motion.div
+                key="new-chat-btn"
+                initial={{ opacity: 0, scale: 0.92, width: 0 }}
+                animate={{ opacity: 1, scale: 1, width: 'auto' }}
+                exit={{ opacity: 0, scale: 0.92, width: 0 }}
+                transition={{
+                  duration: reducedMotion ? 0.01 : 0.16,
+                  ease: APPLE_EASE,
+                }}
+                className="-m-1.5 p-1.5 overflow-hidden"
+              >
+                <button
+                  type="button"
+                  disabled={chatBusy || parsingReceipt}
+                  onClick={handleNewChat}
+                  title="開新對話"
+                  aria-label="開新對話"
+                  className="relative inline-flex h-[34px] w-[34px] items-center justify-center gap-1.5 rounded-full text-xs font-semibold transition active:scale-95 motion-reduce:transition-none disabled:opacity-45 cursor-pointer sm:w-auto sm:px-3 before:content-[''] before:absolute before:-inset-1.5"
                   style={{
-                    background: 'var(--brand-soft)',
-                    color: 'var(--brand)',
+                    background: 'var(--card)',
+                    border: '1px solid var(--border)',
+                    color: 'var(--ink)',
                   }}
                 >
-                  <Sparkles className="h-6 w-6" />
-                </div>
-                <div className="space-y-2">
-                  <p className="text-lg font-bold tracking-tight md:text-2xl">
-                    這趟去{lang === 'ko' ? '韓國' : '日本'}，想問什麼或拍什麼？
-                  </p>
-                  <p
-                    className={`${textMain} leading-relaxed`}
-                    style={{ color: 'var(--muted)' }}
-                  >
-                    {messages[0]?.text}
-                  </p>
-                </div>
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 text-xs">
-                  {(hasPhotos ? photoPrompts : generalPrompts.slice(0, 4)).map(
-                    (preset) => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        disabled={chatBusy}
-                        onClick={() => fillPromptIntoComposer(preset)}
-                        className="rounded-2xl p-3.5 text-center font-semibold leading-snug transition hover:opacity-90"
-                        style={
-                          preset.accent
-                            ? {
-                                background: 'var(--brand-soft)',
-                                border: '1px solid var(--brand)',
-                                color: 'var(--brand)',
-                              }
-                            : {
-                                background: 'var(--subtle)',
-                                border: '1px solid var(--border)',
-                                color: 'var(--ink)',
-                              }
-                        }
-                      >
-                        {preset.label}
-                      </button>
-                    )
+                  <SquarePen
+                    className="h-3.5 w-3.5 shrink-0"
+                    style={{ color: 'var(--brand-text, var(--brand))' }}
+                  />
+                  <span className="hidden sm:inline">新對話</span>
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+      </div>
+
+      <div className="relative flex flex-1 min-h-0 flex-col">
+        <AnimatePresence mode="popLayout" initial={false}>
+          {/* Mode 1: Full-Height Multimodal AI Chat */}
+          {subMode === 'chat' && (
+            <motion.div
+              key="ai-chat"
+              initial={reducedMotion ? { opacity: 0 } : { opacity: 0, x: -8 }}
+              animate={reducedMotion ? { opacity: 1 } : { opacity: 1, x: 0 }}
+              exit={reducedMotion ? { opacity: 0 } : { opacity: 0, x: -8 }}
+              transition={{
+                duration: reducedMotion ? 0.01 : 0.16,
+                ease: APPLE_EASE,
+              }}
+              className={`flex flex-1 min-h-0 w-full max-w-4xl 2xl:max-w-5xl flex-col ${
+                compactNav
+                  ? 'mx-auto'
+                  : 'mx-auto overflow-hidden rounded-3xl px-5 py-3.5 lg:p-5'
+              }`}
+              style={{
+                background: 'var(--chat-surface)',
+                border: 'var(--chat-border)',
+                isolation: 'auto',
+              }}
+            >
+              {/* Subtle Privacy + Destination + AI Provider Bar */}
+              <div
+                className="mb-1 flex shrink-0 items-center justify-between gap-1.5 text-[11px]"
+                style={{ color: 'var(--muted)' }}
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+                  <span className="inline-flex min-w-0 items-center gap-1 truncate">
+                    <Lock
+                      className="h-3 w-3 shrink-0"
+                      style={{ color: 'var(--brand-text, var(--brand))' }}
+                    />
+                    <span className="truncate">
+                      個人私密 · 閒置 15 分鐘自動清除
+                    </span>
+                  </span>
+                  {destinationList.length > 0 && (
+                    <span
+                      className="hidden min-[360px]:inline-flex min-w-0 max-w-[9.5rem] sm:max-w-none shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                      style={{
+                        background: 'var(--subtle)',
+                        color: 'var(--muted)',
+                      }}
+                    >
+                      <MapPin
+                        className="h-3 w-3 shrink-0"
+                        style={{ color: 'var(--brand-text, var(--brand))' }}
+                      />
+                      <span className="truncate">
+                        {destinationList.length <= 2
+                          ? destinationList.join('、')
+                          : `${destinationList[0]} 等 ${destinationList.length} 區`}
+                      </span>
+                    </span>
                   )}
                 </div>
+                <AiProviderBadge aiStatus={trip.aiStatus} />
               </div>
-            ) : (
-              <>
-                {messages.map((m, idx) => (
+
+              {/* Unified Stage Box: Chat Scrollport extends down to the bottom edge of 對話框,
+                  with progressive fade + blur from above 靈感 down to 100% hidden under 對話框 */}
+              <div className="relative flex flex-1 min-h-0 flex-col">
+              <div
+                ref={chatScrollRef}
+                className={`${
+                  compactNav
+                    ? '-mx-4 sm:-mx-6 md:-mx-8 px-4 sm:px-6 md:px-8'
+                    : '-mx-5 px-5'
+                } flex-1 min-h-0 bg-transparent ${
+                  lockFreshWelcomeScroll
+                    ? 'overflow-y-hidden overscroll-none'
+                    : 'overflow-y-auto overscroll-contain'
+                } ${
+                  !aiAvailable || isFreshChat
+                    ? `flex flex-col items-center pt-1 ${
+                        hasPhotos ? 'pb-36' : 'pb-14'
+                      }`
+                    : `space-y-3 pt-1 ${
+                        hasPhotos ? 'pb-[12.5rem]' : 'pb-[7.5rem]'
+                      }`
+                }`}
+              >
+                {!aiAvailable ? (
                   <div
-                    key={idx}
-                    className={`flex ${
-                      m.role === 'user' ? 'justify-end' : 'justify-start'
-                    }`}
+                    ref={welcomeContentRef}
+                    className="my-auto w-full max-w-md py-1"
+                  >
+                    <ServicePausedCard
+                      kind="ai_unavailable"
+                      actionLabel={
+                        onGoToAiSettings ? '前往設定個人 AI 金鑰' : undefined
+                      }
+                      onAction={onGoToAiSettings}
+                    />
+                  </div>
+                ) : isFreshChat ? (
+                  <motion.div
+                    ref={welcomeContentRef}
+                    key={`welcome-${activeLang}`}
+                    initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }}
+                    animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+                    transition={{
+                      duration: reducedMotion ? 0.01 : 0.16,
+                      ease: APPLE_EASE,
+                    }}
+                    className="my-auto w-full max-w-2xl py-1 text-center space-y-2.5 sm:space-y-3.5 [@media(max-height:680px)]:space-y-2"
                   >
                     <div
-                      className={`max-w-[86%] md:max-w-[78%] space-y-2 rounded-2xl px-4 py-3 leading-relaxed ${textMain} ${
-                        m.role === 'user'
-                          ? 'rounded-br-md text-white'
-                          : 'rounded-bl-md'
+                      className="mx-auto flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-2xl [@media(max-height:680px)]:hidden"
+                      style={{
+                        background: 'var(--brand-soft)',
+                        color: 'var(--brand-text, var(--brand))',
+                      }}
+                    >
+                      <Sparkles className="h-5 w-5" />
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-base sm:text-lg font-bold tracking-tight md:text-xl lg:text-2xl [@media(max-height:600px)]:text-[15px]">
+                        這趟去{headingRegion}，想問什麼或拍什麼？
+                      </p>
+                      <p
+                        className={`${textMain} leading-snug line-clamp-3 [@media(max-height:560px)]:hidden`}
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        {messages[0]?.text}
+                      </p>
+                    </div>
+                    <div
+                      className={`grid gap-2 sm:gap-2.5 ${
+                        hasPhotos
+                          ? 'grid-cols-2 sm:grid-cols-3'
+                          : 'grid-cols-2 sm:grid-cols-4'
                       }`}
+                    >
+                      {(hasPhotos
+                        ? photoPrompts
+                        : generalPrompts.slice(0, 4)
+                      ).map((preset) => {
+                        const PresetIcon =
+                          preset.intent === 'menu'
+                            ? Languages
+                            : preset.intent === 'product'
+                              ? Camera
+                              : preset.intent === 'nearby'
+                                ? MapPin
+                                : Sparkles;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            data-keep-composer-focus="true"
+                            disabled={chatBusy || !aiAvailable}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => fillPromptIntoComposer(preset)}
+                            className={`group relative flex min-h-[60px] sm:min-h-[74px] [@media(max-height:680px)]:min-h-[50px] flex-col items-start justify-between gap-1.5 rounded-2xl p-2.5 sm:p-3 [@media(max-height:680px)]:py-2 text-left font-semibold leading-snug transition-all duration-150 hover:-translate-y-0.5 active:scale-[0.98] motion-reduce:transition-none motion-reduce:hover:translate-y-0 motion-reduce:active:scale-100 disabled:opacity-45 cursor-pointer ${
+                              elderFont ? 'text-sm' : 'text-xs'
+                            }`}
+                            style={
+                              preset.accent
+                                ? {
+                                    background:
+                                      'linear-gradient(145deg, color-mix(in srgb, var(--brand) 22%, var(--card)) 0%, color-mix(in srgb, var(--brand-soft) 100%, var(--card)) 52%, color-mix(in srgb, var(--brand) 14%, var(--card)) 100%)',
+                                    border:
+                                      '1px solid color-mix(in srgb, var(--brand) 38%, var(--border))',
+                                    color: 'var(--brand-text, var(--brand))',
+                                    boxShadow:
+                                      '0 8px 20px -10px color-mix(in srgb, var(--brand) 42%, transparent), 0 1px 2px rgba(15, 23, 42, 0.06), inset 0 1px 0 var(--glass-highlight)',
+                                  }
+                                : {
+                                    background:
+                                      'linear-gradient(145deg, color-mix(in srgb, var(--brand-soft) 95%, var(--card)), color-mix(in srgb, var(--card) 92%, var(--brand-soft)))',
+                                    border:
+                                      '1px solid color-mix(in srgb, var(--brand) 22%, var(--border))',
+                                    color: 'var(--ink)',
+                                    boxShadow:
+                                      '0 6px 16px -10px color-mix(in srgb, var(--brand) 26%, transparent), 0 1px 2px rgba(15, 23, 42, 0.05), inset 0 1px 0 var(--glass-highlight)',
+                                  }
+                            }
+                          >
+                            <span className="flex w-full items-center justify-between gap-1.5">
+                              <span
+                                className="flex h-5 w-5 shrink-0 items-center justify-start bg-transparent"
+                                style={{
+                                  color: 'var(--brand-text, var(--brand))',
+                                }}
+                              >
+                                <PresetIcon className="h-4 w-4" />
+                              </span>
+                              <Sparkles
+                                aria-hidden="true"
+                                className="h-3 w-3 shrink-0 transition-opacity group-hover:opacity-100"
+                                style={{
+                                  color: 'var(--brand-text, var(--brand))',
+                                  opacity: preset.accent ? 0.85 : 0.45,
+                                }}
+                              />
+                            </span>
+                            <span className="w-full tracking-tight">
+                              {preset.label}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p
+                      className="text-[11px] leading-tight [@media(max-height:580px)]:hidden"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      AI 回覆僅供參考，檢疫與過敏資訊請以現場為準
+                    </p>
+                  </motion.div>
+                ) : (
+                  <>
+                    {messages.map((m, idx) => (
+                      <div
+                        key={idx}
+                        className={`flex ${
+                          m.role === 'user' ? 'justify-end' : 'justify-start'
+                        }`}
+                      >
+                        <div
+                          className={`max-w-[86%] md:max-w-[78%] space-y-2 rounded-2xl px-4 py-3 leading-relaxed ${textMain} ${
+                            m.role === 'user'
+                              ? 'rounded-br-md text-white'
+                              : 'rounded-bl-md'
+                          }`}
+                          style={
+                            m.role === 'user'
+                              ? { background: 'var(--brand-fill, var(--brand))' }
+                              : {
+                                  background: 'var(--subtle)',
+                                  border: '1px solid var(--border)',
+                                }
+                          }
+                        >
+                          {m.images && m.images.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {m.images.map((src, i) => (
+                                <button
+                                  key={i}
+                                  type="button"
+                                  aria-label={`放大檢視附圖 ${i + 1}`}
+                                  onClick={() =>
+                                    setLightbox({ images: m.images!, index: i })
+                                  }
+                                  className="overflow-hidden rounded-xl transition hover:opacity-90 cursor-pointer"
+                                >
+                                  <img
+                                    src={src}
+                                    alt={`附圖 ${i + 1}`}
+                                    className="h-24 w-20 object-cover"
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                          {m.role === 'assistant' ? (
+                            <MarkdownMessage text={m.text} />
+                          ) : (
+                            <div className="whitespace-pre-wrap">{m.text}</div>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+
+                    {/* Error Bubble Preserving User Input + 1-Tap Retry */}
+                    {chatError && !chatBusy && (
+                      <div className="flex justify-start">
+                        <div
+                          role="alert"
+                          className="max-w-[88%] md:max-w-[78%] rounded-2xl rounded-bl-md px-3.5 py-2.5 space-y-2 text-xs"
+                          style={{
+                            background: 'var(--danger-soft)',
+                            border: '1px solid var(--danger)',
+                            color: 'var(--danger)',
+                          }}
+                        >
+                          <div className="flex items-start gap-2">
+                            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <p className="font-semibold leading-snug">
+                                {chatError.message}
+                              </p>
+                              <p
+                                className="text-[11px] leading-snug"
+                                style={{ color: 'var(--muted)' }}
+                              >
+                                {chatError.audioDataUrl &&
+                                !chatError.text &&
+                                chatError.photos.length === 0
+                                  ? '你的語音提問已保留，可直接點重試。'
+                                  : `你的內容${
+                                      chatError.photos.length > 0
+                                        ? `與 ${chatError.photos.length} 張照片`
+                                        : ''
+                                    }已保留在輸入框中，可直接重試或修改。`}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label="關閉錯誤提示"
+                              onClick={() => setChatError(null)}
+                              className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition hover:opacity-75 cursor-pointer before:content-[''] before:absolute before:-inset-2"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleSendChat(undefined, undefined, {
+                                  text: chatError.text,
+                                  photos: chatError.photos,
+                                  intent: chatError.intent,
+                                  audioDataUrl: chatError.audioDataUrl,
+                                })
+                              }
+                              className="relative inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition active:scale-95 motion-reduce:transition-none cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                              style={{
+                                background: 'var(--card)',
+                                color: 'var(--ink)',
+                                border: '1px solid var(--border)',
+                              }}
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              <span>重試</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {(chatBusy || parsingReceipt) && (
+                      <motion.div
+                        initial={
+                          reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6 }
+                        }
+                        animate={
+                          reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }
+                        }
+                        transition={{
+                          duration: reducedMotion ? 0.01 : 0.18,
+                          ease: APPLE_EASE,
+                        }}
+                        className="flex items-center justify-start overflow-visible"
+                      >
+                        <AiThinkingIndicator
+                          align="left"
+                          steps={getThinkingSteps(
+                            parsingReceipt,
+                            activeRequestMeta.intent,
+                            activeRequestMeta.hasPhotos,
+                            activeRequestMeta.hasVoice
+                          )}
+                        />
+                      </motion.div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {/* Bottom Composer Overlay: Progressive blur + fade from above 靈感 down to 100% hidden at bottom of 對話框 */}
+              <div
+                className={`pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-col gap-1.5 ${
+                  !isFreshChat && aiAvailable ? 'pt-9' : 'pt-2'
+                }`}
+              >
+                <div
+                  aria-hidden="true"
+                  data-active={!isFreshChat && aiAvailable ? 'true' : 'false'}
+                  className="chat-composer-fade-blur"
+                />
+                {!isFreshChat && aiAvailable && (
+                  <div
+                    ref={inspirationRef}
+                    className="relative z-10 flex items-center"
+                  >
+                    <button
+                      type="button"
+                      data-keep-composer-focus="true"
+                      aria-expanded={inspirationOpen}
+                      disabled={chatBusy || parsingReceipt}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setInspirationOpen((v) => !v)}
+                      className="pointer-events-auto relative inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition active:scale-95 motion-reduce:transition-none disabled:opacity-45 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
                       style={
-                        m.role === 'user'
-                          ? { background: 'var(--brand)' }
+                        inspirationOpen
+                          ? {
+                              background: 'var(--brand-soft)',
+                              color: 'var(--brand-text, var(--brand))',
+                              border:
+                                '1px solid var(--brand-text, var(--brand))',
+                            }
                           : {
                               background: 'var(--subtle)',
+                              color: 'var(--muted)',
                               border: '1px solid var(--border)',
                             }
                       }
                     >
-                      {m.images && m.images.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {m.images.map((src, i) => (
-                            <button
-                              key={i}
-                              type="button"
-                              onClick={() =>
-                                setLightbox({ images: m.images!, index: i })
-                              }
-                              className="overflow-hidden rounded-xl transition hover:opacity-90"
-                            >
-                              <img
-                                src={src}
-                                alt={`附圖 ${i + 1}`}
-                                className="h-24 w-20 object-cover"
-                              />
-                            </button>
-                          ))}
-                        </div>
+                      <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                      <span>靈感</span>
+                    </button>
+
+                    <AnimatePresence>
+                      {inspirationOpen && (
+                        <motion.div
+                          initial={{ opacity: 0, y: 6, scale: 0.96 }}
+                          animate={{ opacity: 1, y: 0, scale: 1 }}
+                          exit={{ opacity: 0, y: 6, scale: 0.96 }}
+                          transition={
+                            reducedMotion ? { duration: 0.01 } : APPLE_SPRING
+                          }
+                          className="apple-popover pointer-events-auto absolute bottom-full left-0 mb-2 z-30 w-full max-w-md origin-bottom-left rounded-2xl p-2.5"
+                        >
+                          <div className="flex flex-wrap gap-1.5 text-xs">
+                            {(hasPhotos ? photoPrompts : generalPrompts).map(
+                              (preset) => (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  data-keep-composer-focus="true"
+                                  disabled={chatBusy || parsingReceipt}
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={() => fillPromptIntoComposer(preset)}
+                                  className="relative h-8 rounded-full px-3 transition hover:opacity-90 disabled:opacity-45 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                                  style={
+                                    preset.accent
+                                      ? {
+                                          background: 'var(--brand-soft)',
+                                          border:
+                                            '1px solid var(--brand-text, var(--brand))',
+                                          color:
+                                            'var(--brand-text, var(--brand))',
+                                          fontWeight: 600,
+                                        }
+                                      : {
+                                          background: 'var(--card)',
+                                          border: '1px solid var(--border)',
+                                          color: 'var(--ink)',
+                                          fontWeight: 500,
+                                        }
+                                  }
+                                >
+                                  {preset.label}
+                                </button>
+                              )
+                            )}
+                          </div>
+                        </motion.div>
                       )}
-                      {m.role === 'assistant' ? (
-                        <MarkdownMessage text={m.text} />
-                      ) : (
-                        <div className="whitespace-pre-wrap">{m.text}</div>
-                      )}
-                    </div>
-                  </div>
-                ))}
-                {(chatBusy || parsingReceipt) && (
-                  <div className="flex justify-start">
-                    <div className="max-w-[85%]">
-                      <AiThinkingIndicator
-                        steps={
-                          parsingReceipt
-                            ? [
-                                '正在加密上傳收據照片',
-                                'AI 正在辨識收據品項與金額',
-                                '核對付款人與分攤對象',
-                              ]
-                            : [
-                                'AI 正在思考整理中',
-                                '為大家彙整最實用的重點',
-                                '馬上就好，請稍候',
-                              ]
-                        }
-                      />
-                    </div>
+                    </AnimatePresence>
                   </div>
                 )}
-              </>
-            )}
-          </div>
 
-          {/* Bottom Composer Area: Prompt Chips (Only After Chat Starts) + Unified Photo/Text Composer */}
-          <div className="shrink-0 pt-3 space-y-2">
-            {/* Concise Prompt Chips Parked Above Composer ONLY once conversation has started */}
-            {!isFreshChat && (
-              <div className="flex gap-2 overflow-x-auto md:flex-wrap pb-0.5 text-xs">
-                {(hasPhotos ? photoPrompts : generalPrompts).map((preset) => (
+                {/* Persistent Hidden Camera & Gallery Inputs for + Attachment Menu */}
+                <input
+                  ref={chatCameraInputRef}
+                  type="file"
+                  accept="image/*"
+                  {...(isMobile
+                    ? { capture: 'environment' as const }
+                    : { multiple: true })}
+                  onChange={handleAttachPhotos}
+                  className="hidden"
+                />
+                <input
+                  ref={chatGalleryInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  onChange={handleAttachPhotos}
+                  className="hidden"
+                />
+
+                {/* iOS Messages-Style Composer: 36px + Button + 42px Capsule Input Pill */}
+                <div
+                  ref={attachMenuRef}
+                  className="pointer-events-auto relative z-10 flex items-end gap-2"
+                >
+                  <AnimatePresence>
+                    {attachMenuOpen && (
+                      <motion.div
+                        initial={{ opacity: 0, y: 8, scale: 0.95 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={{ opacity: 0, y: 6, scale: 0.95 }}
+                        transition={
+                          reducedMotion ? { duration: 0.01 } : APPLE_SPRING
+                        }
+                        className="apple-popover absolute bottom-full left-0 mb-2.5 z-30 w-52 origin-bottom-left overflow-hidden rounded-2xl p-1.5"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAttachMenuOpen(false);
+                            chatCameraInputRef.current?.click();
+                          }}
+                          className="flex min-h-[42px] w-full items-center gap-2.5 rounded-xl px-3 text-left text-xs font-semibold transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                          style={{ color: 'var(--ink)' }}
+                        >
+                          <Camera
+                            className="h-4 w-4 shrink-0"
+                            style={{ color: 'var(--brand-text, var(--brand))' }}
+                          />
+                          <span>打開相機拍照</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAttachMenuOpen(false);
+                            chatGalleryInputRef.current?.click();
+                          }}
+                          className="flex min-h-[42px] w-full items-center gap-2.5 rounded-xl px-3 text-left text-xs font-semibold transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                          style={{ color: 'var(--ink)' }}
+                        >
+                          <Images
+                            className="h-4 w-4 shrink-0"
+                            style={{ color: 'var(--brand-text, var(--brand))' }}
+                          />
+                          <span>從相簿選擇照片</span>
+                        </button>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+
+                  {/* Floating Apple-Style Voice Recording Overlay Pill */}
+                  <AnimatePresence>
+                    {chatRecording && (
+                      <motion.div
+                        initial={{ opacity: 0, y: 10, scale: 0.96 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={{ opacity: 0, y: 8, scale: 0.96 }}
+                        transition={
+                          reducedMotion ? { duration: 0.01 } : APPLE_SPRING
+                        }
+                        className="apple-popover absolute inset-x-0 bottom-full mb-2 z-30 flex flex-wrap items-center justify-between gap-2 rounded-2xl px-3.5 py-2"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="relative flex h-2.5 w-2.5 shrink-0">
+                            <span
+                              className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-60"
+                              style={{
+                                background: 'var(--brand-fill, var(--brand))',
+                              }}
+                            />
+                            <span
+                              className="relative inline-flex h-2.5 w-2.5 rounded-full"
+                              style={{
+                                background: 'var(--brand-fill, var(--brand))',
+                              }}
+                            />
+                          </span>
+                          <div
+                            className="flex items-center gap-[3px] h-4 shrink-0"
+                            aria-hidden="true"
+                          >
+                            {[0, 140, 260, 180, 90].map((delay, i) => (
+                              <span
+                                key={i}
+                                className="voice-wave-bar h-3.5"
+                                style={{
+                                  background: 'var(--brand-fill, var(--brand))',
+                                  animationDelay: `${delay}ms`,
+                                }}
+                              />
+                            ))}
+                          </div>
+                          <span
+                            className="truncate text-xs font-semibold"
+                            style={{ color: 'var(--ink)' }}
+                          >
+                            正在聆聽…
+                          </span>
+                          <span
+                            className="text-xs font-semibold tabular-nums shrink-0"
+                            style={{ color: 'var(--muted)' }}
+                          >
+                            0:{String(chatRecordSeconds).padStart(2, '0')}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <motion.button
+                            type="button"
+                            whileTap={reducedMotion ? undefined : TAP_SPRING}
+                            onClick={cancelChatVoiceRecord}
+                            aria-label="取消錄音"
+                            className="relative h-8 rounded-full px-3 text-xs font-semibold transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                            style={{
+                              background: 'var(--subtle)',
+                              color: 'var(--muted)',
+                            }}
+                          >
+                            取消
+                          </motion.button>
+                          <motion.button
+                            type="button"
+                            whileTap={reducedMotion ? undefined : TAP_SPRING}
+                            onClick={() => void handleToggleChatVoiceRecord()}
+                            aria-label="停止錄音並送出"
+                            className="btn-soft-brand relative inline-flex h-8 items-center gap-1 rounded-full px-3.5 text-xs font-semibold transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" strokeWidth={2.5} />
+                            <span>送出</span>
+                          </motion.button>
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+
+                  {/* Standalone Circular 36px + Button (44px hit target) */}
                   <button
-                    key={preset.id}
                     type="button"
-                    disabled={chatBusy || parsingReceipt}
-                    onClick={() => fillPromptIntoComposer(preset)}
-                    className="shrink-0 rounded-full px-3.5 py-1.5 transition hover:opacity-90"
+                    disabled={
+                      !aiAvailable ||
+                      chatBusy ||
+                      parsingReceipt ||
+                      chatRecording ||
+                      attachedPhotos.length >= 4
+                    }
+                    onClick={() => setAttachMenuOpen((v) => !v)}
+                    title={
+                      !aiAvailable
+                        ? '請先至個人設定綁定 AI 金鑰'
+                        : attachedPhotos.length >= 4
+                          ? '已達 4 張照片上限'
+                          : '附加照片或拍照'
+                    }
+                    aria-label="附加照片或拍照"
+                    aria-expanded={attachMenuOpen}
+                    className="relative mb-[3px] flex h-9 w-9 shrink-0 items-center justify-center rounded-full shadow-sm transition active:scale-95 motion-reduce:transition-none disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed before:content-[''] before:absolute before:-inset-1"
                     style={
-                      preset.accent
+                      attachMenuOpen
                         ? {
                             background: 'var(--brand-soft)',
                             border: '1px solid var(--brand)',
-                            color: 'var(--brand)',
-                            fontWeight: 600,
+                            color: 'var(--brand-text)',
                           }
                         : {
                             background: 'var(--subtle)',
                             border: '1px solid var(--border)',
-                            fontWeight: 500,
+                            color: 'var(--ink)',
                           }
                     }
                   >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {/* Persistent Hidden Camera & Gallery Inputs for + Attachment Menu */}
-            <input
-              ref={chatCameraInputRef}
-              type="file"
-              accept="image/*"
-              {...(isMobile
-                ? { capture: 'environment' as const }
-                : { multiple: true })}
-              onChange={handleAttachPhotos}
-              className="hidden"
-            />
-            <input
-              ref={chatGalleryInputRef}
-              type="file"
-              accept="image/*"
-              multiple
-              onChange={handleAttachPhotos}
-              className="hidden"
-            />
-
-            {/* iOS-Style Composer: Standalone Circular + Button on Left + Independent Capsule Pill */}
-            <div ref={attachMenuRef} className="relative flex items-end gap-2">
-              {attachMenuOpen && (
-                <div
-                  className="absolute bottom-full left-0 mb-2.5 z-30 w-48 overflow-hidden rounded-2xl p-1.5 shadow-xl backdrop-blur-md"
-                  style={{
-                    background: 'var(--card)',
-                    border: '1px solid var(--border)',
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAttachMenuOpen(false);
-                      chatCameraInputRef.current?.click();
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-semibold transition hover:opacity-80"
-                    style={{ color: 'var(--ink)' }}
-                  >
-                    <Camera
-                      className="h-4 w-4 shrink-0"
-                      style={{ color: 'var(--brand)' }}
+                    <Plus
+                      className={`h-[18px] w-[18px] transition-transform duration-200 ${
+                        attachMenuOpen ? 'rotate-45' : ''
+                      }`}
+                      strokeWidth={2.2}
                     />
-                    <span>打開相機拍照</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAttachMenuOpen(false);
-                      chatGalleryInputRef.current?.click();
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-semibold transition hover:opacity-80"
-                    style={{ color: 'var(--ink)' }}
-                  >
-                    <Images
-                      className="h-4 w-4 shrink-0"
-                      style={{ color: 'var(--brand)' }}
-                    />
-                    <span>從相簿選擇照片</span>
-                  </button>
-                </div>
-              )}
 
-              {/* Standalone Persistent Circular + Button (Never Crowded by Long Text!) */}
-              <button
-                type="button"
-                disabled={
-                  chatBusy ||
-                  parsingReceipt ||
-                  chatRecording ||
-                  attachedPhotos.length >= 4
-                }
-                onClick={() => setAttachMenuOpen((v) => !v)}
-                title={
-                  attachedPhotos.length >= 4
-                    ? '已達 4 張照片上限'
-                    : '附加照片或拍照'
-                }
-                aria-label="附加照片或拍照"
-                className="mb-0.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-full shadow-sm transition active:scale-95 disabled:opacity-40"
-                style={{
-                  background: attachMenuOpen ? 'var(--brand-soft)' : 'var(--subtle)',
-                  border: '1px solid var(--border)',
-                  color: attachMenuOpen ? 'var(--brand)' : 'var(--ink)',
-                }}
-              >
-                <Plus
-                  className={`h-5 w-5 transition-transform duration-200 ${
-                    attachMenuOpen ? 'rotate-45' : ''
-                  }`}
-                  strokeWidth={2.2}
-                />
-              </button>
-
-              {/* Independent Capsule Input Pill */}
-              <div
-                className="min-w-0 flex-1 rounded-[26px] shadow-sm overflow-hidden transition"
-                style={{
-                  background: 'var(--subtle)',
-                  border: '1px solid var(--border)',
-                }}
-              >
-                {hasPhotos && (
+                  {/* Independent Capsule Input Pill (iOS Messages proportions) */}
                   <div
-                    className="flex items-center justify-between gap-2 border-b px-3 py-2.5"
-                    style={{ borderColor: 'var(--border)' }}
-                  >
-                    <div className="flex items-center gap-2 overflow-x-auto">
-                      {attachedPhotos.map((p, idx) => (
-                        <div
-                          key={idx}
-                          className="relative shrink-0 overflow-hidden rounded-xl"
-                          style={{ border: '1px solid var(--border)' }}
-                        >
-                          <img
-                            src={p.dataUrl}
-                            alt={`已選照片 ${idx + 1}`}
-                            onClick={() =>
-                              setLightbox({
-                                images: attachedPhotos.map((x) => x.dataUrl),
-                                index: idx,
-                              })
-                            }
-                            className="h-14 w-12 cursor-pointer object-cover"
-                          />
-                          <button
-                            type="button"
-                            aria-label="移除照片"
-                            onClick={() =>
-                              setAttachedPhotos((prev) =>
-                                prev.filter((_, i) => i !== idx)
-                              )
-                            }
-                            className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/70 text-white"
-                          >
-                            <X className="h-2.5 w-2.5" />
-                          </button>
-                        </div>
-                      ))}
-                      <span
-                        className="shrink-0 text-[11px] tabular-nums"
-                        style={{ color: 'var(--muted)' }}
-                      >
-                        {attachedPhotos.length} / 4 張
-                      </span>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={chatBusy || parsingReceipt}
-                      onClick={handleParseAttachedReceipt}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-1.5 text-xs font-semibold"
-                      style={{
-                        background: 'var(--pos-soft)',
-                        color: 'var(--pos-text)',
-                      }}
-                    >
-                      <Receipt className="h-3.5 w-3.5" />
-                      轉成記帳
-                    </button>
-                  </div>
-                )}
-
-                <div className="flex items-end gap-1.5 py-2 pl-4 pr-2">
-                  <textarea
-                    ref={composerRef}
-                    rows={1}
-                    value={chatInput}
-                    disabled={chatRecording}
-                    onFocus={() => onInputFocusChange?.(true)}
-                    onBlur={() => onInputFocusChange?.(false)}
-                    onChange={(e) => {
-                      setChatInput(e.target.value);
-                      if (attachMenuOpen) setAttachMenuOpen(false);
-                    }}
-                    onKeyDown={(e) => {
-                      if (
-                        e.key === 'Enter' &&
-                        !e.shiftKey &&
-                        !e.nativeEvent.isComposing
-                      ) {
-                        e.preventDefault();
-                        void handleSendChat();
-                      }
-                    }}
-                    placeholder={
-                      chatRecording
-                        ? '正在聽你說話，再按一次停止即可送出…'
-                        : hasPhotos
-                          ? '直接送出翻譯菜單或介紹商品，或補充問題…'
-                          : '輸入想問的內容…'
-                    }
-                    className={`min-w-0 flex-1 resize-none overflow-y-auto bg-transparent py-1.5 leading-relaxed focus:outline-none ${textMain}`}
-                  />
-
-                  {/* Right Side: Frameless Mic (Disappears When Typing -> Blue Send Button) */}
-                  <div className="flex shrink-0 items-center gap-1 pb-0.5">
-                    {chatRecording ? (
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleChatVoiceRecord()}
-                        aria-label="停止錄音並送出"
-                        className="inline-flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-white transition"
-                        style={{ background: 'var(--danger)' }}
-                      >
-                        <Square className="h-3 w-3 fill-current" />
-                        <span className="tabular-nums">
-                          0:{String(chatRecordSeconds).padStart(2, '0')}
-                        </span>
-                      </button>
-                    ) : chatInput.trim().length > 0 ? (
-                      <button
-                        type="button"
-                        disabled={chatBusy || parsingReceipt}
-                        onClick={() => handleSendChat()}
-                        aria-label="送出訊息"
-                        className="flex h-9 w-9 items-center justify-center rounded-full text-white transition active:scale-95 disabled:opacity-45"
-                        style={{ background: 'var(--brand)' }}
-                      >
-                        <ArrowUp className="h-5 w-5" strokeWidth={2.5} />
-                      </button>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          disabled={chatBusy || parsingReceipt}
-                          onClick={() => void handleToggleChatVoiceRecord()}
-                          title="語音提問"
-                          aria-label="語音提問"
-                          className="flex h-9 w-9 items-center justify-center rounded-full transition hover:opacity-70 disabled:opacity-40"
-                          style={{ color: 'var(--muted)' }}
-                        >
-                          <Mic className="h-5 w-5" strokeWidth={2} />
-                        </button>
-                        {hasPhotos && (
-                          <button
-                            type="button"
-                            disabled={chatBusy || parsingReceipt}
-                            onClick={() => handleSendChat()}
-                            aria-label="送出照片"
-                            className="flex h-9 w-9 items-center justify-center rounded-full text-white transition active:scale-95 disabled:opacity-45"
-                            style={{ background: 'var(--brand)' }}
-                          >
-                            <ArrowUp className="h-5 w-5" strokeWidth={2.5} />
-                          </button>
-                        )}
-                      </>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Mode 2: Refined Unified Bilingual Card & Quick Staff Cards */}
-      {subMode === 'translate' && (
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 xl:gap-7 lg:items-start">
-          {/* Unified Seamless Bilingual Card */}
-          <section
-            className="rounded-3xl overflow-hidden lg:col-span-5 xl:col-span-4 lg:sticky lg:top-7"
-            style={{
-              background: 'var(--card)',
-              border: '1px solid var(--border)',
-            }}
-          >
-            <div className="p-4 space-y-2.5">
-              <div
-                className="flex items-center justify-between text-xs"
-                style={{ color: 'var(--muted)' }}
-              >
-                <span className="inline-flex items-center gap-1.5 font-semibold">
-                  <Languages
-                    className="h-4 w-4"
-                    style={{ color: 'var(--brand)' }}
-                  />
-                  中文 ⇄ {langLabel}
-                </span>
-                <span>自動偵測</span>
-              </div>
-
-              <textarea
-                rows={2}
-                value={sourceText}
-                onChange={(e) => setSourceText(e.target.value)}
-                placeholder={`輸入想說的中文或${langLabel}…`}
-                className={`w-full resize-none bg-transparent focus:outline-none ${textMain}`}
-              />
-
-              <div className="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  disabled={transBusy}
-                  onClick={() => void handleToggleVoiceRecord()}
-                  className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold transition disabled:opacity-45"
-                  style={
-                    recording
-                      ? {
-                          background: 'var(--danger)',
-                          color: '#ffffff',
-                        }
-                      : {
-                          background: 'var(--subtle)',
-                          color: 'var(--ink)',
-                        }
-                  }
-                >
-                  {recording ? (
-                    <>
-                      <Square className="h-3.5 w-3.5 fill-current" />
-                      <span>
-                        錄音中 0:{String(recordSeconds).padStart(2, '0')} · 停止翻譯
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <Mic className="h-3.5 w-3.5" style={{ color: 'var(--brand)' }} />
-                      <span>語音翻譯</span>
-                    </>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  disabled={transBusy || recording || !sourceText.trim()}
-                  onClick={handleTranslate}
-                  className="inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-white disabled:opacity-45"
-                  style={{ background: 'var(--brand)' }}
-                >
-                  {transBusy ? (
-                    <AiThinkingIndicator
-                      compact
-                      steps={['AI 翻譯中…', '潤飾禮貌用語…']}
-                    />
-                  ) : (
-                    <>
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>翻成{langLabel}</span>
-                    </>
-                  )}
-                </button>
-              </div>
-              {transBusy && (
-                <AiThinkingIndicator
-                  steps={[
-                    `AI 正在翻譯並整理${langLabel}發音…`,
-                    '確認自然禮貌語氣中…',
-                  ]}
-                />
-              )}
-            </div>
-
-            {transResult && (
-              <div
-                className="rounded-b-3xl border-t p-4 space-y-2.5"
-                style={{
-                  borderColor: 'var(--border)',
-                  background: 'var(--subtle)',
-                }}
-              >
-                <p className="text-xl font-bold leading-snug">
-                  {transResult.translatedText}
-                </p>
-                {(transResult.pronunciation || transResult.politenessNote) && (
-                  <p
-                    className="text-xs leading-relaxed"
-                    style={{ color: 'var(--muted)' }}
-                  >
-                    {[transResult.pronunciation, transResult.politenessNote]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </p>
-                )}
-                <div className="flex items-center gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const code = resolveSpeechLang(
-                        transResult.detectedSourceLang,
-                        lang
-                      );
-                      if (!speakText(transResult.translatedText, code)) {
-                        onNotify('此瀏覽器暫不支援語音朗讀');
-                      }
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                    style={{
-                      background: 'var(--card)',
-                      border: '1px solid var(--border)',
-                      color: 'var(--ink)',
-                    }}
-                  >
-                    <Volume2
-                      className="h-3.5 w-3.5"
-                      style={{ color: 'var(--brand)' }}
-                    />
-                    朗讀
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setStaffCard({
-                        target: transResult.translatedText,
-                        zh: sourceText.trim(),
-                        speechLang: resolveSpeechLang(
-                          transResult.detectedSourceLang,
-                          lang
-                        ),
-                      })
-                    }
-                    aria-label="放大給店員看"
-                    className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold text-white"
-                    style={{ background: 'var(--brand)' }}
-                  >
-                    <Maximize2 className="h-3.5 w-3.5" />
-                    放大給店員看
-                  </button>
-                </div>
-              </div>
-            )}
-          </section>
-
-          {/* Phrase Cards: Clean Chinese Intent Title + Subtle JP/KR Preview */}
-          <section className="space-y-2.5 lg:col-span-7 xl:col-span-8">
-            <div className="flex items-center justify-between">
-              <h3
-                className="text-xs font-semibold"
-                style={{ color: 'var(--muted)' }}
-              >
-                {langLabel}快捷字卡 · 點擊全螢幕展示
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowAddPhrase((v) => !v)}
-                className="inline-flex items-center gap-1 text-xs font-semibold"
-                style={{ color: 'var(--brand)' }}
-              >
-                <Plus className="h-3.5 w-3.5" />
-                自訂
-              </button>
-            </div>
-
-            {showAddPhrase && (
-              <div
-                className="rounded-2xl p-4 space-y-3"
-                style={{
-                  background: 'var(--card)',
-                  border: '1px solid var(--border)',
-                }}
-              >
-                <div className="space-y-1.5">
-                  <p className="text-xs font-semibold" style={{ color: 'var(--muted)' }}>
-                    輸入想對店員說的話 · AI 會自動產生標題與禮貌{langLabel}
-                  </p>
-                  <textarea
-                    rows={2}
-                    value={newZh}
-                    onChange={(e) => setNewZh(e.target.value)}
-                    placeholder="例如：請問這道菜有含牛肉嗎，長輩不吃牛"
-                    className="w-full resize-none rounded-xl px-3.5 py-2.5 text-sm focus:outline-none"
-                    style={{ background: 'var(--subtle)' }}
-                  />
-                </div>
-
-                <button
-                  type="button"
-                  disabled={translatingPhrase || !newZh.trim()}
-                  onClick={handleAiTranslateCustomPhrase}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-semibold text-white disabled:opacity-45"
-                  style={{ background: 'var(--brand)' }}
-                >
-                  {translatingPhrase ? (
-                    <AiThinkingIndicator
-                      compact
-                      steps={[
-                        `AI 正在產生標題與禮貌${langLabel}…`,
-                        '潤飾店員敬語中…',
-                      ]}
-                    />
-                  ) : (
-                    <>
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>AI 自動產生標題與禮貌{langLabel}</span>
-                    </>
-                  )}
-                </button>
-
-                {(newTitle || newTarget) && (
-                  <div
-                    className="rounded-xl p-3 space-y-2"
+                    className="min-w-0 flex-1 rounded-[22px] shadow-sm overflow-hidden transition"
                     style={{
                       background: 'var(--subtle)',
                       border: '1px solid var(--border)',
                     }}
                   >
-                    <input
-                      type="text"
-                      value={newTitle}
-                      onChange={(e) => setNewTitle(e.target.value)}
-                      placeholder="自動產生的字卡標題 · 可微調"
-                      className="w-full rounded-lg px-2.5 py-1.5 text-sm font-bold focus:outline-none"
-                      style={{ background: 'var(--card)' }}
-                    />
-                    <textarea
-                      rows={2}
-                      value={newTarget}
-                      onChange={(e) => setNewTarget(e.target.value)}
-                      placeholder={`自動產生的禮貌${langLabel} · 可微調`}
-                      className="w-full resize-none rounded-lg px-2.5 py-1.5 text-sm focus:outline-none"
-                      style={{ background: 'var(--card)' }}
-                    />
-                    {newPhraseNote && (
-                      <p className="text-xs" style={{ color: 'var(--muted)' }}>
-                        {newPhraseNote}
-                      </p>
-                    )}
-                  </div>
-                )}
+                    <AnimatePresence initial={false}>
+                      {hasPhotos && (
+                        <motion.div
+                          key="attached-photos-strip"
+                          initial={{ height: 0, opacity: 0 }}
+                          animate={{ height: 'auto', opacity: 1 }}
+                          exit={{ height: 0, opacity: 0 }}
+                          transition={{
+                            duration: reducedMotion ? 0.01 : 0.18,
+                            ease: APPLE_EASE,
+                          }}
+                          className="overflow-hidden"
+                        >
+                          <div
+                            className="flex items-center justify-between gap-2 border-b px-3 py-2"
+                            style={{ borderColor: 'var(--border)' }}
+                          >
+                            <div className="flex items-center gap-2 overflow-x-auto py-0.5">
+                              {attachedPhotos.map((p, idx) => (
+                                <div
+                                  key={idx}
+                                  className="relative shrink-0 overflow-hidden rounded-xl"
+                                  style={{ border: '1px solid var(--border)' }}
+                                >
+                                  <button
+                                    type="button"
+                                    aria-label={`放大檢視照片 ${idx + 1}`}
+                                    onClick={() =>
+                                      setLightbox({
+                                        images: attachedPhotos.map(
+                                          (x) => x.dataUrl
+                                        ),
+                                        index: idx,
+                                      })
+                                    }
+                                    className="block cursor-pointer"
+                                  >
+                                    <img
+                                      src={p.dataUrl}
+                                      alt={`已選照片 ${idx + 1}`}
+                                      className="h-14 w-12 object-cover"
+                                    />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`移除第 ${idx + 1} 張照片`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setAttachedPhotos((prev) =>
+                                        prev.filter((_, i) => i !== idx)
+                                      );
+                                    }}
+                                    className="before:content-[''] before:absolute before:-inset-2 absolute right-0.5 top-0.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/75 text-white cursor-pointer"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              ))}
+                              <span
+                                className="shrink-0 text-[11px] tabular-nums"
+                                style={{ color: 'var(--muted)' }}
+                              >
+                                {attachedPhotos.length} / 4 張
+                              </span>
+                            </div>
 
-                <div className="flex justify-end gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowAddPhrase(false);
-                      setNewTitle('');
-                      setNewZh('');
-                      setNewTarget('');
-                      setNewPhraseNote('');
-                    }}
-                    className="px-3 py-1.5 text-xs"
-                    style={{ color: 'var(--muted)' }}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    disabled={
-                      savingPhrase || !newTitle.trim() || !newTarget.trim()
-                    }
-                    onClick={handleSaveCustomPhrase}
-                    className="rounded-xl px-4 py-2 text-xs font-semibold text-white disabled:opacity-45"
-                    style={{ background: 'var(--brand)' }}
-                  >
-                    {savingPhrase ? '儲存中…' : '加入字卡'}
-                  </button>
+                            <button
+                              type="button"
+                              disabled={
+                                chatBusy || parsingReceipt || !aiAvailable
+                              }
+                              onClick={() => void handleParseAttachedReceipt()}
+                              className="btn-soft-pos relative inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-3 text-xs font-semibold transition disabled:opacity-45 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                            >
+                              <Receipt className="h-3.5 w-3.5" />
+                              <span>轉成記帳</span>
+                            </button>
+                          </div>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+
+                    <div
+                      className="flex min-h-[42px] items-end gap-1.5 py-1 pl-3.5 pr-1.5 cursor-text"
+                      onClick={(e) => {
+                        if (
+                          e.target instanceof Element &&
+                          e.target.closest('button, textarea')
+                        ) {
+                          return;
+                        }
+                        focusComposerAtEnd();
+                      }}
+                    >
+                      <textarea
+                        ref={composerRef}
+                        rows={1}
+                        aria-label="輸入想問 AI 旅遊助手的內容"
+                        value={chatInput}
+                        disabled={chatRecording || !aiAvailable}
+                        onFocus={() => onInputFocusChange?.(true)}
+                        onBlur={() => onInputFocusChange?.(false)}
+                        onChange={(e) => {
+                          setChatInput(e.target.value);
+                          if (attachMenuOpen) setAttachMenuOpen(false);
+                        }}
+                        onKeyDown={(e) => {
+                          if (
+                            e.key === 'Enter' &&
+                            !e.shiftKey &&
+                            !e.nativeEvent.isComposing
+                          ) {
+                            e.preventDefault();
+                            void handleSendChat();
+                          }
+                        }}
+                        placeholder={
+                          !aiAvailable
+                            ? '請先點右上角頭像至「個人設定」綁定 AI 金鑰或向親友借用…'
+                            : chatRecording
+                              ? '語音錄製中…'
+                              : hasPhotos
+                                ? '直接送出翻譯菜單或介紹商品，或補充問題…'
+                                : '輸入想問的內容…'
+                        }
+                        className={`min-w-0 flex-1 resize-none overflow-y-auto bg-transparent py-1.5 leading-snug placeholder:text-[var(--muted)] focus:outline-none disabled:opacity-50 ${
+                          elderFont ? 'text-[19.5px]' : 'text-base md:text-sm'
+                        }`}
+                      />
+
+                      {/* Right Side: Crisp 32px Stop / Mic / Send Buttons (44px hit targets) */}
+                      <div className="flex shrink-0 items-center gap-1 pb-[1px]">
+                        {chatBusy ? (
+                          <motion.button
+                            type="button"
+                            whileTap={reducedMotion ? undefined : TAP_SPRING}
+                            onClick={handleStopGeneration}
+                            aria-label="停止生成"
+                            title="停止生成"
+                            className="relative flex h-8 w-8 items-center justify-center rounded-full transition cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                            style={{
+                              background: 'var(--danger-soft)',
+                              color: 'var(--danger)',
+                            }}
+                          >
+                            <Square className="h-3 w-3 rounded-[2px] fill-current" />
+                          </motion.button>
+                        ) : chatRecording ? (
+                          <motion.button
+                            type="button"
+                            whileTap={reducedMotion ? undefined : TAP_SPRING}
+                            onClick={() => void handleToggleChatVoiceRecord()}
+                            aria-label="停止錄音並送出"
+                            title="停止錄音並送出"
+                            className="relative flex h-8 w-8 items-center justify-center rounded-full transition cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                            style={{
+                              background: 'var(--danger-soft)',
+                              color: 'var(--danger)',
+                            }}
+                          >
+                            <Square className="h-3 w-3 rounded-[2px] fill-current" />
+                          </motion.button>
+                        ) : chatInput.trim().length > 0 ? (
+                          <button
+                            type="button"
+                            disabled={parsingReceipt || !aiAvailable}
+                            onClick={() => void handleSendChat()}
+                            aria-label="送出訊息"
+                            className="btn-soft-brand relative flex h-8 w-8 items-center justify-center rounded-full transition active:scale-95 motion-reduce:transition-none disabled:opacity-45 cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                          >
+                            <ArrowUp className="h-4 w-4" strokeWidth={2.5} />
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={
+                                parsingReceipt ||
+                                !aiAvailable ||
+                                !audioSupported
+                              }
+                              onClick={() => void handleToggleChatVoiceRecord()}
+                              title={
+                                audioSupported
+                                  ? '語音提問'
+                                  : '目前 AI 供應商不支援語音輸入'
+                              }
+                              aria-label="語音提問"
+                              className="relative flex h-8 w-8 items-center justify-center rounded-full transition hover:opacity-75 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed before:content-[''] before:absolute before:-inset-1.5"
+                              style={{ color: 'var(--muted)' }}
+                            >
+                              <Mic className="h-[18px] w-[18px]" strokeWidth={2} />
+                            </button>
+                            {hasPhotos && (
+                              <button
+                                type="button"
+                                disabled={parsingReceipt || !aiAvailable}
+                                onClick={() => void handleSendChat()}
+                                aria-label="送出照片"
+                                className="btn-soft-brand relative flex h-8 w-8 items-center justify-center rounded-full transition active:scale-95 motion-reduce:transition-none disabled:opacity-45 cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                              >
+                                <ArrowUp className="h-4 w-4" strokeWidth={2.5} />
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
-            )}
+              </div>
 
-            <div className="grid grid-cols-2 gap-3 xl:grid-cols-3">
-              {visiblePhrases.customs.map((p) => (
+              {/* Mobile & Tablet Bottom Menu Bar Clearance Spacer (sits outside & below Stage Box so chat text NEVER extends below 對話框) */}
+              {compactNav && (
                 <div
-                  key={p.id}
-                  className="rounded-2xl p-4 space-y-2"
-                  style={{
-                    background: 'var(--card)',
-                    border: '1px solid var(--brand)',
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setStaffCard({
-                        target: p.targetText,
-                        zh: p.zhText,
-                        speechLang: lang === 'ko' ? 'ko-KR' : 'ja-JP',
-                      })
-                    }
-                    className="w-full text-left space-y-1.5"
-                  >
-                    <p className={`${textMain} font-bold`}>{p.title}</p>
-                    <p
-                      className="line-clamp-2 text-xs leading-relaxed"
-                      style={{ color: 'var(--muted)' }}
-                    >
-                      {p.targetText}
-                    </p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteCustomPhrase(p.id)}
-                    className="inline-flex items-center gap-1 text-xs"
-                    style={{ color: 'var(--danger)' }}
-                  >
-                    <Trash2 className="h-3 w-3" />
-                    移除
-                  </button>
-                </div>
-              ))}
+                  aria-hidden="true"
+                  className={`shrink-0 ${
+                    keyboardOpen ? 'h-2' : 'safe-composer-pad'
+                  }`}
+                />
+              )}
+            </motion.div>
+          )}
 
-              {visiblePhrases.builtins.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() =>
-                    setStaffCard({
-                      target: p.targetText,
-                      zh: p.zhText,
-                      speechLang: lang === 'ko' ? 'ko-KR' : 'ja-JP',
-                    })
-                  }
-                  className="rounded-2xl p-4 text-left space-y-1.5 transition"
+          {/* Mode 2: Refined Unified Bilingual Card & Quick Staff Cards */}
+          {subMode === 'translate' && (
+            <motion.div
+              key="ai-translate"
+              initial={reducedMotion ? { opacity: 0 } : { opacity: 0, x: 8 }}
+              animate={reducedMotion ? { opacity: 1 } : { opacity: 1, x: 0 }}
+              exit={reducedMotion ? { opacity: 0 } : { opacity: 0, x: 8 }}
+              transition={{
+                duration: reducedMotion ? 0.01 : 0.16,
+                ease: APPLE_EASE,
+              }}
+              className={`flex-1 min-h-0 overflow-y-auto overscroll-contain ${
+                compactNav
+                  ? '-mx-4 sm:-mx-6 md:-mx-8 px-4 sm:px-6 md:px-8 safe-main-pad'
+                  : 'pb-2'
+              }`}
+            >
+              <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12 xl:gap-6 lg:items-start">
+                {/* Unified Seamless Bilingual Card */}
+                <section
+                  className="rounded-3xl overflow-visible lg:col-span-5 xl:col-span-4 lg:sticky lg:top-0"
                   style={{
                     background: 'var(--card)',
                     border: '1px solid var(--border)',
                   }}
                 >
-                  <p className={`${textMain} font-bold`}>{p.title}</p>
-                  <p
-                    className="line-clamp-2 text-xs leading-relaxed"
-                    style={{ color: 'var(--muted)' }}
-                  >
-                    {p.targetText}
-                  </p>
-                </button>
-              ))}
-            </div>
-          </section>
-        </div>
-      )}
+                  <div className="relative z-10 p-3.5 space-y-2.5">
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-2 text-xs"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-semibold">
+                        <Languages
+                          className="h-4 w-4"
+                          style={{ color: 'var(--brand-text, var(--brand))' }}
+                        />
+                        <span>中文 ⇄ {langLabel}</span>
+                      </span>
+                      <AiProviderBadge aiStatus={trip.aiStatus} />
+                    </div>
 
-      {/* Full-Screen Staff Card Modal (Follows Light/Dark Theme) */}
-      {staffCard && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-5"
-          onClick={() => setStaffCard(null)}
-        >
-          <div
-            className="w-full max-w-md rounded-3xl p-7 text-center shadow-2xl space-y-5"
-            style={{
-              background: 'var(--card)',
-              color: 'var(--ink)',
-              border: '1px solid var(--border)',
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div
-              className="flex items-center justify-between text-xs"
-              style={{ color: 'var(--muted)' }}
-            >
-              <span>請直接將螢幕轉給店員看</span>
-              <button
-                type="button"
-                onClick={() => setStaffCard(null)}
-                className="rounded-full p-1"
-                style={{ background: 'var(--subtle)', color: 'var(--muted)' }}
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="text-3xl font-bold leading-snug">
-              {staffCard.target}
-            </p>
-            <div className="flex justify-center">
-              <button
-                type="button"
-                onClick={() => {
-                  if (!speakText(staffCard.target, staffCard.speechLang)) {
-                    onNotify('此瀏覽器暫不支援語音朗讀');
-                  }
+                    {!aiAvailable && (
+                      <ServicePausedCard
+                        kind="ai_unavailable"
+                        compact
+                        actionLabel={
+                          onGoToAiSettings ? '前往設定 AI' : undefined
+                        }
+                        onAction={onGoToAiSettings}
+                      />
+                    )}
+
+                    <div
+                      className="relative flex items-start gap-1 rounded-2xl p-3"
+                      style={{
+                        background: 'var(--subtle)',
+                        border: '1px solid var(--border)',
+                      }}
+                    >
+                      <textarea
+                        rows={2}
+                        aria-label={`輸入要雙向翻譯的中文或${langLabel}`}
+                        value={sourceText}
+                        disabled={!aiAvailable || recording}
+                        onChange={(e) => setSourceText(e.target.value)}
+                        placeholder={`輸入想說的中文或${langLabel}…`}
+                        className={`min-w-0 flex-1 resize-none bg-transparent placeholder:text-[var(--muted)] focus:outline-none disabled:opacity-50 ${
+                          elderFont ? 'text-[19.5px]' : 'text-base md:text-sm'
+                        }`}
+                      />
+                      {sourceText.length > 0 && !recording && (
+                        <button
+                          type="button"
+                          aria-label="清除輸入內容"
+                          onClick={() => {
+                            setSourceText('');
+                            setTransResult(null);
+                          }}
+                          className="relative -mr-1 -mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition hover:opacity-75 cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                          style={{ color: 'var(--muted)' }}
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      )}
+                    </div>
+
+                    <AnimatePresence mode="popLayout" initial={false}>
+                      {recording ? (
+                        <motion.div
+                          key="trans-rec"
+                          initial={{ opacity: 0, y: 4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -4 }}
+                          transition={{
+                            duration: reducedMotion ? 0.01 : 0.16,
+                            ease: APPLE_EASE,
+                          }}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-2xl px-3 py-1.5"
+                          style={{
+                            background: 'var(--subtle)',
+                            border: '1px solid var(--border)',
+                          }}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="relative flex h-2.5 w-2.5 shrink-0">
+                              <span
+                                className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-60"
+                                style={{
+                                  background: 'var(--brand-fill, var(--brand))',
+                                }}
+                              />
+                              <span
+                                className="relative inline-flex h-2.5 w-2.5 rounded-full"
+                                style={{
+                                  background: 'var(--brand-fill, var(--brand))',
+                                }}
+                              />
+                            </span>
+                            <span
+                              className="text-xs font-semibold tabular-nums"
+                              style={{ color: 'var(--ink)' }}
+                            >
+                              錄音中 0:{String(recordSeconds).padStart(2, '0')}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={cancelTranslateVoiceRecord}
+                              className="relative h-8 rounded-full px-3 text-xs font-semibold transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                              style={{
+                                background: 'var(--card)',
+                                color: 'var(--muted)',
+                                border: '1px solid var(--border)',
+                              }}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleVoiceRecord()}
+                              className="relative inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition active:scale-95 motion-reduce:transition-none cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                              style={{
+                                background: 'var(--danger-soft)',
+                                color: 'var(--danger)',
+                              }}
+                            >
+                              <Square className="h-3 w-3 rounded-[2px] fill-current" />
+                              <span>停止並翻譯</span>
+                            </button>
+                          </div>
+                        </motion.div>
+                      ) : (
+                        <motion.div
+                          key="trans-idle"
+                          initial={{ opacity: 0, y: 4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -4 }}
+                          transition={{
+                            duration: reducedMotion ? 0.01 : 0.16,
+                            ease: APPLE_EASE,
+                          }}
+                          className="flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <button
+                            type="button"
+                            disabled={
+                              transBusy || !aiAvailable || !audioSupported
+                            }
+                            title={
+                              audioSupported
+                                ? '語音翻譯'
+                                : '目前 AI 供應商不支援語音輸入'
+                            }
+                            onClick={() => void handleToggleVoiceRecord()}
+                            className="relative inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed before:content-[''] before:absolute before:-inset-y-1 before:-inset-x-0.5"
+                            style={{
+                              background: 'var(--subtle)',
+                              color: 'var(--ink)',
+                              border: '1px solid var(--border)',
+                            }}
+                          >
+                            <Mic
+                              className="h-4 w-4"
+                              style={{
+                                color: 'var(--brand-text, var(--brand))',
+                              }}
+                            />
+                            <span>語音翻譯</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={
+                              transBusy || !sourceText.trim() || !aiAvailable
+                            }
+                            onClick={() => void handleTranslate()}
+                            className="btn-soft-brand relative inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold transition active:scale-95 motion-reduce:transition-none disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed before:content-[''] before:absolute before:-inset-y-1 before:-inset-x-0.5"
+                          >
+                            {transBusy ? (
+                              <span>翻譯中…</span>
+                            ) : (
+                              <>
+                                <Sparkles className="h-4 w-4" />
+                                <span>立即翻譯</span>
+                              </>
+                            )}
+                          </button>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+
+                    {transBusy && (
+                      <motion.div
+                        initial={
+                          reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }
+                        }
+                        animate={
+                          reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }
+                        }
+                        transition={{
+                          duration: reducedMotion ? 0.01 : 0.16,
+                          ease: APPLE_EASE,
+                        }}
+                        className="overflow-hidden"
+                      >
+                        <AiThinkingIndicator
+                          align="left"
+                          steps={[
+                            `AI 雙向翻譯與整理${langLabel}發音`,
+                            '確認自然禮貌語氣中',
+                          ]}
+                        />
+                      </motion.div>
+                    )}
+                  </div>
+
+                  <AnimatePresence initial={false}>
+                    {transResult && (
+                      <motion.div
+                        key="trans-result"
+                        initial={{ height: 0, opacity: 0 }}
+                        animate={{ height: 'auto', opacity: 1 }}
+                        exit={{ height: 0, opacity: 0 }}
+                        transition={{
+                          duration: reducedMotion ? 0.01 : 0.18,
+                          ease: APPLE_EASE,
+                        }}
+                        className="rounded-b-3xl overflow-hidden"
+                      >
+                        <div
+                          className="rounded-b-3xl border-t p-3.5 space-y-2.5"
+                          style={{
+                            borderColor: 'var(--border)',
+                            background: 'var(--subtle)',
+                          }}
+                        >
+                          <p className="text-xl font-bold leading-snug">
+                            {transResult.translatedText}
+                          </p>
+                          {(transResult.pronunciation ||
+                            transResult.politenessNote) && (
+                            <p
+                              className="text-xs leading-relaxed"
+                              style={{ color: 'var(--muted)' }}
+                            >
+                              {[
+                                transResult.pronunciation,
+                                transResult.politenessNote,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </p>
+                          )}
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const code = resolveSpeechLangForTarget(
+                                  transResult.detectedSourceLang,
+                                  lang
+                                );
+                                if (
+                                  !speakCardText(
+                                    transResult.translatedText,
+                                    code
+                                  )
+                                ) {
+                                  onNotify('此瀏覽器暫不支援語音朗讀');
+                                }
+                              }}
+                              className="relative inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1 before:-inset-x-0.5"
+                              style={{
+                                background: 'var(--card)',
+                                border: '1px solid var(--border)',
+                                color: 'var(--ink)',
+                              }}
+                            >
+                              <Volume2
+                                className="h-4 w-4"
+                                style={{
+                                  color: 'var(--brand-text, var(--brand))',
+                                }}
+                              />
+                              <span>朗讀</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setStaffCard({
+                                  target: transResult.translatedText,
+                                  zh: sourceText.trim(),
+                                  speechLang: resolveSpeechLangForTarget(
+                                    transResult.detectedSourceLang,
+                                    lang
+                                  ),
+                                })
+                              }
+                              aria-label="放大給店員看"
+                              className="btn-soft-brand relative inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1 before:-inset-x-0.5"
+                            >
+                              <Maximize2 className="h-3.5 w-3.5" />
+                              <span>放大給店員看</span>
+                            </button>
+                          </div>
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </section>
+
+                {/* Phrase Cards: Clean Chinese Intent Title + Subtle JP/KR Preview */}
+                <section className="lg:col-span-7 xl:col-span-8">
+                  <div className="mb-2.5 flex items-center justify-between gap-2">
+                    <h3
+                      className="text-xs font-semibold"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      {langLabel}快捷字卡 · 點擊全螢幕展示
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setShowAddPhrase((v) => !v)}
+                      className="relative inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs font-semibold transition cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1"
+                      style={{ color: 'var(--brand-text, var(--brand))' }}
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>自訂</span>
+                    </button>
+                  </div>
+
+                  <AnimatePresence initial={false}>
+                    {showAddPhrase && (
+                      <motion.div
+                        key="add-phrase-drawer"
+                        initial={{ height: 0, opacity: 0 }}
+                        animate={{ height: 'auto', opacity: 1 }}
+                        exit={{ height: 0, opacity: 0 }}
+                        transition={{
+                          duration: reducedMotion ? 0.01 : 0.18,
+                          ease: APPLE_EASE,
+                        }}
+                        className="overflow-hidden"
+                      >
+                        <div className="pb-3">
+                          <div
+                            className="rounded-2xl p-3.5 space-y-2.5"
+                            style={{
+                              background: 'var(--card)',
+                              border: '1px solid var(--border)',
+                            }}
+                          >
+                            <div className="space-y-1.5">
+                              <p
+                                className="text-xs font-semibold"
+                                style={{ color: 'var(--muted)' }}
+                              >
+                                輸入想對店員說的話 · AI 會自動產生標題與禮貌
+                                {langLabel}
+                              </p>
+                              <textarea
+                                rows={2}
+                                aria-label="想對店員說的中文內容"
+                                value={newZh}
+                                onChange={(e) => setNewZh(e.target.value)}
+                                placeholder="例如：請問這道菜有含牛肉嗎，長輩不吃牛"
+                                className="w-full resize-none rounded-xl px-3 py-2 text-sm placeholder:text-[var(--muted)] focus:outline-none"
+                                style={{ background: 'var(--subtle)' }}
+                              />
+                            </div>
+
+                            <button
+                              type="button"
+                              disabled={
+                                translatingPhrase ||
+                                !newZh.trim() ||
+                                !aiAvailable
+                              }
+                              onClick={() =>
+                                void handleAiTranslateCustomPhrase()
+                              }
+                              className="btn-soft-brand relative inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed before:content-[''] before:absolute before:-inset-y-1 before:inset-x-0"
+                            >
+                              {translatingPhrase ? (
+                                <span>產生中…</span>
+                              ) : !aiAvailable ? (
+                                <span>需綁定個人 AI 金鑰才能自動翻譯</span>
+                              ) : (
+                                <>
+                                  <Sparkles className="h-3.5 w-3.5" />
+                                  <span>
+                                    AI 自動產生標題與禮貌{langLabel}
+                                  </span>
+                                </>
+                              )}
+                            </button>
+
+                            {(newTitle || newTarget || !aiAvailable) && (
+                              <div
+                                className="rounded-xl p-2.5 space-y-2"
+                                style={{
+                                  background: 'var(--subtle)',
+                                  border: '1px solid var(--border)',
+                                }}
+                              >
+                                {!aiAvailable && (
+                                  <p
+                                    className="text-[11px]"
+                                    style={{ color: 'var(--muted)' }}
+                                  >
+                                    未綁定個人 AI
+                                    金鑰，可直接在下方手動填寫標題與{langLabel}
+                                  </p>
+                                )}
+                                <input
+                                  type="text"
+                                  aria-label="字卡標題"
+                                  value={newTitle}
+                                  onChange={(e) => setNewTitle(e.target.value)}
+                                  placeholder="自動產生的字卡標題 · 可微調"
+                                  className="min-h-[38px] w-full rounded-lg px-3 py-1.5 text-sm font-bold placeholder:text-[var(--muted)] focus:outline-none"
+                                  style={{ background: 'var(--card)' }}
+                                />
+                                <textarea
+                                  rows={2}
+                                  aria-label={`禮貌${langLabel}譯文`}
+                                  value={newTarget}
+                                  onChange={(e) => setNewTarget(e.target.value)}
+                                  placeholder={`自動產生的禮貌${langLabel} · 可微調`}
+                                  className="w-full resize-none rounded-lg px-3 py-2 text-sm placeholder:text-[var(--muted)] focus:outline-none"
+                                  style={{ background: 'var(--card)' }}
+                                />
+                                {newPhraseNote && (
+                                  <p
+                                    className="text-xs"
+                                    style={{ color: 'var(--muted)' }}
+                                  >
+                                    {newPhraseNote}
+                                  </p>
+                                )}
+                              </div>
+                            )}
+
+                            <div className="flex justify-end gap-2 pt-0.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowAddPhrase(false);
+                                  setNewTitle('');
+                                  setNewZh('');
+                                  setNewTarget('');
+                                  setNewPhraseNote('');
+                                }}
+                                className="relative h-9 rounded-xl px-3.5 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1 before:-inset-x-0.5"
+                                style={{ color: 'var(--muted)' }}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                disabled={
+                                  savingPhrase ||
+                                  !newTitle.trim() ||
+                                  !newTarget.trim()
+                                }
+                                onClick={() => void handleSaveCustomPhrase()}
+                                className="btn-soft-brand relative h-9 rounded-xl px-4 text-xs font-semibold transition disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed before:content-[''] before:absolute before:-inset-y-1 before:-inset-x-0.5"
+                              >
+                                {savingPhrase ? '儲存中…' : '加入字卡'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+
+                  <motion.div
+                    key={`phrases-${activeLang}`}
+                    initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }}
+                    animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+                    transition={{
+                      duration: reducedMotion ? 0.01 : 0.16,
+                      ease: APPLE_EASE,
+                    }}
+                    className="grid grid-cols-2 gap-2.5 xl:grid-cols-3"
+                  >
+                    {visiblePhrases.customs.map((p) => (
+                      <div
+                        key={p.id}
+                        className="flex flex-col justify-between rounded-2xl p-3 space-y-1.5"
+                        style={{
+                          background: 'var(--card)',
+                          border: '1px solid var(--brand-text, var(--brand))',
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setStaffCard({
+                              target: p.targetText,
+                              zh: p.zhText,
+                              speechLang: targetLangToSpeechCode(p.lang),
+                            })
+                          }
+                          className="w-full text-left space-y-1 cursor-pointer"
+                        >
+                          <p className={`${textMain} font-bold`}>{p.title}</p>
+                          <p
+                            className="line-clamp-2 text-xs leading-relaxed"
+                            style={{ color: 'var(--muted)' }}
+                          >
+                            {p.targetText}
+                          </p>
+                        </button>
+                        <div className="flex justify-end pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setPendingDeletePhrase(p)}
+                            className="relative inline-flex h-7 items-center gap-1 rounded-xl px-2 text-xs font-semibold transition hover:opacity-80 cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1"
+                            style={{ color: 'var(--danger)' }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>移除</span>
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+
+                    {visiblePhrases.builtins.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() =>
+                          setStaffCard({
+                            target: p.targetText,
+                            zh: p.zhText,
+                            speechLang: targetLangToSpeechCode(p.lang),
+                            dynamicPartySize: p.dynamicPartySize,
+                            lang: p.lang,
+                          })
+                        }
+                        className="rounded-2xl p-3 text-left space-y-1 transition active:scale-[0.98] motion-reduce:transition-none cursor-pointer"
+                        style={{
+                          background: 'var(--card)',
+                          border: '1px solid var(--border)',
+                        }}
+                      >
+                        <p className={`${textMain} font-bold`}>{p.title}</p>
+                        <p
+                          className="line-clamp-2 text-xs leading-relaxed"
+                          style={{ color: 'var(--muted)' }}
+                        >
+                          {p.targetText}
+                        </p>
+                      </button>
+                    ))}
+                  </motion.div>
+                </section>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+
+      {/* Full-Screen Accessible Staff Big Card Modal (Portaled outside mobile shell) */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {staffCard && (
+              <motion.div
+                key="staff-big-card"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{
+                  duration: reducedMotion ? 0.01 : 0.18,
+                  ease: APPLE_EASE,
                 }}
-                className="inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold text-white"
-                style={{ background: 'var(--brand)' }}
+                className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 px-5 pt-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))] overscroll-contain"
+                onClick={() => setStaffCard(null)}
               >
-                <Volume2 className="h-4 w-4" />
-                朗讀給店員聽
-              </button>
-            </div>
-            {staffCard.zh && (
-              <p
-                className="border-t pt-3 text-sm"
-                style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-label="店員大字卡"
+              initial={
+                reducedMotion
+                  ? { opacity: 0 }
+                  : { opacity: 0, scale: 0.96, y: 10 }
+              }
+              animate={
+                reducedMotion
+                  ? { opacity: 1 }
+                  : { opacity: 1, scale: 1, y: 0 }
+              }
+              exit={
+                reducedMotion
+                  ? { opacity: 0 }
+                  : { opacity: 0, scale: 0.96, y: 8 }
+              }
+              transition={{
+                duration: reducedMotion ? 0.01 : 0.2,
+                ease: APPLE_EASE,
+              }}
+              className="w-full max-w-md max-h-[88dvh] overflow-y-auto rounded-[28px] p-5 text-center shadow-2xl space-y-4"
+              style={{
+                background: 'var(--sheet-surface, var(--card))',
+                color: 'var(--ink)',
+                border: '1px solid var(--border)',
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div
+                className="flex items-center justify-between gap-2 text-xs"
+                style={{ color: 'var(--muted)' }}
               >
-                {staffCard.zh}
+                <span>請直接將螢幕轉給店員看</span>
+                <button
+                  type="button"
+                  aria-label="關閉大字卡"
+                  onClick={() => setStaffCard(null)}
+                  className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:scale-95 motion-reduce:transition-none cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                  style={{ background: 'var(--subtle)', color: 'var(--ink)' }}
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {staffCard.dynamicPartySize && (
+                <div
+                  className="inline-flex items-center gap-3 rounded-full p-1"
+                  style={{
+                    background: 'var(--subtle)',
+                    border: '1px solid var(--border)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    disabled={partySize <= 1}
+                    aria-label="減少人數"
+                    onClick={() => adjustStaffPartySize(-1)}
+                    className="relative flex h-9 w-9 items-center justify-center rounded-full transition active:scale-95 motion-reduce:transition-none disabled:opacity-40 cursor-pointer before:content-[''] before:absolute before:-inset-1"
+                    style={{ background: 'var(--card)', color: 'var(--ink)' }}
+                  >
+                    <Minus className="h-4 w-4" />
+                  </button>
+                  <span className="min-w-[5.5rem] text-sm font-bold tabular-nums">
+                    {partySize} 位大人
+                  </span>
+                  <button
+                    type="button"
+                    disabled={partySize >= 30}
+                    aria-label="增加人數"
+                    onClick={() => adjustStaffPartySize(1)}
+                    className="relative flex h-9 w-9 items-center justify-center rounded-full transition active:scale-95 motion-reduce:transition-none disabled:opacity-40 cursor-pointer before:content-[''] before:absolute before:-inset-1"
+                    style={{ background: 'var(--card)', color: 'var(--ink)' }}
+                  >
+                    <Plus className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
+
+              <p className="text-3xl font-bold leading-snug break-words">
+                {staffCard.target}
               </p>
+
+              <div className="flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!speakCardText(staffCard.target, staffCard.speechLang)) {
+                      onNotify('此瀏覽器暫不支援語音朗讀');
+                    }
+                  }}
+                  className="btn-soft-brand inline-flex min-h-[44px] items-center gap-2 rounded-full px-5 text-sm font-semibold transition active:scale-95 motion-reduce:transition-none cursor-pointer"
+                >
+                  <Volume2 className="h-4 w-4" />
+                  <span>朗讀給店員聽</span>
+                </button>
+              </div>
+
+              {staffCard.zh && (
+                <p
+                  className="border-t pt-3 text-sm leading-relaxed"
+                  style={{
+                    borderColor: 'var(--border)',
+                    color: 'var(--muted)',
+                  }}
+                >
+                  {staffCard.zh}
+                </p>
+              )}
+            </motion.div>
+          </motion.div>
             )}
-          </div>
-        </div>
-      )}
+          </AnimatePresence>,
+          document.body
+        )}
+
+      {/* Custom Phrase Delete Confirmation Dialog */}
+      <ConfirmDialog
+        open={pendingDeletePhrase !== null}
+        title={`移除「${pendingDeletePhrase?.title ?? ''}」字卡？`}
+        description="移除後此自訂字卡將無法復原，需重新建立。"
+        confirmLabel="確認移除"
+        confirmTone="danger"
+        cancelLabel="取消"
+        busy={deletingPhrase}
+        onConfirm={() => void confirmDeleteCustomPhrase()}
+        onCancel={() => {
+          if (!deletingPhrase) setPendingDeletePhrase(null);
+        }}
+      />
+
       {/* Swipeable Photo Lightbox */}
       {lightbox && (
         <PhotoLightbox

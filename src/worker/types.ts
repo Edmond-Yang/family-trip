@@ -10,6 +10,11 @@ export interface Env {
   ASSETS?: Fetcher;
   DB: D1Database;
   RECEIPTS_BUCKET?: R2Bucket;
+  CF_VERSION_METADATA?: {
+    id?: string;
+    tag?: string;
+    timestamp?: string;
+  };
   RP_NAME: string;
   RP_ID?: string;
   RP_ORIGIN?: string;
@@ -18,6 +23,11 @@ export interface Env {
   GEMINI_API_KEY?: string;
   SESSION_SECRET?: string;
   DATA_ENCRYPTION_KEY?: string;
+  MAINTENANCE_MODE?: string;
+  ACCESS_GATE_KEY?: string;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
+  VAPID_SUBJECT?: string;
 }
 
 export interface AuthUser {
@@ -31,6 +41,7 @@ export interface AuthSession {
   id: string;
   userId: string;
   deviceLabel: string;
+  credentialId?: string | null;
   rotatedAt: string;
   stepUpVerifiedAt: string | null;
   expiresAt: string;
@@ -92,8 +103,21 @@ export interface WebAuthnAdapter {
 }
 
 export type AiThinkingLevel = 'off' | 'low' | 'medium' | 'high';
+export type AiProvider = 'gemini' | 'openai' | 'anthropic';
+
+export interface AiToolDeclaration {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export type AiToolHandler = (
+  name: string,
+  args: Record<string, unknown>
+) => Record<string, unknown> | Promise<Record<string, unknown>>;
 
 export interface GeminiGenerateParams {
+  provider?: AiProvider;
   model: string;
   apiKey: string;
   systemInstruction: string;
@@ -103,6 +127,9 @@ export interface GeminiGenerateParams {
   >;
   expectJson?: boolean;
   thinkingLevel?: AiThinkingLevel;
+  tools?: AiToolDeclaration[];
+  onToolCall?: AiToolHandler;
+  maxToolRounds?: number;
 }
 
 export interface GeminiGenerateResult {
@@ -122,4 +149,5 @@ export interface AppDeps {
   webauthn: WebAuthnAdapter;
   gemini: GeminiClient;
   fx?: FxClient;
+  enableOneTimeDeviceLabelRefresh?: boolean;
 }

@@ -1,12 +1,41 @@
 import { Fragment, type ReactNode } from 'react';
 
-interface Props {
+export interface MarkdownMessageProps {
   text: string;
+}
+
+type CellAlign = 'left' | 'center' | 'right';
+
+const TABLE_SEP_PATTERN =
+  /^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/;
+
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim();
+  const stripped = trimmed.replace(/^\|/, '').replace(/\|$/, '');
+  return stripped.split('|').map((cell) => cell.trim());
+}
+
+function parseTableAlignments(sepLine: string): CellAlign[] {
+  return splitTableRow(sepLine).map((cell) => {
+    const left = cell.startsWith(':');
+    const right = cell.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    return 'left';
+  });
+}
+
+function isTableStart(lines: string[], idx: number): boolean {
+  const header = (lines[idx] ?? '').trim();
+  const sep = (lines[idx + 1] ?? '').trim();
+  if (!header || !sep || !header.includes('|')) return false;
+  return TABLE_SEP_PATTERN.test(sep);
 }
 
 /**
  * Lightweight, zero-dependency, XSS-safe Markdown renderer (pure JSX, no dangerouslySetInnerHTML).
- * Renders headings, bullet/numbered lists, bold, italic, inline code, code blocks, quotes, and https links.
+ * Renders semantic headings, tables, bullet/numbered lists, bold, italic, inline code,
+ * code blocks, quotes, horizontal rules, and https links.
  */
 function renderInline(line: string, keyPrefix: string): ReactNode[] {
   const tokens: ReactNode[] = [];
@@ -54,8 +83,8 @@ function renderInline(line: string, keyPrefix: string): ReactNode[] {
           href={match[3]}
           target="_blank"
           rel="noopener noreferrer"
-          className="underline font-medium"
-          style={{ color: 'var(--brand)' }}
+          className="underline underline-offset-2 font-medium"
+          style={{ color: 'var(--brand-text, var(--brand))' }}
         >
           {match[2]}
         </a>
@@ -72,7 +101,7 @@ function renderInline(line: string, keyPrefix: string): ReactNode[] {
   return tokens;
 }
 
-export function MarkdownMessage({ text }: Props) {
+export function MarkdownMessage({ text }: MarkdownMessageProps) {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
 
@@ -111,6 +140,79 @@ export function MarkdownMessage({ text }: Props) {
       continue;
     }
 
+    // Markdown table (| col | col |)
+    if (isTableStart(lines, i)) {
+      const headerCells = splitTableRow(lines[i] ?? '');
+      const aligns = parseTableAlignments(lines[i + 1] ?? '');
+      const colCount = Math.max(headerCells.length, aligns.length);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length) {
+        const cur = (lines[i] ?? '').trim();
+        if (!cur || !cur.includes('|') || cur.startsWith('```')) {
+          break;
+        }
+        bodyRows.push(splitTableRow(cur));
+        i += 1;
+      }
+      const key = blockKey++;
+      blocks.push(
+        <div
+          key={`b-${key}`}
+          className="my-1.5 overflow-x-auto rounded-xl border"
+          style={{ borderColor: 'var(--border)', background: 'var(--card)' }}
+        >
+          <table className="w-full border-collapse text-[0.92em]">
+            <thead>
+              <tr style={{ background: 'var(--subtle)' }}>
+                {Array.from({ length: colCount }, (_, ci) => {
+                  const cell = headerCells[ci] ?? '';
+                  const align = aligns[ci] ?? 'left';
+                  return (
+                    <th
+                      key={ci}
+                      className="border-b px-2.5 py-2 font-semibold whitespace-nowrap"
+                      style={{
+                        borderColor: 'var(--border)',
+                        color: 'var(--ink)',
+                        textAlign: align,
+                      }}
+                    >
+                      {renderInline(cell, `th-${key}-${ci}`)}
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+            <tbody>
+              {bodyRows.map((row, ri) => (
+                <tr key={ri}>
+                  {Array.from({ length: colCount }, (_, ci) => {
+                    const cell = row[ci] ?? '';
+                    const align = aligns[ci] ?? 'left';
+                    return (
+                      <td
+                        key={ci}
+                        className="border-t px-2.5 py-1.5 leading-snug"
+                        style={{
+                          borderColor: 'var(--border)',
+                          color: 'var(--ink)',
+                          textAlign: align,
+                        }}
+                      >
+                        {renderInline(cell, `td-${key}-${ri}-${ci}`)}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
+
     // Horizontal rule
     if (/^([-*_])\1{2,}$/.test(trimmed)) {
       blocks.push(
@@ -124,22 +226,31 @@ export function MarkdownMessage({ text }: Props) {
       continue;
     }
 
-    // Headings (#, ##, ###)
+    // Semantic Headings (#, ## -> h3; ###, #### -> h4)
     const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
     if (headingMatch) {
       const level = headingMatch[1]!.length;
       const content = headingMatch[2]!;
-      const cls =
-        level === 1
-          ? 'text-base font-bold pt-1'
-          : level === 2
-            ? 'text-[0.98em] font-bold pt-1'
-            : 'text-[0.94em] font-semibold pt-0.5';
-      blocks.push(
-        <p key={`b-${blockKey++}`} className={cls}>
-          {renderInline(content, `h-${blockKey}`)}
-        </p>
-      );
+      const key = blockKey++;
+      if (level <= 2) {
+        blocks.push(
+          <h3
+            key={`b-${key}`}
+            className="pt-1.5 text-[1.08em] font-bold leading-snug tracking-tight"
+          >
+            {renderInline(content, `h-${key}`)}
+          </h3>
+        );
+      } else {
+        blocks.push(
+          <h4
+            key={`b-${key}`}
+            className="pt-1 text-[1.02em] font-semibold leading-snug"
+          >
+            {renderInline(content, `h-${key}`)}
+          </h4>
+        );
+      }
       i += 1;
       continue;
     }
@@ -151,14 +262,18 @@ export function MarkdownMessage({ text }: Props) {
         quoteLines.push((lines[i] ?? '').trim().replace(/^>\s?/, ''));
         i += 1;
       }
+      const key = blockKey++;
       blocks.push(
         <blockquote
-          key={`b-${blockKey++}`}
+          key={`b-${key}`}
           className="border-l-2 pl-3 py-0.5 text-[0.95em] space-y-1"
-          style={{ borderColor: 'var(--brand)', color: 'var(--muted)' }}
+          style={{
+            borderColor: 'var(--brand-text, var(--brand))',
+            color: 'var(--muted)',
+          }}
         >
           {quoteLines.map((ql, qi) => (
-            <p key={qi}>{renderInline(ql, `q-${blockKey}-${qi}`)}</p>
+            <p key={qi}>{renderInline(ql, `q-${key}-${qi}`)}</p>
           ))}
         </blockquote>
       );
@@ -172,14 +287,12 @@ export function MarkdownMessage({ text }: Props) {
         items.push((lines[i] ?? '').trim().replace(/^[-*•]\s+/, ''));
         i += 1;
       }
+      const key = blockKey++;
       blocks.push(
-        <ul
-          key={`b-${blockKey++}`}
-          className="list-disc pl-5 space-y-1"
-        >
+        <ul key={`b-${key}`} className="list-disc pl-5 space-y-1">
           {items.map((item, idx) => (
             <li key={idx} className="leading-relaxed">
-              {renderInline(item, `ul-${blockKey}-${idx}`)}
+              {renderInline(item, `ul-${key}-${idx}`)}
             </li>
           ))}
         </ul>
@@ -194,14 +307,12 @@ export function MarkdownMessage({ text }: Props) {
         items.push((lines[i] ?? '').trim().replace(/^\d+\.\s+/, ''));
         i += 1;
       }
+      const key = blockKey++;
       blocks.push(
-        <ol
-          key={`b-${blockKey++}`}
-          className="list-decimal pl-5 space-y-1"
-        >
+        <ol key={`b-${key}`} className="list-decimal pl-5 space-y-1">
           {items.map((item, idx) => (
             <li key={idx} className="leading-relaxed">
-              {renderInline(item, `ol-${blockKey}-${idx}`)}
+              {renderInline(item, `ol-${key}-${idx}`)}
             </li>
           ))}
         </ol>
@@ -220,7 +331,8 @@ export function MarkdownMessage({ text }: Props) {
         /^#{1,4}\s+/.test(cur) ||
         /^[-*•]\s+/.test(cur) ||
         /^\d+\.\s+/.test(cur) ||
-        /^([-*_])\1{2,}$/.test(cur)
+        /^([-*_])\1{2,}$/.test(cur) ||
+        isTableStart(lines, i)
       ) {
         break;
       }
@@ -228,12 +340,13 @@ export function MarkdownMessage({ text }: Props) {
       i += 1;
     }
 
+    const key = blockKey++;
     blocks.push(
-      <p key={`b-${blockKey++}`} className="leading-relaxed">
+      <p key={`b-${key}`} className="leading-relaxed">
         {paraLines.map((pl, pi) => (
           <Fragment key={pi}>
             {pi > 0 && <br />}
-            {renderInline(pl, `p-${blockKey}-${pi}`)}
+            {renderInline(pl, `p-${key}-${pi}`)}
           </Fragment>
         ))}
       </p>

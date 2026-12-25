@@ -1,0 +1,297 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{invariant}{Invariant}
+\newtheorem{remark}{Remark}
+
+\title{\textbf{Kairos Travel Ledger: Expense Calculation, Discount Handling, and Split-Settlement Specification}}
+\author{Mathematical Reference for \texttt{src/shared/ledger-math.ts}}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This document specifies the exact integer-arithmetic accounting pipeline used by the Kairos travel expense-splitting application. It covers payer-specific foreign exchange (FX) and card-fee resolution, per-item versus whole-order discount handling, foreign-to-base currency conversion under both estimated and credit-card statement modes, exact integer allocation via the Largest Remainder (Hamilton) Method, all four expense splitting modes, and trip-level debt settlement.
+\end{abstract}
+
+\tableofcontents
+\vspace{1em}
+
+% ============================================================================
+\section{Notation and Core Invariants}
+% ============================================================================
+
+All monetary values are stored and computed in \textbf{integer minor units} (e.g., $1\text{ JPY} = 1$, $1\text{ TWD} = 1$) to eliminate floating-point drift. Basis points ($\text{bps}$) represent $10^{-4}$ (e.g., $150\text{ bps} = 1.5\%$).
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Symbol} & \textbf{Code Field} & \textbf{Description} \\
+\midrule
+$S$ & \texttt{subtotalMinor} & Foreign subtotal ($\in \mathbb{Z}_{\ge 0}$) \\
+$T_{\text{add}}$ & \texttt{taxMinor} & Additive (tax-exclusive) foreign tax ($\in \mathbb{Z}_{\ge 0}$) \\
+$T_{\text{inc}}$ & \texttt{includedTaxMinor} & Tax already included in $S$ (informational only; never added) \\
+$P$ & \texttt{tipMinor} & Foreign tip or service charge ($\in \mathbb{Z}_{\ge 0}$) \\
+$D$ & \texttt{discountMinor} & Whole-order / cart-level foreign discount ($\in \mathbb{Z}_{\ge 0}$) \\
+$R_{\text{fx}}$ & \texttt{taxRefundMinor} & Foreign-currency tax refund ($\in \mathbb{Z}_{\ge 0}$) \\
+$R_{\text{base}}$ & \texttt{taxRefundBaseMinor} & Direct base-currency (TWD) tax refund ($\in \mathbb{Z}_{\ge 0}$) \\
+$r$ & \texttt{fxRate} & Exchange rate: $1$ foreign unit $\to r$ base units ($r > 0$) \\
+$\phi_{\text{bps}}$ & \texttt{fxFeeBps} & Overseas card fee in basis points ($\in \mathbb{Z}_{\ge 0}$) \\
+$c_{\text{bps}}$ & \texttt{cashbackBps} & Percentage card cashback in basis points ($\in \mathbb{Z}_{\ge 0}$) \\
+$c_{\text{fix}}$ & \texttt{cashbackFixedBase} & Fixed base-currency cashback ($\in \mathbb{Z}_{\ge 0}$) \\
+$\sigma_{\text{cb}}$ & \texttt{cashbackShared} & $\in \{0, 1\}$; $1$ if cashback reduces split total, $0$ if payer keeps it \\
+$B_{\text{stmt}}$ & \texttt{actualBaseBeforeFeeMinor} & Optional exact TWD principal billed on card statement \\
+$F_{\text{stmt}}$ & \texttt{actualFxFeeBaseMinor} & Optional exact TWD overseas fee on card statement \\
+$B_{\text{ovr}}$ & \texttt{overrideBaseTotalMinor} & Optional exact final TWD total override \\
+\bottomrule
+\end{tabular}
+\caption{Primary input parameters for a single expense.}
+\end{table}
+
+\begin{invariant}[Zero-Sum Ledger Conservation]
+For every settled group expense $e$, the sum of participant base shares equals the final base total exactly: $\sum_{u} b_{e,u} = B_{\text{final}}(e)$. Across the entire trip, the sum of all member net balances is strictly zero: $\sum_{u \in U} \text{Net}_u = 0$.
+\end{invariant}
+
+% ============================================================================
+\section{Payer-Specific FX, Fee, and Cashback Resolution}
+% ============================================================================
+
+Each trip has an owner-configured default exchange rate $r_{\text{trip}}$ and a lock flag $\lambda_{\text{lock}} \in \{0, 1\}$ (\texttt{lockFxRate}). Each member $p \in U$ has global personal defaults $(\phi^{\text{global}}_p, c^{\text{global}}_p)$ and optional per-trip overrides $(r^{\text{trip}}_p, \phi^{\text{trip}}_p, c^{\text{trip}}_p)$. When member $p$ is selected as the payer (\texttt{paidBy}) for a new expense, the default parameters are resolved as:
+\begin{align}
+r(p) &=
+\begin{cases}
+r_{\text{trip}}, & \text{if } \lambda_{\text{lock}} = 1 \quad (\text{Owner applies one rate to all members}), \\
+r^{\text{trip}}_p, & \text{if } \lambda_{\text{lock}} = 0 \text{ and } r^{\text{trip}}_p \text{ is set}, \\
+r_{\text{trip}}, & \text{otherwise},
+\end{cases} \\
+\phi_{\text{bps}}(p) &= \text{coalesce}\!\left(\phi^{\text{trip}}_p,\; \phi^{\text{global}}_p,\; 0\right), \\
+c_{\text{bps}}(p) &= \text{coalesce}\!\left(c^{\text{trip}}_p,\; c^{\text{global}}_p,\; 0\right).
+\end{align}
+Once saved on an expense, $(r, \phi_{\text{bps}}, c_{\text{bps}})$ are stored as immutable snapshots on that expense record unless explicitly edited later.
+
+% ============================================================================
+\section{Foreign-Currency Totals and Discount Handling}
+% ============================================================================
+
+\subsection{Per-Item Discounts vs.\ Whole-Order Discounts}
+Discounts appear in two distinct forms on receipts and must never be double-counted:
+
+\begin{enumerate}[label=\textbf{Case \arabic*:}, leftmargin=4.2em]
+    \item \textbf{Per-Item Discount (Single-Line Discount).}
+    If line item $i$ has a listed price $a^{\text{orig}}_i$ and a specific item-level discount $d_i$ (e.g., ``$20\%$ off'' or ``$-\yen 100$'' printed directly beneath item $i$), the discount is absorbed directly into that item's net line amount:
+    \begin{equation}
+        a_i = \max(0,\; a^{\text{orig}}_i - d_i), \qquad S = \sum_{i=1}^{m} a_i.
+    \end{equation}
+    This guarantees that only the participant(s) assigned to item $i$ receive discount $d_i$. It is \emph{not} added to $D$.
+
+    \item \textbf{Whole-Order Discount (Cart-Level / Coupon / Member Discount).}
+    If a discount $D \ge 0$ applies to the entire receipt (e.g., store coupon, points redemption, or cart-wide percentage off), item amounts remain at their pre-coupon values $a_i$ with $\sum_{i=1}^{m} a_i = S$, and $D$ is recorded in \texttt{discountMinor}. In \texttt{itemized} mode, $D$ is then distributed proportionally across participants according to their item subtotals (Section~\ref{sec:itemized}).
+\end{enumerate}
+
+\subsection{Gross and Net Foreign Amounts}
+Tax-inclusive amounts ($T_{\text{inc}}$) are informational only and are never added to $S$. Only additive tax $T_{\text{add}}$ and tip $P$ increase the gross total:
+\begin{align}
+G_{\text{fx}} &= S + T_{\text{add}} + P - D, \qquad \text{subject to } G_{\text{fx}} \ge 0, \\
+N_{\text{fx}} &= G_{\text{fx}} - R_{\text{fx}}, \qquad \text{subject to } N_{\text{fx}} \ge 0.
+\end{align}
+
+% ============================================================================
+\section{Base-Currency (TWD) Conversion Pipeline}
+% ============================================================================
+
+Let $\text{round}(x) = \lfloor x + 0.5 \rfloor$ for $x \ge 0$ denote JavaScript's \texttt{Math.round}.
+
+\subsection{Step 1: Base Principal Before FX Fee}
+Two modes are supported depending on whether the user entered the actual credit-card statement principal $B_{\text{stmt}}$:
+
+\begin{enumerate}[label=\textbf{(\alph*)}]
+    \item \textbf{Estimated FX Mode ($B_{\text{stmt}} = \text{null}$):}
+    \begin{equation}
+        B_0 = \text{round}\!\left(N_{\text{fx}} \cdot r\right), \qquad r_{\text{eff}} = r, \qquad R_{\text{fx}\to\text{base}} = 0.
+    \end{equation}
+    Here $R_{\text{fx}}$ has already been deducted inside $N_{\text{fx}}$ prior to multiplication by $r$.
+
+    \item \textbf{Credit-Card Statement Mode ($B_{\text{stmt}} \in \mathbb{Z}_{\ge 0}$):}
+    Because the card statement bills the gross charge $G_{\text{fx}}$ (before any separate cash/card tax refund $R_{\text{fx}}$), the implied effective FX rate and the base-currency equivalent of $R_{\text{fx}}$ are derived from $B_{\text{stmt}}$:
+    \begin{align}
+        B_0 &= B_{\text{stmt}}, \\
+        r_{\text{eff}} &=
+        \begin{cases}
+            \text{round}_4\!\left(\dfrac{B_0}{G_{\text{fx}}}\right), & \text{if } G_{\text{fx}} > 0, \\[8pt]
+            r, & \text{if } G_{\text{fx}} = 0,
+        \end{cases} \\
+        R_{\text{fx}\to\text{base}} &=
+        \begin{cases}
+            \text{round}\!\left(\dfrac{B_0 \cdot R_{\text{fx}}}{G_{\text{fx}}}\right), & \text{if } R_{\text{fx}} > 0 \text{ and } G_{\text{fx}} > 0, \\[8pt]
+            0, & \text{otherwise}.
+        \end{cases}
+    \end{align}
+\end{enumerate}
+
+\subsection{Step 2: Overseas Transaction Fee and Cashback}
+\begin{align}
+F_{\text{base}} &=
+\begin{cases}
+F_{\text{stmt}}, & \text{if } F_{\text{stmt}} \neq \text{null}, \\
+\text{round}\!\left(\dfrac{B_0 \cdot \phi_{\text{bps}}}{10000}\right), & \text{otherwise},
+\end{cases} \\[6pt]
+C_{\text{base}} &= \text{round}\!\left(\dfrac{B_0 \cdot c_{\text{bps}}}{10000}\right) + c_{\text{fix}}.
+\end{align}
+
+\subsection{Step 3: Final Base Total}
+\begin{equation}
+B_{\text{final}} =
+\begin{cases}
+B_{\text{ovr}}, & \text{if } B_{\text{ovr}} \neq \text{null}, \\[6pt]
+\max\!\Big(0,\; B_0 + F_{\text{base}} - R_{\text{fx}\to\text{base}} - R_{\text{base}} - \sigma_{\text{cb}} \cdot C_{\text{base}}\Big), & \text{otherwise}.
+\end{cases}
+\end{equation}
+When $\sigma_{\text{cb}} = 0$, the payer retains $C_{\text{base}}$ and $B_{\text{final}}$ is unaffected. When $\sigma_{\text{cb}} = 1$, $C_{\text{base}}$ is subtracted from the shared total before splitting.
+
+% ============================================================================
+\section{Exact Integer Allocation: Largest Remainder Method}
+% ============================================================================
+
+To allocate any integer total $M \in \mathbb{Z}$ (positive, zero, or negative) across entries $\{(u_k, w_k)\}_{k=1}^{n}$ with positive weights $w_k > 0$ and $W = \sum_{k=1}^{n} w_k$:
+
+\begin{enumerate}
+    \item Let $s = \operatorname{sgn}(M) \in \{-1, +1\}$ and $A = |M|$.
+    \item Compute exact quotas, floors, and fractional remainders for each active entry:
+    \begin{equation}
+        q_k = \frac{A \cdot w_k}{W}, \qquad f_k = \lfloor q_k \rfloor, \qquad \rho_k = q_k - f_k \in [0, 1).
+    \end{equation}
+    \item Compute the leftover integer units $L = A - \sum_{k=1}^{n} f_k \in \{0, 1, \dots, n-1\}$.
+    \item Sort active entries in descending order of $\rho_k$, breaking ties deterministically by ascending lexicographical order of user ID $u_k$.
+    \item Assign a bonus $\delta_k = 1$ to the top $L$ ranked entries and $\delta_k = 0$ to the rest.
+    \item Return the exact integer allocation:
+    \begin{equation}
+        \operatorname{Alloc}(M, \{(u_k, w_k)\})_{u_k} = s \cdot (f_k + \delta_k).
+    \end{equation}
+\end{enumerate}
+Entries with $w_k \le 0$ receive $0$. By construction, $\sum_{k=1}^{n} \operatorname{Alloc}(M, \{(u_k, w_k)\})_{u_k} = M$ identically.
+
+% ============================================================================
+\section{Per-Expense Splitting Modes}
+% ============================================================================
+
+Each expense computes a foreign allocation $\{f_u\}_{u \in P_e}$ over its participant set $P_e$, followed by a proportional base-currency allocation $\{b_u\}_{u \in P_e}$.
+
+\subsection{Mode 1: Equal Split (\texttt{equal})}
+Given deduplicated participants $P_e$ ($|P_e| \ge 1$):
+\begin{equation}
+f_u = \operatorname{Alloc}\!\left(N_{\text{fx}},\; \{(v, 1) : v \in P_e\}\right)_u.
+\end{equation}
+
+\subsection{Mode 2: Weighted Shares (\texttt{shares})}
+Given positive share weights $w_u > 0$ for $u \in P_e$:
+\begin{equation}
+f_u = \operatorname{Alloc}\!\left(N_{\text{fx}},\; \{(v, w_v) : v \in P_e\}\right)_u.
+\end{equation}
+
+\subsection{Mode 3: Exact Foreign Amounts (\texttt{exact})}
+Given user-specified non-negative integers $\{x_u\}_{u \in P_e}$ satisfying the validation invariant $\sum_{u \in P_e} x_u = N_{\text{fx}}$:
+\begin{equation}
+f_u = x_u.
+\end{equation}
+
+\subsection{Mode 4: Itemized Split (\texttt{itemized})}
+\label{sec:itemized}
+Given line items $\{i = 1, \dots, m\}$, each with net amount $a_i \in \mathbb{Z}_{\ge 0}$ (already net of any per-item discount) and non-empty participant set $P_i$, subject to $\sum_{i=1}^{m} a_i = S$:
+
+\begin{enumerate}
+    \item \textbf{Per-item equal allocation and user subtotal:}
+    \begin{equation}
+        s_u = \sum_{i : u \in P_i} \operatorname{Alloc}\!\left(a_i,\; \{(v, 1) : v \in P_i\}\right)_u, \qquad \sum_{u \in P_e} s_u = S.
+    \end{equation}
+
+    \item \textbf{Proportional allocation of whole-order adjustments ($\Delta = T_{\text{add}} + P - D$):}
+    Notice that $\Delta$ may be negative when a whole-order discount $D$ exceeds $T_{\text{add}} + P$. Because $\operatorname{Alloc}$ supports signed integers:
+    \begin{equation}
+        \alpha_u = \operatorname{Alloc}\!\left(\Delta,\; \{(v, s_v) : v \in P_e\}\right)_u, \qquad g_u = s_u + \alpha_u.
+    \end{equation}
+
+    \item \textbf{Tax refund allocation ($R_{\text{fx}}$):}
+    \begin{equation}
+        r_u =
+        \begin{cases}
+            \operatorname{Alloc}\!\left(R_{\text{fx}},\; \{(v, 1) : v \in P_e\}\right)_u, & \text{if } \texttt{taxRefundMode} = \texttt{equal}, \\[6pt]
+            \operatorname{Alloc}\!\left(R_{\text{fx}},\; \{(v, \max(0, g_v)) : v \in P_e\}\right)_u, & \text{if } \texttt{taxRefundMode} = \texttt{proportional}.
+        \end{cases}
+    \end{equation}
+
+    \item \textbf{Net foreign share per participant:}
+    \begin{equation}
+        f_u = \max(0,\; g_u - r_u).
+    \end{equation}
+\end{enumerate}
+
+\begin{remark}[Edge Case under \texttt{itemized} + \texttt{equal} Tax Refund]
+If a participant's gross share $g_u$ is smaller than their equal refund share $r_u$, clamping $f_u = \max(0, g_u - r_u)$ causes $\sum_{u \in P_e} f_u$ to exceed $N_{\text{fx}}$ by $r_u - g_u$. However, Step~\ref{sec:base-split} below re-normalizes weights when allocating $B_{\text{final}}$, so $\sum_{u \in P_e} b_u = B_{\text{final}}$ remains strictly conserved.
+\end{remark}
+
+\subsection{Foreign-to-Base Split Allocation}
+\label{sec:base-split}
+Finally, $B_{\text{final}}$ is allocated across $u \in P_e$ proportionally to $f_u$ (or equally if $N_{\text{fx}} = 0$):
+\begin{equation}
+b_u = \operatorname{Alloc}\!\left(B_{\text{final}},\; \Big\{\big(v,\; \mathbf{1}_{N_{\text{fx}} = 0} + \mathbf{1}_{N_{\text{fx}} > 0} \cdot f_v\big) : v \in P_e\Big\}\right)_u.
+\end{equation}
+
+% ============================================================================
+\section{Trip-Level Balances, Actual Spend, and Settlement}
+% ============================================================================
+
+Let $\mathcal{E}$ be the set of all expenses in a trip, and let
+\begin{equation}
+\mathcal{E}_{\text{settled}} = \{e \in \mathcal{E} : \texttt{status}(e) = \texttt{settled\_split} \land \texttt{paidBy}(e) \neq \text{null}\}.
+\end{equation}
+Expenses with \texttt{status} $\in \{\texttt{pending\_split}, \texttt{personal}\}$ or missing \texttt{paidBy} are strictly excluded from group debt.
+
+\subsection{Aggregate Trip and Personal Metrics}
+\begin{align}
+\text{TotalGroupSpend} &= \sum_{\substack{e \in \mathcal{E}_{\text{settled}} \\ \texttt{visibility}(e) \neq \texttt{private}}} B_{\text{final}}(e), \\[6pt]
+\text{Paid}_u &= \sum_{\substack{e \in \mathcal{E}_{\text{settled}} \\ \texttt{paidBy}(e) = u}} B_{\text{final}}(e), \qquad
+\text{Owed}_u = \sum_{e \in \mathcal{E}_{\text{settled}}} b_{e,u}.
+\end{align}
+For each member $u$, their \textbf{Personal Actual Spend} (displayed in the ledger hero card as ``My Actual Spend'', distinct from cash advanced) is:
+\begin{equation}
+\text{ActualSpend}_u = \text{Owed}_u + \sum_{\substack{e \in \mathcal{E} \\ \texttt{status}(e) = \texttt{personal} \\ \texttt{createdBy}(e) = u}} B_{\text{final}}(e).
+\end{equation}
+
+\subsection{Prepayments and Net Balance}
+Given a set of base-currency prepayments $\mathcal{P} = \{(u_{\text{from}}, u_{\text{to}}, m_k)\}$ with $m_k > 0$ and $u_{\text{from}} \neq u_{\text{to}}$:
+\begin{align}
+\text{PrepaidNet}_u &= \sum_{\substack{k \in \mathcal{P} \\ u_{\text{from},k} = u}} m_k - \sum_{\substack{k \in \mathcal{P} \\ u_{\text{to},k} = u}} m_k, \\[6pt]
+\text{Net}_u &= \text{Paid}_u - \text{Owed}_u + \text{PrepaidNet}_u.
+\end{align}
+Here $\text{Net}_u > 0$ indicates a \textbf{creditor} (owed money) and $\text{Net}_u < 0$ indicates a \textbf{debtor} (owes money). Since $\sum_u \text{Paid}_u = \sum_u \text{Owed}_u$ and $\sum_u \text{PrepaidNet}_u = 0$, the ledger asserts $\sum_{u \in U} \text{Net}_u = 0$.
+
+\subsection{Settlement Transfer Algorithms}
+Two settlement modes convert $\{\text{Net}_u\}_{u \in U}$ into concrete transfers $(u_{\text{from}} \to u_{\text{to}}, t)$:
+
+\begin{enumerate}[label=\textbf{Mode \arabic*:}, leftmargin=4.5em]
+    \item \textbf{Minimal-Transfer Greedy Matching (\texttt{minimal}).}
+    Partition non-zero balances into creditors $C = \{(u, \text{Net}_u) : \text{Net}_u > 0\}$ and debtors $D = \{(v, -\text{Net}_v) : \text{Net}_v < 0\}$. While both $C$ and $D$ are non-empty:
+    \begin{enumerate}[label=(\roman*)]
+        \item Sort $C$ and $D$ by descending remaining amount, breaking ties by ascending user ID.
+        \item Pick the largest creditor $(u^*, c^*)$ and largest debtor $(v^*, d^*)$.
+        \item Emit transfer $v^* \to u^*$ of amount $t = \min(c^*, d^*)$.
+        \item Subtract $t$ from both $c^*$ and $d^*$, removing any entry that reaches $0$.
+    \end{enumerate}
+    This produces at most $|C| + |D| - 1$ transfers and settles all balances to $0$.
+
+    \item \textbf{Single-Hub Settlement (\texttt{single\_hub}).}
+    Given a designated hub member $h \in U$:
+    \begin{itemize}
+        \item Every debtor $v \neq h$ ($\text{Net}_v < 0$) transfers $-\text{Net}_v$ to $h$: $v \to h$.
+        \item Hub $h$ transfers $\text{Net}_u$ to every creditor $u \neq h$ ($\text{Net}_u > 0$): $h \to u$.
+    \end{itemize}
+\end{enumerate}
+
+\end{document}

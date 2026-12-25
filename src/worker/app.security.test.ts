@@ -4,6 +4,8 @@ import type {
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import { createApp } from './app';
+import { ensurePushSubscriptionsTable } from './push-routes';
+import { clearDeviceLabelRefreshStorage } from '../client/lib/device-label-refresh';
 import type { Env, GeminiClient, WebAuthnAdapter } from './types';
 import { createSqliteD1 } from './test-utils/sqlite-d1';
 
@@ -454,7 +456,7 @@ function setupHarness() {
     expect(verRes.status).toBe(200);
   }
 
-  return { req, raw, r2Store: r2.store, advanceMs, initOwner, performStepUp };
+  return { req, raw, r2Store: r2.store, env, advanceMs, initOwner, performStepUp };
 }
 
 describe('M1 Security & Auth Foundation', () => {
@@ -1258,7 +1260,30 @@ describe('M1 Security & Auth Foundation', () => {
     });
     expect(forbiddenMark.status).toBe(403);
 
-    // Only recipient (Owner) can mark received (201)
+    // Only recipient (Owner) can mark owed ('owed' = 已借款) or received ('paid' = 已收款)
+    const owedRes = await req(`/api/trips/${owner.trip.id}/settlement/marks`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        fromUserId: dadUserId,
+        toUserId: owner.user.id,
+        amountBaseMinor: 1100,
+        status: 'owed',
+      },
+    });
+    expect(owedRes.status).toBe(201);
+    expect(await owedRes.json()).toMatchObject({ status: 'owed' });
+
+    // Other trip members (Dad) CAN view the settlement & owed mark transparently
+    const dadViewOwed = (await (
+      await req(`/api/trips/${owner.trip.id}/settlement`, { cookie: dadCookie })
+    ).json()) as {
+      marks: Array<{ id: string; status?: string }>;
+    };
+    expect(dadViewOwed.marks).toHaveLength(1);
+    expect(dadViewOwed.marks[0]?.status).toBe('owed');
+
+    // Recipient switching from 'owed' -> 'paid' replaces cleanly (no duplicate rows)
     const markRes = await req(`/api/trips/${owner.trip.id}/settlement/marks`, {
       method: 'POST',
       cookie: owner.cookie,
@@ -1266,10 +1291,19 @@ describe('M1 Security & Auth Foundation', () => {
         fromUserId: dadUserId,
         toUserId: owner.user.id,
         amountBaseMinor: 1100,
+        status: 'paid',
       },
     });
     expect(markRes.status).toBe(201);
-    const { id: markId } = (await markRes.json()) as { id: string };
+    const { id: markId } = (await markRes.json()) as { id: string; status: string };
+
+    const dadViewPaid = (await (
+      await req(`/api/trips/${owner.trip.id}/settlement`, { cookie: dadCookie })
+    ).json()) as {
+      marks: Array<{ id: string; status?: string }>;
+    };
+    expect(dadViewPaid.marks).toHaveLength(1);
+    expect(dadViewPaid.marks[0]?.status).toBe('paid');
 
     // Payer (Dad) CANNOT undo Owner's receipt confirmation (403)
     const forbiddenUndo = await req(
@@ -1547,6 +1581,23 @@ describe('M1 Security & Auth Foundation', () => {
     };
     expect(setModelsBody.trip.aiModels?.thinkingLevel).toBe('low');
 
+    // Native env.GEMINI_API_KEY fallback is disabled -> 503 AI_KEY_REQUIRED before personal key binding
+    const unconfiguredAi = await req(`/api/trips/${owner.trip.id}/ai/parse-text`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: { text: '拉麵 1000 日幣' },
+    });
+    expect(unconfiguredAi.status).toBe(503);
+    expect(((await unconfiguredAi.json()) as { code: string }).code).toBe('AI_KEY_REQUIRED');
+
+    // Owner binds their personal Gemini API Key
+    const bindKeyRes = await req('/api/ai/api-key', {
+      method: 'PUT',
+      cookie: owner.cookie,
+      body: { apiKey: 'AIzaSyTestOwnerPersonalKey1234', provider: 'gemini' },
+    });
+    expect(bindKeyRes.status).toBe(200);
+
     // Quick natural-language expense parse (/ai/parse-text) supporting multi-expense drafts
     const parseTextRes = await req(`/api/trips/${owner.trip.id}/ai/parse-text`, {
       method: 'POST',
@@ -1742,5 +1793,879 @@ describe('M1 Security & Auth Foundation', () => {
       1
     );
     expect((await req(uploaded.url, { cookie: owner.cookie })).status).toBe(404);
+  });
+
+  it('10. enforces expense update & delete permissions strictly to payer, creator, or admin/owner', async () => {
+    const { req, initOwner } = setupHarness();
+    const owner = await initOwner();
+
+    // Invite Member A (Sister) and Member B (Brother)
+    async function joinMember(name: string, credId: string) {
+      const invRes = await req(`/api/trips/${owner.trip.id}/invites`, {
+        method: 'POST',
+        cookie: owner.cookie,
+        body: { expiresInMinutes: 10, maxUses: 1, requiresApproval: false },
+      });
+      const { inviteToken } = (await invRes.json()) as { inviteToken: string };
+      const opt = await req('/api/invites/redeem/options', {
+        method: 'POST',
+        body: { token: inviteToken, displayName: name },
+      });
+      const optData = (await opt.json()) as {
+        challengeId: string;
+        options: { challenge: string };
+      };
+      const ver = await req('/api/invites/redeem/verify', {
+        method: 'POST',
+        body: {
+          challengeId: optData.challengeId,
+          response: makeFakeRegistrationResponse(
+            credId,
+            optData.options.challenge
+          ),
+        },
+      });
+      const body = (await ver.json()) as { user: { id: string } };
+      return { userId: body.user.id, cookie: extractCookiePair(ver) };
+    }
+
+    const sister = await joinMember('妹妹', 'cred-perm-sis');
+    const brother = await joinMember('弟弟', 'cred-perm-bro');
+
+    // Sister creates an expense where Brother is the payer
+    const createRes = await req(`/api/trips/${owner.trip.id}/expenses`, {
+      method: 'POST',
+      cookie: sister.cookie,
+      body: {
+        title: '弟弟先付的拉麵',
+        status: 'settled_split',
+        subtotalMinor: 4000,
+        paidBy: brother.userId,
+        participantIds: [owner.user.id, sister.userId, brother.userId],
+      },
+    });
+    expect(createRes.status).toBe(201);
+    const { expense } = (await createRes.json()) as { expense: { id: string } };
+
+    // Create a second expense paid and created by Owner -> Sister is neither payer nor creator nor admin
+    const ownerExpRes = await req(`/api/trips/${owner.trip.id}/expenses`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        title: '團長先付的車票',
+        status: 'settled_split',
+        subtotalMinor: 3000,
+        paidBy: owner.user.id,
+        participantIds: [owner.user.id, sister.userId],
+      },
+    });
+    expect(ownerExpRes.status).toBe(201);
+    const { expense: ownerExp } = (await ownerExpRes.json()) as {
+      expense: { id: string };
+    };
+
+    // Regular member (Sister) CANNOT PATCH or DELETE Owner's expense -> 403
+    expect(
+      (
+        await req(`/api/trips/${owner.trip.id}/expenses/${ownerExp.id}`, {
+          method: 'PATCH',
+          cookie: sister.cookie,
+          body: { title: '偷改標題' },
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await req(`/api/trips/${owner.trip.id}/expenses/${ownerExp.id}`, {
+          method: 'DELETE',
+          cookie: sister.cookie,
+        })
+      ).status
+    ).toBe(403);
+
+    // Payer (Brother) CAN PATCH expense even though Sister created it -> 200
+    expect(
+      (
+        await req(`/api/trips/${owner.trip.id}/expenses/${expense.id}`, {
+          method: 'PATCH',
+          cookie: brother.cookie,
+          body: { title: '弟弟修正金額', subtotalMinor: 4200 },
+        })
+      ).status
+    ).toBe(200);
+
+    // Creator (Sister) CAN PATCH expense -> 200
+    expect(
+      (
+        await req(`/api/trips/${owner.trip.id}/expenses/${expense.id}`, {
+          method: 'PATCH',
+          cookie: sister.cookie,
+          body: { title: '妹妹補備註' },
+        })
+      ).status
+    ).toBe(200);
+
+    // Owner (admin) CAN PATCH expense -> 200
+    expect(
+      (
+        await req(`/api/trips/${owner.trip.id}/expenses/${expense.id}`, {
+          method: 'PATCH',
+          cookie: owner.cookie,
+          body: { title: '管理員確認' },
+        })
+      ).status
+    ).toBe(200);
+
+    // Payer (Brother) CAN DELETE expense -> 200
+    expect(
+      (
+        await req(`/api/trips/${owner.trip.id}/expenses/${expense.id}`, {
+          method: 'DELETE',
+          cookie: brother.cookie,
+        })
+      ).status
+    ).toBe(200);
+  });
+
+  it('11. halts all API and HTML traffic immediately with 503 when MAINTENANCE_MODE is enabled', async () => {
+    const { db } = createSqliteD1();
+    const app = createApp({
+      now: () => new Date('2027-04-01T10:00:00.000Z'),
+      webauthn: createTestWebAuthnAdapter(),
+      gemini: createTestGeminiClient(),
+    });
+    const env: Env = {
+      DB: db,
+      RP_NAME: 'Family Trip 2027',
+      RP_ID: 'trip.example.com',
+      RP_ORIGIN: ORIGIN,
+      GEMINI_MODEL: 'gemini-helium',
+      MAINTENANCE_MODE: '1',
+    };
+
+    const apiRes = await app.request(`${ORIGIN}/api/health`, {}, env);
+    expect(apiRes.status).toBe(503);
+    expect(apiRes.headers.get('cache-control')).toBe('no-store');
+    expect(((await apiRes.json()) as { code: string }).code).toBe(
+      'MAINTENANCE_MODE'
+    );
+
+    const htmlRes = await app.request(`${ORIGIN}/`, {}, env);
+    expect(htmlRes.status).toBe(503);
+    expect(htmlRes.headers.get('content-type')).toContain('text/html');
+    expect(await htmlRes.text()).toContain('系統維護中');
+  });
+
+  it('12. blocks strangers with 404 when ACCESS_GATE_KEY is set and enforces max 2 active devices per user', async () => {
+    const { db } = createSqliteD1();
+    const app = createApp({
+      now: () => new Date('2027-04-01T10:00:00.000Z'),
+      webauthn: createTestWebAuthnAdapter(),
+      gemini: createTestGeminiClient(),
+    });
+    const env: Env = {
+      DB: db,
+      RP_NAME: 'Family Trip 2027',
+      RP_ID: 'trip.example.com',
+      RP_ORIGIN: ORIGIN,
+      GEMINI_MODEL: 'gemini-helium',
+      SESSION_SECRET: 'test-pepper-secret-at-least-32-chars-long',
+      ACCESS_GATE_KEY: 'my-super-secret-family-gate',
+    };
+
+    // Stranger without gate cookie gets plain 404 on both page and API
+    expect((await app.request(`${ORIGIN}/`, {}, env)).status).toBe(404);
+    expect((await app.request(`${ORIGIN}/api/health`, {}, env)).status).toBe(404);
+
+    // Wrong gate key still gets 404
+    expect((await app.request(`${ORIGIN}/?gate=wrong`, {}, env)).status).toBe(404);
+
+    // Valid ?gate= sets HttpOnly __Host-ft_gate cookie and 302 redirects stripping ?gate
+    const gateRes = await app.request(
+      `${ORIGIN}/invite?token=abc&gate=my-super-secret-family-gate`,
+      {},
+      env
+    );
+    expect(gateRes.status).toBe(302);
+    expect(gateRes.headers.get('location')).toBe('/invite?token=abc');
+    const gateCookie = extractCookiePair(gateRes);
+    expect(gateCookie).toContain('__Host-ft_gate=');
+    expect(gateRes.headers.get('set-cookie')).toContain('HttpOnly');
+    expect(gateRes.headers.get('set-cookie')).toContain('Secure');
+
+    // Subsequent API request with gate cookie passes
+    const healthRes = await app.request(
+      `${ORIGIN}/api/health`,
+      { headers: { Cookie: gateCookie } },
+      env
+    );
+    expect(healthRes.status).toBe(200);
+
+    // Self-service device limit (max 3 active devices)
+    const { req, initOwner } = setupHarness();
+    const owner = await initOwner();
+
+    async function addOwnDevice(credId: string) {
+      const linkRes = await req('/api/auth/devices/add-link', {
+        method: 'POST',
+        cookie: owner.cookie,
+      });
+      expect(linkRes.status).toBe(200);
+      const { inviteToken } = (await linkRes.json()) as { inviteToken: string };
+      const optRes = await req('/api/invites/redeem/options', {
+        method: 'POST',
+        body: { token: inviteToken },
+      });
+      expect(optRes.status).toBe(200);
+      const optData = (await optRes.json()) as {
+        challengeId: string;
+        options: { challenge: string };
+      };
+      const verRes = await req('/api/invites/redeem/verify', {
+        method: 'POST',
+        body: {
+          challengeId: optData.challengeId,
+          deviceLabel: credId,
+          response: makeFakeRegistrationResponse(credId, optData.options.challenge),
+        },
+      });
+      expect(verRes.status).toBe(200);
+    }
+
+    // Owner already has 1 device -> add 2nd device -> OK
+    await addOwnDevice('cred-owner-2');
+
+    // Attempting to add a 3rd device is blocked with 400 DEVICE_LIMIT_REACHED
+    const fourthRes = await req('/api/auth/devices/add-link', {
+      method: 'POST',
+      cookie: owner.cookie,
+    });
+    expect(fourthRes.status).toBe(400);
+    expect(((await fourthRes.json()) as { code: string }).code).toBe(
+      'DEVICE_LIMIT_REACHED'
+    );
+  });
+
+  it('13. Users can bind AES-256-GCM encrypted personal AI API Keys (Gemini/OpenAI/Claude) in user_ai_secrets with strict CSP/COOP headers', async () => {
+    const { req, raw, initOwner } = setupHarness();
+    const owner = await initOwner();
+
+    // Strict CSP & COOP headers present on responses
+    const initGet = await req('/api/ai/api-key', {
+      cookie: owner.cookie,
+    });
+    expect(initGet.status).toBe(200);
+    expect(initGet.headers.get('content-security-policy')).toContain("default-src 'self'");
+    expect(initGet.headers.get('cross-origin-opener-policy')).toBe('same-origin');
+    const initData = (await initGet.json()) as {
+      configured: boolean;
+      last4: string | null;
+    };
+    expect(initData.configured).toBe(false);
+    expect(initData.last4).toBeNull();
+
+    // Bind personal OpenAI API Key (step-up active after initOwner)
+    const secretKey = 'sk-proj-TestPersonalOpenAiSecretKey9876';
+    const putRes = await req('/api/ai/api-key', {
+      method: 'PUT',
+      cookie: owner.cookie,
+      body: { apiKey: secretKey, provider: 'openai' },
+    });
+    expect(putRes.status).toBe(200);
+    const putData = (await putRes.json()) as {
+      ok: boolean;
+      configured: boolean;
+      provider: string;
+      last4: string;
+    };
+    expect(putData.ok).toBe(true);
+    expect(putData.configured).toBe(true);
+    expect(putData.provider).toBe('openai');
+    expect(putData.last4).toBe('9876');
+
+    // GET never returns plaintext or ciphertext
+    const afterGet = await req('/api/ai/api-key', {
+      cookie: owner.cookie,
+    });
+    const afterText = await afterGet.text();
+    expect(afterGet.status).toBe(200);
+    expect(afterText).not.toContain(secretKey);
+    expect(afterText).not.toContain('enc:v1:');
+    expect(afterText).toContain('9876');
+
+    // Stored value in isolated user_ai_secrets table is AES-256-GCM encrypted (enc:v1:...)
+    const storedRow = raw
+      .prepare(
+        `SELECT provider, encrypted_value, key_last4 FROM user_ai_secrets WHERE user_id = ?`
+      )
+      .get(owner.user.id) as
+      | { provider: string; encrypted_value: string; key_last4: string }
+      | undefined;
+    expect(storedRow).toBeDefined();
+    expect(storedRow?.provider).toBe('openai');
+    expect(storedRow?.encrypted_value.startsWith('enc:v1:')).toBe(true);
+    expect(storedRow?.encrypted_value).not.toContain(secretKey);
+    expect(storedRow?.key_last4).toBe('9876');
+
+    // GET /api/trips exposes non-sensitive aiStatus reflecting OpenAI provider
+    const tripsRes = await req('/api/trips', { cookie: owner.cookie });
+    const tripsData = (await tripsRes.json()) as {
+      trips: Array<{
+        aiStatus?: { available: boolean; provider: string; source: string; supportsAudio: boolean };
+      }>;
+    };
+    expect(tripsData.trips[0]?.aiStatus?.available).toBe(true);
+    expect(tripsData.trips[0]?.aiStatus?.provider).toBe('openai');
+    expect(tripsData.trips[0]?.aiStatus?.source).toBe('personal_key');
+    expect(tripsData.trips[0]?.aiStatus?.supportsAudio).toBe(false);
+
+    // Delete personal key
+    const delRes = await req('/api/ai/api-key', {
+      method: 'DELETE',
+      cookie: owner.cookie,
+    });
+    expect(delRes.status).toBe(200);
+    const delData = (await delRes.json()) as { ok: boolean; configured: boolean };
+    expect(delData.ok).toBe(true);
+    expect(delData.configured).toBe(false);
+  });
+
+  it('14. Supports bidirectional temporary AI key lending (Pull request + Approve & Push grant) without ever exposing raw keys to borrowers', async () => {
+    const { req, raw, initOwner } = setupHarness();
+    const owner = await initOwner('爸爸');
+
+    // Register Mom via Passkey and add her to the shared trip
+    const momOpt = await req('/api/auth/register/options', {
+      method: 'POST',
+      body: { displayName: '媽媽' },
+    });
+    expect(momOpt.status).toBe(200);
+    const momOptData = (await momOpt.json()) as {
+      challengeId: string;
+      options: { challenge: string };
+    };
+    const momVer = await req('/api/auth/register/verify', {
+      method: 'POST',
+      body: {
+        challengeId: momOptData.challengeId,
+        deviceLabel: 'Mom iPhone',
+        response: makeFakeRegistrationResponse(
+          'cred-mom-lending',
+          momOptData.options.challenge
+        ),
+      },
+    });
+    expect(momVer.status).toBe(200);
+    const momCookie = extractCookiePair(momVer);
+    const momUser = ((await momVer.json()) as { user: { id: string } }).user;
+    raw
+      .prepare(
+        `INSERT INTO trip_members (trip_id, user_id, role, status, joined_at) VALUES (?, ?, 'member', 'active', ?)`
+      )
+      .run(owner.trip.id, momUser.id, new Date().toISOString());
+
+    // Owner binds a personal Gemini key
+    const ownerKey = 'AIzaSyOwnerSecretForLending5566';
+    const bindRes = await req('/api/ai/api-key', {
+      method: 'PUT',
+      cookie: owner.cookie,
+      body: { apiKey: ownerKey, provider: 'gemini' },
+    });
+    expect(bindRes.status).toBe(200);
+
+    // Mom has no key yet -> 503 AI_KEY_REQUIRED
+    const momBlocked = await req(`/api/trips/${owner.trip.id}/ai/chat`, {
+      method: 'POST',
+      cookie: momCookie,
+      body: { messages: [{ role: 'user', text: '你好' }], lang: 'ja' },
+    });
+    expect(momBlocked.status).toBe(503);
+
+    // Pull flow: Mom requests temporary AI access from Owner
+    const reqGrantRes = await req('/api/ai/grants/request', {
+      method: 'POST',
+      cookie: momCookie,
+      body: { lenderUserId: owner.user.id, note: '旅途借用' },
+    });
+    expect(reqGrantRes.status).toBe(201);
+    const reqGrantData = (await reqGrantRes.json()) as { ok: boolean; grantId: string };
+    expect(reqGrantData.ok).toBe(true);
+
+    // Owner approves the request (step-up active)
+    const approveRes = await req(`/api/ai/grants/${reqGrantData.grantId}/approve`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: { durationHours: 24, maxCalls: 10 },
+    });
+    expect(approveRes.status).toBe(200);
+
+    // GET /api/ai/grants for Mom NEVER exposes Owner's API key
+    const momGrantsRes = await req('/api/ai/grants', { cookie: momCookie });
+    const momGrantsText = await momGrantsRes.text();
+    expect(momGrantsRes.status).toBe(200);
+    expect(momGrantsText).not.toContain(ownerKey);
+    expect(momGrantsText).not.toContain('enc:v1:');
+
+    // Mom's /api/trips shows aiStatus source='grant' with lenderName
+    const momTripsRes = await req('/api/trips', { cookie: momCookie });
+    const momTripsData = (await momTripsRes.json()) as {
+      trips: Array<{ aiStatus?: { available: boolean; source: string; lenderName?: string } }>;
+    };
+    expect(momTripsData.trips[0]?.aiStatus?.available).toBe(true);
+    expect(momTripsData.trips[0]?.aiStatus?.source).toBe('grant');
+    expect(momTripsData.trips[0]?.aiStatus?.lenderName).toBe('爸爸');
+
+    // Mom can now invoke AI chat via server-side proxy
+    const momChatRes = await req(`/api/trips/${owner.trip.id}/ai/chat`, {
+      method: 'POST',
+      cookie: momCookie,
+      body: { messages: [{ role: 'user', text: '推薦咖啡廳' }], lang: 'ja' },
+    });
+    expect(momChatRes.status).toBe(200);
+
+    // Owner revokes grant immediately -> Mom is blocked again
+    const revokeRes = await req(`/api/ai/grants/${reqGrantData.grantId}/revoke`, {
+      method: 'POST',
+      cookie: owner.cookie,
+    });
+    expect(revokeRes.status).toBe(200);
+
+    const momAfterRevoke = await req(`/api/trips/${owner.trip.id}/ai/chat`, {
+      method: 'POST',
+      cookie: momCookie,
+      body: { messages: [{ role: 'user', text: '再問一次' }], lang: 'ja' },
+    });
+    expect(momAfterRevoke.status).toBe(503);
+  });
+
+  it('15. Enforces 30-day absolute session cap, Owner force-logout, trip audit logs, and Web Push subscription validation', async () => {
+    const { req, raw, initOwner, advanceMs, env } = setupHarness();
+    env.VAPID_PUBLIC_KEY = 'B' + 'A'.repeat(86);
+    env.VAPID_PRIVATE_KEY = 'A'.repeat(43);
+
+    const owner = await initOwner('爸爸');
+
+    // Register Mom & add her to the trip
+    const momOpt = await req('/api/auth/register/options', {
+      method: 'POST',
+      body: { displayName: '媽媽' },
+    });
+    const momOptData = (await momOpt.json()) as {
+      challengeId: string;
+      options: { challenge: string };
+    };
+    const momVer = await req('/api/auth/register/verify', {
+      method: 'POST',
+      body: {
+        challengeId: momOptData.challengeId,
+        deviceLabel: 'Mom iPhone',
+        response: makeFakeRegistrationResponse(
+          'cred-mom-hardening',
+          momOptData.options.challenge
+        ),
+      },
+    });
+    expect(momVer.status).toBe(200);
+    const momCookie = extractCookiePair(momVer);
+    const momUser = ((await momVer.json()) as { user: { id: string } }).user;
+    raw
+      .prepare(
+        `INSERT INTO trip_members (trip_id, user_id, role, status, joined_at) VALUES (?, ?, 'member', 'active', ?)`
+      )
+      .run(owner.trip.id, momUser.id, new Date().toISOString());
+
+    // 1) Web Push subscription validation: reject non-HTTPS endpoint, accept valid HTTPS endpoint
+    const badPush = await req('/api/push/subscribe', {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        endpoint: `${ORIGIN.replace('https://', 'http://')}/push/test-device-1`,
+        keys: { p256dh: 'x'.repeat(64), auth: 'y'.repeat(24) },
+      },
+    });
+    expect(badPush.status).toBe(400);
+
+    const goodPush = await req('/api/push/subscribe', {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        endpoint: `${ORIGIN}/push/test-device-1`,
+        keys: { p256dh: 'x'.repeat(64), auth: 'y'.repeat(24) },
+        deviceLabel: 'Dad iPhone',
+      },
+    });
+    expect(goodPush.status).toBe(200);
+    const pushCfg = (await (await req('/api/push/config', { cookie: owner.cookie })).json()) as {
+      configured: boolean;
+      subscriptionCount: number;
+    };
+    expect(pushCfg.configured).toBe(true);
+    expect(pushCfg.subscriptionCount).toBe(1);
+
+    // 2) Trip Audit Logs: creating an expense records an audit log entry
+    const expRes = await req(`/api/trips/${owner.trip.id}/expenses`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        title: '一蘭拉麵',
+        category: '餐飲',
+        currency: 'JPY',
+        subtotalMinor: 3000,
+        fxRate: 0.215,
+      },
+    });
+    expect(expRes.status).toBe(201);
+    const auditRes = await req(`/api/trips/${owner.trip.id}/audit-logs`, {
+      cookie: momCookie,
+    });
+    expect(auditRes.status).toBe(200);
+    const auditData = (await auditRes.json()) as {
+      logs: Array<{ action: string; summary: string }>;
+    };
+    expect(auditData.logs.some((l) => l.action === 'expense_create' && l.summary.includes('一蘭拉麵'))).toBe(true);
+
+    // 3) Owner Panic Force-Logout: non-owner blocked, owner revokes all target sessions
+    const momTryForce = await req(`/api/admin/users/${owner.user.id}/force-logout`, {
+      method: 'POST',
+      cookie: momCookie,
+    });
+    expect(momTryForce.status).toBe(403);
+
+    const ownerForce = await req(`/api/admin/users/${momUser.id}/force-logout`, {
+      method: 'POST',
+      cookie: owner.cookie,
+    });
+    expect(ownerForce.status).toBe(200);
+    const forceData = (await ownerForce.json()) as { ok: boolean; revokedCount: number };
+    expect(forceData.ok).toBe(true);
+    expect(forceData.revokedCount).toBeGreaterThanOrEqual(1);
+
+    // Mom's session is now immediately invalidated
+    const momAfterForce = await req('/api/trips', { cookie: momCookie });
+    expect(momAfterForce.status).toBe(401);
+
+    // 4) 30-day absolute session lifetime cap even after periodic 24h rotations
+    let currentCookie = owner.cookie;
+    for (let day = 0; day < 3; day += 1) {
+      advanceMs(10 * 24 * 60 * 60 * 1000); // +10 days each hop (within 14d sliding window)
+      const tripRes = await req('/api/trips', { cookie: currentCookie });
+      if (day < 2) {
+        // Day 10 & Day 20: still valid and rotated
+        expect(tripRes.status).toBe(200);
+        const rotatedCookie = extractCookiePair(tripRes);
+        if (rotatedCookie) currentCookie = rotatedCookie;
+      } else {
+        // Day 30: strictly expired by 30-day absolute cap
+        expect(tripRes.status).toBe(401);
+      }
+    }
+  });
+
+  it('16. One-time logged-in device & Passkey platform label refresh updates once and purges tracking state when set to false', async () => {
+    const { raw, env, req, initOwner, advanceMs } = setupHarness();
+    const owner = await initOwner();
+
+    // Simulate v2 / legacy labels: session had " · PWA" suffix & credential had device string
+    await ensurePushSubscriptionsTable(env.DB);
+    raw.exec(
+      `UPDATE sessions SET credential_id = NULL, device_label = 'iPhone 16/17 Pro Max · PWA'`
+    );
+    raw.exec(
+      `UPDATE webauthn_credentials SET device_label = 'iPhone 16/17 Pro Max · PWA'`
+    );
+    raw.exec(
+      `INSERT INTO system_settings (key, value, updated_at) VALUES ('device_label_refresh:c:legacy', '1', '2027-04-01T10:00:00.000Z')`
+    );
+    const sessIdRow = raw
+      .prepare(`SELECT id FROM sessions WHERE revoked_at IS NULL LIMIT 1`)
+      .get() as { id: string };
+    raw
+      .prepare(
+        `INSERT INTO push_subscriptions (id, user_id, session_id, endpoint, p256dh, auth, device_label, created_at, updated_at)
+         VALUES ('ps-1', ?, ?, 'https://push.example.com/1', 'p256dh-key', 'auth-key', 'iPhone 16/17 Pro Max · PWA', '2027-04-01T10:00:00.000Z', '2027-04-01T10:00:00.000Z')`
+      )
+      .run(owner.user.id, sessIdRow.id);
+
+    // Unauthenticated & cross-origin requests are rejected
+    const unauthRes = await req('/api/auth/devices/refresh-label', {
+      method: 'POST',
+      body: {
+        deviceLabel: 'iPhone 16/17 Pro Max',
+        platformLabel: 'Apple iCloud',
+        platform: 'apple',
+      },
+    });
+    expect(unauthRes.status).toBe(401);
+
+    const csrfRes = await req('/api/auth/devices/refresh-label', {
+      method: 'POST',
+      cookie: owner.cookie,
+      origin: 'https://evil.example.org',
+      body: { deviceLabel: 'Hacked Device', platform: 'other' },
+    });
+    expect(csrfRes.status).toBe(403);
+
+    // 1st v3 refresh sets session & push to pure device model ("iPhone 16/17 Pro Max")
+    // AND sets bound Passkey platform to Keychain platform ("Apple iCloud")
+    const firstRes = await req('/api/auth/devices/refresh-label', {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        deviceLabel: 'iPhone 16/17 Pro Max · PWA',
+        platformLabel: 'Apple iCloud',
+        platform: 'apple',
+      },
+    });
+    expect(firstRes.status).toBe(200);
+    const firstJson = (await firstRes.json()) as {
+      ok: boolean;
+      sessionUpdated: boolean;
+      credentialUpdated: boolean;
+      deviceLabel: string;
+      platformLabel: string;
+    };
+    expect(firstJson).toMatchObject({
+      ok: true,
+      sessionUpdated: true,
+      credentialUpdated: true,
+      deviceLabel: 'iPhone 16/17 Pro Max',
+      platformLabel: 'Apple iCloud',
+    });
+
+    const devicesRes = await req('/api/auth/devices', { cookie: owner.cookie });
+    expect(devicesRes.status).toBe(200);
+    const devicesData = (await devicesRes.json()) as {
+      devices: Array<{ id: string; device_label: string }>;
+      sessions: Array<{ id: string; device_label: string }>;
+    };
+    expect(devicesData.sessions[0]?.device_label).toBe('iPhone 16/17 Pro Max');
+    expect(devicesData.devices[0]?.device_label).toBe('Apple iCloud');
+    const pushRow = raw
+      .prepare(`SELECT device_label FROM push_subscriptions WHERE id = 'ps-1'`)
+      .get() as { device_label: string };
+    expect(pushRow.device_label).toBe('iPhone 16/17 Pro Max');
+
+    // Old pre-v3 tracking keys were also cleaned up
+    const oldV2Key = raw
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM system_settings WHERE key = 'device_label_refresh:c:legacy'`
+      )
+      .get() as { cnt: number };
+    expect(oldV2Key.cnt).toBe(0);
+
+    // 2nd refresh (even after 25h session rotation!) is strictly a one-time no-op
+    advanceMs(25 * 60 * 60 * 1000);
+    const rotateTrigger = await req('/api/auth/status', {
+      cookie: owner.cookie,
+    });
+    expect(rotateTrigger.status).toBe(200);
+    const rotatedCookie = extractCookiePair(rotateTrigger) || owner.cookie;
+
+    const secondRes = await req('/api/auth/devices/refresh-label', {
+      method: 'POST',
+      cookie: rotatedCookie,
+      body: {
+        deviceLabel: 'Should Not Overwrite',
+        platformLabel: 'Windows Hello',
+        platform: 'windows',
+      },
+    });
+    expect(secondRes.status).toBe(200);
+    const secondJson = (await secondRes.json()) as {
+      ok: boolean;
+      sessionUpdated: boolean;
+      credentialUpdated: boolean;
+    };
+    expect(secondJson).toMatchObject({
+      ok: true,
+      sessionUpdated: false,
+      credentialUpdated: false,
+    });
+
+    const afterSecondDevices = (await (
+      await req('/api/auth/devices', { cookie: rotatedCookie })
+    ).json()) as {
+      devices: Array<{ device_label: string }>;
+      sessions: Array<{ device_label: string }>;
+    };
+    expect(afterSecondDevices.sessions[0]?.device_label).toBe(
+      'iPhone 16/17 Pro Max'
+    );
+    expect(afterSecondDevices.devices[0]?.device_label).toBe('Apple iCloud');
+
+    const trackedBefore = raw
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM system_settings WHERE key LIKE 'device_label_refresh:%'`
+      )
+      .get() as { cnt: number };
+    expect(trackedBefore.cnt).toBe(2);
+
+    // Flipping enableOneTimeDeviceLabelRefresh to false completely clears D1 tracking rows
+    const disabledApp = createApp({
+      now: () => new Date(Date.parse('2027-04-03T12:00:00.000Z')),
+      webauthn: createTestWebAuthnAdapter(),
+      gemini: createTestGeminiClient(),
+      enableOneTimeDeviceLabelRefresh: false,
+    });
+    const statusWhenFalse = await disabledApp.request(
+      `${ORIGIN}/api/auth/status`,
+      { headers: { Cookie: rotatedCookie } },
+      env
+    );
+    expect(statusWhenFalse.status).toBe(200);
+
+    const trackedAfter = raw
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM system_settings WHERE key LIKE 'device_label_refresh:%'`
+      )
+      .get() as { cnt: number };
+    expect(trackedAfter.cnt).toBe(0);
+
+    const disabledPost = await disabledApp.request(
+      `${ORIGIN}/api/auth/devices/refresh-label`,
+      {
+        method: 'POST',
+        headers: {
+          Origin: ORIGIN,
+          Cookie: rotatedCookie,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          deviceLabel: 'Ignored Label',
+          platform: 'other',
+        }),
+      },
+      env
+    );
+    expect(disabledPost.status).toBe(200);
+    expect(await disabledPost.json()).toMatchObject({
+      ok: true,
+      disabled: true,
+      sessionUpdated: false,
+      credentialUpdated: false,
+    });
+
+    // Client localStorage cleanup removes only ft_device_label_refresh_* keys
+    const memMap = new Map<string, string>([
+      ['ft_device_label_refresh_v2:u1:pwa', '1'],
+      ['ft_device_label_refresh_v1:u1', '1'],
+      ['ft_theme_v2', 'dark'],
+    ]);
+    const mockStorage = {
+      get length() {
+        return memMap.size;
+      },
+      key(index: number) {
+        return Array.from(memMap.keys())[index] ?? null;
+      },
+      removeItem(k: string) {
+        memMap.delete(k);
+      },
+    };
+    expect(clearDeviceLabelRefreshStorage(mockStorage)).toBe(2);
+    expect(Array.from(memMap.keys())).toEqual(['ft_theme_v2']);
+  });
+
+  it('17. marks strictly the single earliest active session as primary when multiple devices share one synced Passkey', async () => {
+    const { req, advanceMs, initOwner } = setupHarness();
+    const owner = await initOwner('我', '2027 九州自由行');
+
+    // Simulate logging in on 2 more Apple devices (iPhone PWA & Mac) using the SAME Apple Passkey ('cred-owner-1')
+    advanceMs(60 * 1000);
+    const opt2 = await req('/api/auth/login/options', {
+      method: 'POST',
+    });
+    const opt2Data = (await opt2.json()) as {
+      challengeId: string;
+      options: { challenge: string };
+    };
+    const ver2 = await req('/api/auth/login/verify', {
+      method: 'POST',
+      body: {
+        challengeId: opt2Data.challengeId,
+        deviceLabel: 'iPhone PWA',
+        response: makeFakeAuthResponse('cred-owner-1', opt2Data.options.challenge),
+      },
+    });
+    expect(ver2.status).toBe(200);
+    const pwaCookie = extractCookiePair(ver2);
+
+    advanceMs(60 * 1000);
+    const opt3 = await req('/api/auth/login/options', {
+      method: 'POST',
+    });
+    const opt3Data = (await opt3.json()) as {
+      challengeId: string;
+      options: { challenge: string };
+    };
+    const ver3 = await req('/api/auth/login/verify', {
+      method: 'POST',
+      body: {
+        challengeId: opt3Data.challengeId,
+        deviceLabel: 'Mac',
+        response: makeFakeAuthResponse('cred-owner-1', opt3Data.options.challenge),
+      },
+    });
+    expect(ver3.status).toBe(200);
+    const macCookie = extractCookiePair(ver3);
+
+    // Inspect from Mac (3rd device): only the 1st earliest device ('Owner iPhone') has is_primary = true
+    const macViewRes = await req('/api/auth/devices', { cookie: macCookie });
+    expect(macViewRes.status).toBe(200);
+    const macView = (await macViewRes.json()) as {
+      currentIsPrimary: boolean;
+      sessions: Array<{
+        id: string;
+        device_label: string;
+        is_current: boolean;
+        is_primary: boolean;
+      }>;
+    };
+    expect(macView.currentIsPrimary).toBe(false);
+    expect(macView.sessions).toHaveLength(3);
+    const primarySessions = macView.sessions.filter((s) => s.is_primary);
+    expect(primarySessions).toHaveLength(1);
+    const earliestSession = primarySessions[0]!;
+    expect(earliestSession.device_label).toBe('Owner iPhone');
+
+    // Later synced device (Mac, even with fresh step-up from login) CANNOT kick out the earliest primary device
+    const kickPrimaryAttempt = await req(
+      `/api/auth/sessions/${earliestSession.id}`,
+      {
+        method: 'DELETE',
+        cookie: macCookie,
+      }
+    );
+    expect(kickPrimaryAttempt.status).toBe(403);
+    expect(await kickPrimaryAttempt.json()).toMatchObject({
+      code: 'PRIMARY_DEVICE_PROTECTED',
+    });
+
+    // Even after 25h session rotation on the earliest device, it preserves created_at and stays the sole primary device
+    advanceMs(25 * 60 * 60 * 1000);
+    const rotateEarliest = await req('/api/auth/status', {
+      cookie: owner.cookie,
+    });
+    expect(rotateEarliest.status).toBe(200);
+    const rotatedEarliestCookie =
+      extractCookiePair(rotateEarliest) || owner.cookie;
+
+    const ownerViewRes = await req('/api/auth/devices', {
+      cookie: rotatedEarliestCookie,
+    });
+    expect(ownerViewRes.status).toBe(200);
+    const ownerView = (await ownerViewRes.json()) as {
+      currentIsPrimary: boolean;
+      sessions: Array<{
+        id: string;
+        device_label: string;
+        is_current: boolean;
+        is_primary: boolean;
+      }>;
+    };
+    expect(ownerView.currentIsPrimary).toBe(true);
+    expect(ownerView.sessions.filter((s) => s.is_primary)).toHaveLength(1);
+    expect(ownerView.sessions.find((s) => s.is_current)?.is_primary).toBe(true);
+    expect(pwaCookie).toBeTruthy();
   });
 });

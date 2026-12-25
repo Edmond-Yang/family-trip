@@ -42,9 +42,11 @@ export interface ExpenseInput {
   currency: string; // e.g. 'JPY'
   subtotalMinor: number;
   taxMinor?: number;
+  includedTaxMinor?: number; // informational tax already included in subtotal (never added to total)
   tipMinor?: number;
   discountMinor?: number;
   taxRefundMinor?: number;
+  taxRefundBaseMinor?: number; // direct TWD tax refund amount
   taxRefundMode?: TaxRefundMode;
   fxRate: number; // e.g. 0.215 (1 JPY -> 0.215 TWD)
   fxFeeBps?: number; // e.g. 150 = 1.5%, 0 = cash
@@ -79,11 +81,21 @@ export interface ExpenseBreakdown {
   splits: ParticipantSplit[];
 }
 
+export interface TripPrepayment {
+  id: string;
+  fromUserId: string;
+  toUserId: string;
+  amountBaseMinor: number;
+  note?: string;
+  paidAt?: string;
+}
+
 export interface MemberBalance {
   userId: string;
   displayName: string;
   totalPaidBase: number;
   totalOwedBase: number;
+  prepaidNetBase: number; // > 0 means net prepaid out to others; < 0 means net received upfront
   netBalanceBase: number; // > 0 means owed money (creditor); < 0 means owes money (debtor)
 }
 
@@ -130,6 +142,8 @@ export interface TripExportV1Payload {
 /**
  * Largest Remainder Method (Hamilton method) for exact integer allocation.
  * Works for positive, zero, or negative integer totals.
+ * Uses exact BigInt Euclidean division when all positive weights are integers
+ * to eliminate IEEE-754 floating-point tie-breaking drift.
  */
 export function allocateByWeights(
   totalMinor: number,
@@ -137,6 +151,13 @@ export function allocateByWeights(
 ): Record<string, number> {
   if (!Number.isInteger(totalMinor)) {
     throw new Error(`totalMinor must be an integer, received ${totalMinor}`);
+  }
+  for (const e of entries) {
+    if (!Number.isFinite(e.weight)) {
+      throw new Error(
+        `Weight for ${e.id} must be a finite number, received ${e.weight}`
+      );
+    }
   }
   const active = entries.filter((e) => e.weight > 0);
   if (active.length === 0) {
@@ -148,6 +169,52 @@ export function allocateByWeights(
 
   const sign = totalMinor < 0 ? -1 : 1;
   const absTotal = Math.abs(totalMinor);
+  const allIntegerWeights = active.every((e) => Number.isInteger(e.weight));
+
+  const result: Record<string, number> = {};
+  for (const e of entries) {
+    result[e.id] = 0;
+  }
+
+  if (allIntegerWeights) {
+    const absTotalBig = BigInt(absTotal);
+    const weightSumBig = active.reduce((acc, e) => acc + BigInt(e.weight), 0n);
+
+    const exactParts = active.map((e) => {
+      const numerator = absTotalBig * BigInt(e.weight);
+      const floorBig = numerator / weightSumBig;
+      const remBig = numerator % weightSumBig;
+      return {
+        id: e.id,
+        floorVal: Number(floorBig),
+        remBig,
+      };
+    });
+
+    let remainderUnits =
+      absTotal - exactParts.reduce((acc, p) => acc + p.floorVal, 0);
+
+    const ranked = [...exactParts].sort((a, b) => {
+      if (b.remBig !== a.remBig) {
+        return b.remBig > a.remBig ? 1 : -1;
+      }
+      return a.id.localeCompare(b.id);
+    });
+
+    const bonusById = new Map<string, number>();
+    for (const part of ranked) {
+      if (remainderUnits <= 0) break;
+      bonusById.set(part.id, 1);
+      remainderUnits -= 1;
+    }
+
+    for (const part of exactParts) {
+      const value = (part.floorVal + (bonusById.get(part.id) ?? 0)) * sign;
+      result[part.id] = value === 0 ? 0 : value;
+    }
+    return result;
+  }
+
   const weightSum = active.reduce((acc, e) => acc + e.weight, 0);
 
   const exactParts = active.map((e, index) => {
@@ -172,20 +239,87 @@ export function allocateByWeights(
   });
 
   const bonusById = new Map<string, number>();
-  for (const part of ranked) {
-    if (remainderUnits <= 0) break;
-    bonusById.set(part.id, 1);
-    remainderUnits -= 1;
+  if (remainderUnits > 0) {
+    for (const part of ranked) {
+      if (remainderUnits <= 0) break;
+      bonusById.set(part.id, 1);
+      remainderUnits -= 1;
+    }
+  } else if (remainderUnits < 0) {
+    for (let i = ranked.length - 1; i >= 0 && remainderUnits < 0; i -= 1) {
+      const part = ranked[i]!;
+      if (part.floorVal > 0) {
+        bonusById.set(part.id, -1);
+        remainderUnits += 1;
+      }
+    }
   }
 
-  const result: Record<string, number> = {};
-  for (const e of entries) {
-    result[e.id] = 0;
-  }
   for (const part of exactParts) {
     const value = (part.floorVal + (bonusById.get(part.id) ?? 0)) * sign;
     result[part.id] = value === 0 ? 0 : value;
   }
+  return result;
+}
+
+/**
+ * Exact capped water-filling integer allocation using Largest Remainder Method.
+ * Allocates a non-negative integer `totalMinor` across entries subject to
+ * `0 <= alloc[id] <= cap` and `sum(alloc) === totalMinor`.
+ */
+export function allocateByWeightsWithCaps(
+  totalMinor: number,
+  entries: Array<{ id: string; weight: number; cap: number }>
+): Record<string, number> {
+  assertNonNegativeInt('totalMinor', totalMinor);
+  const result: Record<string, number> = {};
+  for (const e of entries) {
+    assertNonNegativeInt(`cap[${e.id}]`, e.cap);
+    if (!Number.isFinite(e.weight)) {
+      throw new Error(
+        `Weight for ${e.id} must be a finite number, received ${e.weight}`
+      );
+    }
+    result[e.id] = 0;
+  }
+
+  if (totalMinor === 0) {
+    return result;
+  }
+
+  let active = entries.filter((e) => e.weight > 0 && e.cap > 0);
+  const maxCapacity = active.reduce((acc, e) => acc + e.cap, 0);
+  if (totalMinor > maxCapacity) {
+    throw new Error(
+      `Cannot allocate ${totalMinor} across total cap ${maxCapacity}`
+    );
+  }
+
+  let remaining = totalMinor;
+  while (remaining > 0 && active.length > 0) {
+    const tentative = allocateByWeights(
+      remaining,
+      active.map((e) => ({ id: e.id, weight: e.weight }))
+    );
+
+    const overflowed = active.filter((e) => (tentative[e.id] ?? 0) > e.cap);
+    if (overflowed.length === 0) {
+      for (const e of active) {
+        result[e.id] = tentative[e.id] ?? 0;
+      }
+      remaining = 0;
+      break;
+    }
+
+    const overflowIds = new Set<string>();
+    for (const e of overflowed) {
+      result[e.id] = e.cap;
+      remaining -= e.cap;
+      overflowIds.add(e.id);
+    }
+    active = active.filter((e) => !overflowIds.has(e.id));
+  }
+
   return result;
 }
 
@@ -200,9 +334,11 @@ export function calculateExpenseBreakdown(
 ): ExpenseBreakdown {
   assertNonNegativeInt('subtotalMinor', expense.subtotalMinor);
   const taxMinor = expense.taxMinor ?? 0;
+  const includedTaxMinor = expense.includedTaxMinor ?? 0;
   const tipMinor = expense.tipMinor ?? 0;
   const discountMinor = expense.discountMinor ?? 0;
   const taxRefundMinor = expense.taxRefundMinor ?? 0;
+  const taxRefundBaseMinor = expense.taxRefundBaseMinor ?? 0;
   const fxFeeBps = expense.fxFeeBps ?? 0;
   const cashbackBps = expense.cashbackBps ?? 0;
   const cashbackFixedBase = expense.cashbackFixedBase ?? 0;
@@ -210,9 +346,11 @@ export function calculateExpenseBreakdown(
   const taxRefundMode = expense.taxRefundMode ?? 'proportional';
 
   assertNonNegativeInt('taxMinor', taxMinor);
+  assertNonNegativeInt('includedTaxMinor', includedTaxMinor);
   assertNonNegativeInt('tipMinor', tipMinor);
   assertNonNegativeInt('discountMinor', discountMinor);
   assertNonNegativeInt('taxRefundMinor', taxRefundMinor);
+  assertNonNegativeInt('taxRefundBaseMinor', taxRefundBaseMinor);
   assertNonNegativeInt('fxFeeBps', fxFeeBps);
   assertNonNegativeInt('cashbackBps', cashbackBps);
   assertNonNegativeInt('cashbackFixedBase', cashbackFixedBase);
@@ -233,6 +371,7 @@ export function calculateExpenseBreakdown(
 
   let baseBeforeFeeMinor: number;
   let effectiveFxRate = expense.fxRate;
+  let foreignTaxRefundBaseMinor = 0;
   if (
     expense.actualBaseBeforeFeeMinor !== undefined &&
     expense.actualBaseBeforeFeeMinor !== null
@@ -242,9 +381,14 @@ export function calculateExpenseBreakdown(
       expense.actualBaseBeforeFeeMinor
     );
     baseBeforeFeeMinor = expense.actualBaseBeforeFeeMinor;
-    if (netForeignMinor > 0) {
+    if (grossForeignMinor > 0) {
       effectiveFxRate = Number(
-        (baseBeforeFeeMinor / netForeignMinor).toFixed(4)
+        (baseBeforeFeeMinor / grossForeignMinor).toFixed(4)
+      );
+    }
+    if (taxRefundMinor > 0 && grossForeignMinor > 0) {
+      foreignTaxRefundBaseMinor = Math.round(
+        (baseBeforeFeeMinor * taxRefundMinor) / grossForeignMinor
       );
     }
   } else {
@@ -279,6 +423,8 @@ export function calculateExpenseBreakdown(
     const computed =
       baseBeforeFeeMinor +
       fxFeeBaseMinor -
+      foreignTaxRefundBaseMinor -
+      taxRefundBaseMinor -
       (cashbackShared ? cashbackBaseMinor : 0);
     finalBaseTotalMinor = Math.max(0, computed);
   }
@@ -296,7 +442,7 @@ export function calculateExpenseBreakdown(
     );
   } else if (expense.splitMode === 'shares') {
     const entries = Object.entries(expense.shares ?? {})
-      .filter(([, w]) => w > 0)
+      .filter(([, w]) => Number.isFinite(w) && w > 0)
       .map(([id, weight]) => ({ id, weight }));
     if (entries.length === 0) {
       throw new Error('shares split requires at least one positive share');
@@ -355,11 +501,18 @@ export function calculateExpenseBreakdown(
       weight: itemSubtotalByUser[id] ?? 0,
     }));
 
-    // Tax + tip - discount allocated proportionally to each member's item subtotal
+    // Tax + tip - discount allocated proportionally to each member's item subtotal;
+    // when subtotalMinor === 0 (e.g. ¥0 complimentary items + tip/tax), fall back to equal weights.
     const adjustmentForeign = taxMinor + tipMinor - discountMinor;
+    const hasPositiveSubtotalWeight = proportionalWeights.some(
+      (entry) => entry.weight > 0
+    );
+    const adjustmentWeights = hasPositiveSubtotalWeight
+      ? proportionalWeights
+      : userIds.map((id) => ({ id, weight: 1 }));
     const adjustmentAlloc = allocateByWeights(
       adjustmentForeign,
-      proportionalWeights
+      adjustmentWeights
     );
 
     const grossByUser: Record<string, number> = {};
@@ -368,18 +521,24 @@ export function calculateExpenseBreakdown(
         (itemSubtotalByUser[uid] ?? 0) + (adjustmentAlloc[uid] ?? 0);
     }
 
-    // Tax refund allocated either proportionally or equally across participants
-    const refundWeights =
-      taxRefundMode === 'equal'
-        ? userIds.map((id) => ({ id, weight: 1 }))
-        : userIds.map((id) => ({ id, weight: Math.max(0, grossByUser[id] ?? 0) }));
-    const refundAlloc = allocateByWeights(taxRefundMinor, refundWeights);
+    // Tax refund allocated either equally or proportionally via capped water-filling
+    // so 0 <= refund_u <= gross_u and sum(owedForeignMinor) === netForeignMinor always holds.
+    const refundEntries = userIds.map((id) => {
+      const cap = grossByUser[id] ?? 0;
+      return {
+        id,
+        weight: taxRefundMode === 'equal' ? 1 : cap,
+        cap,
+      };
+    });
+    const refundAlloc = allocateByWeightsWithCaps(
+      taxRefundMinor,
+      refundEntries
+    );
 
     for (const uid of userIds) {
-      foreignAllocation[uid] = Math.max(
-        0,
-        (grossByUser[uid] ?? 0) - (refundAlloc[uid] ?? 0)
-      );
+      foreignAllocation[uid] =
+        (grossByUser[uid] ?? 0) - (refundAlloc[uid] ?? 0);
     }
   } else {
     throw new Error(`Unsupported splitMode: ${String(expense.splitMode)}`);
@@ -420,15 +579,18 @@ export function calculateTripSettlement(
   options?: {
     mode?: SettlementMode;
     hubUserId?: string;
+    prepayments?: TripPrepayment[];
   }
 ): TripSettlementResult {
   const mode = options?.mode ?? 'minimal';
   const paidByUser = new Map<string, number>();
   const owedByUser = new Map<string, number>();
+  const prepaidNetByUser = new Map<string, number>();
 
   for (const m of members) {
     paidByUser.set(m.id, 0);
     owedByUser.set(m.id, 0);
+    prepaidNetByUser.set(m.id, 0);
   }
 
   let pendingSplitCount = 0;
@@ -451,7 +613,9 @@ export function calculateTripSettlement(
     }
 
     const breakdown = calculateExpenseBreakdown(exp);
-    totalGroupSpendBase += breakdown.finalBaseTotalMinor;
+    if (exp.visibility !== 'private') {
+      totalGroupSpendBase += breakdown.finalBaseTotalMinor;
+    }
 
     paidByUser.set(
       exp.paidBy,
@@ -466,20 +630,39 @@ export function calculateTripSettlement(
     }
   }
 
+  for (const p of options?.prepayments ?? []) {
+    assertNonNegativeInt('prepayment.amountBaseMinor', p.amountBaseMinor);
+    if (p.amountBaseMinor <= 0 || p.fromUserId === p.toUserId) continue;
+    prepaidNetByUser.set(
+      p.fromUserId,
+      (prepaidNetByUser.get(p.fromUserId) ?? 0) + p.amountBaseMinor
+    );
+    prepaidNetByUser.set(
+      p.toUserId,
+      (prepaidNetByUser.get(p.toUserId) ?? 0) - p.amountBaseMinor
+    );
+  }
+
   const memberNameMap = new Map(members.map((m) => [m.id, m.displayName]));
   const allUserIds = Array.from(
-    new Set([...paidByUser.keys(), ...owedByUser.keys()])
+    new Set([
+      ...paidByUser.keys(),
+      ...owedByUser.keys(),
+      ...prepaidNetByUser.keys(),
+    ])
   ).sort();
 
   const balances: MemberBalance[] = allUserIds.map((userId) => {
     const totalPaidBase = paidByUser.get(userId) ?? 0;
     const totalOwedBase = owedByUser.get(userId) ?? 0;
+    const prepaidNetBase = prepaidNetByUser.get(userId) ?? 0;
     return {
       userId,
       displayName: memberNameMap.get(userId) ?? userId,
       totalPaidBase,
       totalOwedBase,
-      netBalanceBase: totalPaidBase - totalOwedBase,
+      prepaidNetBase,
+      netBalanceBase: totalPaidBase - totalOwedBase + prepaidNetBase,
     };
   });
 
@@ -567,6 +750,7 @@ export function exportToTripExportV1(params: {
   targetUserId: string;
   members: MemberProfile[];
   expenses: ExpenseInput[];
+  prepayments?: TripPrepayment[];
   settlementMode?: SettlementMode;
   hubUserId?: string;
 }): TripExportV1Payload {
@@ -589,7 +773,7 @@ export function exportToTripExportV1(params: {
 
     const feeSuffix =
       (exp.fxFeeBps ?? 0) > 0
-        ? `（含手續費 ${((exp.fxFeeBps ?? 0) / 100).toFixed(1)}%）`
+        ? `（含手續費 ${Number(((exp.fxFeeBps ?? 0) / 100).toFixed(2))}%）`
         : '';
     const currencyPrefix =
       exp.currency === 'JPY'
@@ -618,6 +802,7 @@ export function exportToTripExportV1(params: {
     {
       mode: params.settlementMode,
       hubUserId: params.hubUserId,
+      prepayments: params.prepayments,
     }
   );
 
@@ -718,7 +903,7 @@ export function exportTripToCsv(params: {
       exp.currency,
       netForeign,
       exp.fxRate,
-      ((exp.fxFeeBps ?? 0) / 100).toFixed(2),
+      Number(((exp.fxFeeBps ?? 0) / 100).toFixed(2)),
       breakdown?.finalBaseTotalMinor ?? '',
       exp.paidBy ? (memberNameMap.get(exp.paidBy) ?? exp.paidBy) : '待確認',
       mySplit?.owedBaseMinor ?? 0,

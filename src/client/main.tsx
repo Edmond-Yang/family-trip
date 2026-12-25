@@ -1,7 +1,12 @@
 import { Component, StrictMode, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import { initAccentTheme } from './lib/accent-theme';
+import { installGlobalModalScrollLock } from './lib/modal-scroll-lock';
 import './index.css';
+
+initAccentTheme();
+installGlobalModalScrollLock();
 
 const RELOAD_GUARD_KEY = 'ft_chunk_reload_ts';
 
@@ -73,8 +78,7 @@ class AppErrorBoundary extends Component<
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="h-11 w-full rounded-2xl text-sm font-semibold text-white"
-              style={{ background: 'var(--brand)' }}
+              className="btn-soft-brand h-11 w-full rounded-2xl text-sm font-semibold transition cursor-pointer"
             >
               重新載入畫面
             </button>

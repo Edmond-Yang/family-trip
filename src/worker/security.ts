@@ -145,7 +145,7 @@ export function resolveRpConfig(reqUrl: string, env: Env): {
   return {
     rpID: env.RP_ID?.trim() || parsed.hostname,
     origin: env.RP_ORIGIN?.trim() || parsed.origin,
-    rpName: env.RP_NAME || 'Family Trip 2027',
+    rpName: env.RP_NAME || 'Kairos 旅遊助手',
   };
 }
 
@@ -171,6 +171,31 @@ export function buildClearSessionCookieHeader(reqUrl: string): string {
   const name = getSessionCookieName(reqUrl);
   const secureAttr = isHttpsUrl(reqUrl) ? '; Secure' : '';
   return `${name}=; Path=/; HttpOnly${secureAttr}; SameSite=Lax; Max-Age=0`;
+}
+
+export const GATE_COOKIE_TTL_SECONDS = 90 * 24 * 60 * 60;
+
+export function getGateCookieName(reqUrl: string): string {
+  return isHttpsUrl(reqUrl) ? '__Host-ft_gate' : 'ft_gate';
+}
+
+export async function computeGateToken(gateKey: string): Promise<string> {
+  return hmacSha512Base64Url('ft-gate-v1', gateKey);
+}
+
+export function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export function buildGateCookieHeader(reqUrl: string, token: string): string {
+  const name = getGateCookieName(reqUrl);
+  const secureAttr = isHttpsUrl(reqUrl) ? '; Secure' : '';
+  return `${name}=${token}; Path=/; HttpOnly${secureAttr}; SameSite=Lax; Max-Age=${GATE_COOKIE_TTL_SECONDS}`;
 }
 
 export function parseCookie(

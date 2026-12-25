@@ -11,15 +11,19 @@
     "run_worker_first": true
   },
   "vars": {
-    "RP_NAME": "Family Trip 2027",
+    "RP_NAME": "Kairos 旅遊助手",
     "GEMINI_MODEL": "gemini-helium",
-    "DEFAULT_FX_FEE_BPS": "150"
+    "DEFAULT_FX_FEE_BPS": "150",
+    "MAINTENANCE_MODE": "0"
+  },
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA"
   },
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "family-trip-db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "5927e459-c151-4e26-bd97-15d25e7633d0",
       "migrations_dir": "migrations"
     }
   ],

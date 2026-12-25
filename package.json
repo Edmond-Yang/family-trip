@@ -10,8 +10,8 @@
     "preview": "npm run build && wrangler dev --port 8787",
     "tunnel": "cloudflared tunnel --url http://127.0.0.1:8787",
     "typecheck": "tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest",
+    "test": "vitest run src",
+    "test:watch": "vitest src",
     "db:migrate:local": "wrangler d1 migrations apply family-trip-db --local",
     "db:reset:local": "rm -rf .wrangler/state/v3/d1 .wrangler/state/v3/r2 && npm run db:migrate:local",
     "db:migrate:remote": "wrangler d1 migrations apply family-trip-db --remote",
@@ -21,7 +21,9 @@
     "@simplewebauthn/browser": "^13.1.0",
     "@simplewebauthn/server": "^13.1.1",
     "hono": "^4.7.0",
+    "jsqr": "^1.4.0",
     "lucide-react": "^1.95.0",
+    "motion": "^15.0.3",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
@@ -36,7 +38,7 @@
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.3",
     "vite": "^6.1.0",
-    "vitest": "^3.0.5",
-    "wrangler": "^3.109.0"
+    "vitest": "^5.1.2",
+    "wrangler": "^4.172.1"
   }
 }

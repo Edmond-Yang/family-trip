@@ -1,52 +1,335 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
     --bg: #eceef2;
     --card: #f7f8fa;
     --subtle: #e5e9f0;
+    --sheet-surface: #f7f8fa;
     --border: rgba(24, 34, 53, 0.08);
     --ink: #182235;
     --muted: #5b667a;
     --brand: #2b5cd9;
+    --brand-fill: #2b5cd9;
+    --brand-text: #2249b5;
     --brand-soft: rgba(43, 92, 217, 0.11);
     --hero-from: #2448b0;
     --hero-to: #3366db;
     --pos: #047857;
-    --pos-text: #047857;
+    --pos-fill: #047857;
+    --pos-text: #046c4e;
     --pos-soft: rgba(4, 120, 87, 0.12);
-    --warn: #c86a14;
+    --warn: #9a4d09;
+    --warn-fill: #b45309;
     --warn-soft: rgba(200, 106, 20, 0.11);
-    --danger: #c82c3a;
-    --danger-soft: rgba(200, 44, 58, 0.1);
-    --nav: rgba(247, 248, 250, 0.94);
+    --danger: #9e3d45;
+    --danger-fill: #ae4952;
+    --danger-soft: rgba(174, 73, 82, 0.10);
+    --switch-on: #1f9d4c;
+    --switch-off: rgba(24, 34, 53, 0.28);
+    --nav: rgba(247, 248, 250, 0.50);
+    --popover: rgba(248, 249, 252, 0.66);
+    --glass-border: rgba(255, 255, 255, 0.65);
+    --glass-highlight: rgba(255, 255, 255, 0.78);
+    --glass-shadow: 0 10px 28px -8px rgba(15, 23, 42, 0.18), 0 2px 5px rgba(15, 23, 42, 0.07);
+    --tabbar-bg: rgba(255, 255, 255, 0.88);
+    --tabbar-border: rgba(24, 34, 53, 0.14);
+    --tabbar-shadow: 0 4px 16px -4px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.06);
+    --grabber: rgba(24, 34, 53, 0.18);
+    --ease-apple: cubic-bezier(0.32, 0.72, 0, 1);
+    --app-shell-h: 100dvh;
+    --mobile-tabbar-bottom: clamp(6px, env(safe-area-inset-bottom), 21px);
   }
 
   :root.dark {
     --bg: #0b0f17;
     --card: #141a26;
     --subtle: #1d2637;
+    --sheet-surface: #141a26;
     --border: rgba(255, 255, 255, 0.09);
     --ink: #f8fafc;
     --muted: #94a3b8;
-    --brand: #3b82f6;
+    --brand: #60a5fa;
+    --brand-fill: #2563eb;
+    --brand-text: #60a5fa;
     --brand-soft: rgba(59, 130, 246, 0.18);
     --hero-from: #1e3a8a;
-    --hero-to: #2563eb;
+    --hero-to: #1d4ed8;
     --pos: #059669;
+    --pos-fill: #047857;
     --pos-text: #34d399;
     --pos-soft: rgba(5, 150, 105, 0.18);
     --warn: #fbbf24;
+    --warn-fill: #b45309;
     --warn-soft: rgba(251, 191, 36, 0.14);
-    --danger: #f87171;
-    --danger-soft: rgba(248, 113, 113, 0.15);
-    --nav: rgba(20, 26, 38, 0.92);
+    --danger: #db868d;
+    --danger-fill: #9b474f;
+    --danger-soft: rgba(219, 134, 141, 0.14);
+    --switch-on: #30d158;
+    --switch-off: rgba(248, 250, 252, 0.28);
+    --nav: rgba(14, 19, 30, 0.46);
+    --popover: rgba(20, 26, 38, 0.58);
+    --glass-border: rgba(255, 255, 255, 0.14);
+    --glass-highlight: rgba(255, 255, 255, 0.12);
+    --glass-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.62), 0 2px 6px rgba(0, 0, 0, 0.35);
+    --tabbar-bg: rgba(24, 32, 48, 0.90);
+    --tabbar-border: rgba(255, 255, 255, 0.18);
+    --tabbar-shadow: 0 4px 18px -4px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.24);
+    --grabber: rgba(248, 250, 252, 0.22);
+  }
+
+  /* Personalized Accent Themes: 15 refined non-red Apple-inspired palettes (WCAG AA/AAA) */
+  :root[data-accent='cyan'] {
+    --brand: #0369a1;
+    --brand-fill: #0369a1;
+    --brand-text: #075985;
+    --brand-soft: rgba(3, 105, 161, 0.11);
+    --hero-from: #075985;
+    --hero-to: #0369a1;
+  }
+  :root.dark[data-accent='cyan'] {
+    --brand: #38bdf8;
+    --brand-fill: #0369a1;
+    --brand-text: #38bdf8;
+    --brand-soft: rgba(14, 165, 233, 0.18);
+    --hero-from: #0c4a6e;
+    --hero-to: #0369a1;
+  }
+
+  :root[data-accent='navy'] {
+    --brand: #1e407c;
+    --brand-fill: #1e407c;
+    --brand-text: #173366;
+    --brand-soft: rgba(30, 64, 124, 0.12);
+    --hero-from: #142c57;
+    --hero-to: #1e407c;
+  }
+  :root.dark[data-accent='navy'] {
+    --brand: #7aa7eb;
+    --brand-fill: #234b91;
+    --brand-text: #7aa7eb;
+    --brand-soft: rgba(35, 75, 145, 0.24);
+    --hero-from: #12264b;
+    --hero-to: #234b91;
+  }
+
+  :root[data-accent='indigo'] {
+    --brand: #4f46e5;
+    --brand-fill: #4f46e5;
+    --brand-text: #4338ca;
+    --brand-soft: rgba(79, 70, 229, 0.11);
+    --hero-from: #3730a3;
+    --hero-to: #4f46e5;
+  }
+  :root.dark[data-accent='indigo'] {
+    --brand: #818cf8;
+    --brand-fill: #4f46e5;
+    --brand-text: #818cf8;
+    --brand-soft: rgba(79, 70, 229, 0.20);
+    --hero-from: #312e81;
+    --hero-to: #4f46e5;
+  }
+
+  :root[data-accent='purple'] {
+    --brand: #7c3aed;
+    --brand-fill: #7c3aed;
+    --brand-text: #6d28d9;
+    --brand-soft: rgba(124, 58, 237, 0.11);
+    --hero-from: #5b21b6;
+    --hero-to: #7c3aed;
+  }
+  :root.dark[data-accent='purple'] {
+    --brand: #a78bfa;
+    --brand-fill: #7c3aed;
+    --brand-text: #a78bfa;
+    --brand-soft: rgba(139, 92, 246, 0.20);
+    --hero-from: #4c1d95;
+    --hero-to: #7c3aed;
+  }
+
+  :root[data-accent='plum'] {
+    --brand: #6b3fa0;
+    --brand-fill: #6b3fa0;
+    --brand-text: #583187;
+    --brand-soft: rgba(107, 63, 160, 0.11);
+    --hero-from: #4e2b78;
+    --hero-to: #6b3fa0;
+  }
+  :root.dark[data-accent='plum'] {
+    --brand: #c084fc;
+    --brand-fill: #6b3fa0;
+    --brand-text: #c084fc;
+    --brand-soft: rgba(107, 63, 160, 0.22);
+    --hero-from: #3f2263;
+    --hero-to: #6b3fa0;
+  }
+
+  :root[data-accent='teal'] {
+    --brand: #0e6e67;
+    --brand-fill: #0e6e67;
+    --brand-text: #0c5f59;
+    --brand-soft: rgba(14, 110, 103, 0.11);
+    --hero-from: #115e59;
+    --hero-to: #0f766e;
+  }
+  :root.dark[data-accent='teal'] {
+    --brand: #2dd4bf;
+    --brand-fill: #0f766e;
+    --brand-text: #2dd4bf;
+    --brand-soft: rgba(20, 184, 166, 0.18);
+    --hero-from: #134e4a;
+    --hero-to: #0f766e;
+  }
+
+  :root[data-accent='emerald'] {
+    --brand: #047857;
+    --brand-fill: #047857;
+    --brand-text: #04664a;
+    --brand-soft: rgba(4, 120, 87, 0.11);
+    --hero-from: #065f46;
+    --hero-to: #047857;
+  }
+  :root.dark[data-accent='emerald'] {
+    --brand: #34d399;
+    --brand-fill: #047857;
+    --brand-text: #34d399;
+    --brand-soft: rgba(4, 120, 87, 0.20);
+    --hero-from: #064e3b;
+    --hero-to: #047857;
+  }
+
+  :root[data-accent='sage'] {
+    --brand: #346b57;
+    --brand-fill: #346b57;
+    --brand-text: #295746;
+    --brand-soft: rgba(52, 107, 87, 0.12);
+    --hero-from: #244d3e;
+    --hero-to: #346b57;
+  }
+  :root.dark[data-accent='sage'] {
+    --brand: #7dd3b0;
+    --brand-fill: #2f6350;
+    --brand-text: #7dd3b0;
+    --brand-soft: rgba(52, 107, 87, 0.22);
+    --hero-from: #1d3f33;
+    --hero-to: #2f6350;
+  }
+
+  :root[data-accent='olive'] {
+    --brand: #4d6b2a;
+    --brand-fill: #4d6b2a;
+    --brand-text: #3f5a20;
+    --brand-soft: rgba(77, 107, 42, 0.11);
+    --hero-from: #38501d;
+    --hero-to: #4d6b2a;
+  }
+  :root.dark[data-accent='olive'] {
+    --brand: #a3c962;
+    --brand-fill: #4d6b2a;
+    --brand-text: #a3c962;
+    --brand-soft: rgba(77, 107, 42, 0.22);
+    --hero-from: #2c3f16;
+    --hero-to: #4d6b2a;
+  }
+
+  :root[data-accent='amber'] {
+    --brand: #9c5607;
+    --brand-fill: #9c5607;
+    --brand-text: #834605;
+    --brand-soft: rgba(156, 86, 7, 0.11);
+    --hero-from: #784205;
+    --hero-to: #9c5607;
+  }
+  :root.dark[data-accent='amber'] {
+    --brand: #fbbf24;
+    --brand-fill: #a15807;
+    --brand-text: #fbbf24;
+    --brand-soft: rgba(245, 158, 11, 0.18);
+    --hero-from: #683904;
+    --hero-to: #a15807;
+  }
+
+  :root[data-accent='bronze'] {
+    --brand: #8a5228;
+    --brand-fill: #8a5228;
+    --brand-text: #74431e;
+    --brand-soft: rgba(138, 82, 40, 0.11);
+    --hero-from: #693c1b;
+    --hero-to: #8a5228;
+  }
+  :root.dark[data-accent='bronze'] {
+    --brand: #d99b66;
+    --brand-fill: #8a5228;
+    --brand-text: #d99b66;
+    --brand-soft: rgba(138, 82, 40, 0.22);
+    --hero-from: #563116;
+    --hero-to: #8a5228;
+  }
+
+  :root[data-accent='taupe'] {
+    --brand: #64584f;
+    --brand-fill: #64584f;
+    --brand-text: #514740;
+    --brand-soft: rgba(100, 88, 79, 0.12);
+    --hero-from: #4a4039;
+    --hero-to: #64584f;
+  }
+  :root.dark[data-accent='taupe'] {
+    --brand: #c4b5a5;
+    --brand-fill: #64584f;
+    --brand-text: #c4b5a5;
+    --brand-soft: rgba(100, 88, 79, 0.24);
+    --hero-from: #3c342e;
+    --hero-to: #64584f;
+  }
+
+  :root[data-accent='steel'] {
+    --brand: #3b5978;
+    --brand-fill: #3b5978;
+    --brand-text: #2e4762;
+    --brand-soft: rgba(59, 89, 120, 0.12);
+    --hero-from: #2a425b;
+    --hero-to: #3b5978;
+  }
+  :root.dark[data-accent='steel'] {
+    --brand: #8fb2d4;
+    --brand-fill: #3b5978;
+    --brand-text: #8fb2d4;
+    --brand-soft: rgba(59, 89, 120, 0.24);
+    --hero-from: #22364b;
+    --hero-to: #3b5978;
+  }
+
+  :root[data-accent='slate'] {
+    --brand: #334155;
+    --brand-fill: #334155;
+    --brand-text: #273447;
+    --brand-soft: rgba(51, 65, 85, 0.12);
+    --hero-from: #1e293b;
+    --hero-to: #475569;
+  }
+  :root.dark[data-accent='slate'] {
+    --brand: #cbd5e1;
+    --brand-fill: #475569;
+    --brand-text: #cbd5e1;
+    --brand-soft: rgba(100, 116, 139, 0.22);
+    --hero-from: #1e293b;
+    --hero-to: #475569;
+  }
+
+  html {
+    height: 100%;
   }
 
   html,
   body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Noto Sans TC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
     background-color: var(--bg);
     color: var(--ink);
+    min-height: 100%;
     min-height: 100dvh;
     touch-action: manipulation;
     -webkit-text-size-adjust: 100%;
@@ -54,12 +337,43 @@
     transition: background-color 180ms ease, color 180ms ease;
   }
 
+  /* Defeat iOS Home Screen Standalone PWA black-translucent + viewport-fit=cover bug
+     where 100dvh / bottom:0 renders short by safe-area-inset-top (~62pt dead chin at bottom) */
+  @media (display-mode: standalone), (display-mode: fullscreen) {
+    :root {
+      --app-shell-h: 100vh;
+    }
+
+    html,
+    body {
+      min-height: 100vh;
+    }
+  }
+
+  [data-app-shell='true'][data-nav-layout='compact'] {
+    top: 0;
+    right: 0;
+    bottom: auto;
+    left: 0;
+    height: var(--app-shell-h, 100dvh);
+  }
+
+  :focus-visible {
+    outline: 2.5px solid var(--brand);
+    outline-offset: 2px;
+  }
+
   /* Prevent iPhone / iPad Safari auto-zoom when focusing inputs, textareas, or selects */
   @media (hover: none) and (pointer: coarse) {
-    input:not([type="checkbox"]):not([type="radio"]),
-    textarea,
-    select {
+    html:not([data-font-scale='large']) input:not([type="checkbox"]):not([type="radio"]):not(.text-4xl),
+    html:not([data-font-scale='large']) textarea,
+    html:not([data-font-scale='large']) select {
       font-size: 16px !important;
+    }
+    html[data-font-scale='large'] input:not([type="checkbox"]):not([type="radio"]):not(.text-4xl),
+    html[data-font-scale='large'] textarea,
+    html[data-font-scale='large'] select {
+      font-size: 19.5px !important;
     }
   }
 
@@ -69,61 +383,697 @@
   textarea {
     color: inherit;
   }
-}
 
-.safe-bottom-nav {
-  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
-}
-
-.safe-main-pad {
-  padding-bottom: calc(7.5rem + env(safe-area-inset-bottom));
-}
-
-:root {
-  --chat-surface: transparent;
-  --chat-border: none;
-}
-
-@media (min-width: 768px) {
-  .safe-main-pad {
-    padding-bottom: 1.5rem;
-  }
-
-  :root {
-    --chat-surface: var(--card);
-    --chat-border: 1px solid var(--border);
+  /* Tailwind v4 bare divide-y / divide-x defaults to currentColor (bright white in dark mode).
+     Use subtle theme hairlines by default while letting explicit divide-* utilities override. */
+  .divide-y > :not(:first-child),
+  .divide-y > :not(:last-child),
+  .divide-x > :not(:first-child),
+  .divide-x > :not(:last-child) {
+    border-color: var(--border);
   }
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+@utility safe-main-pad {
+  padding-bottom: calc(5.45rem + var(--mobile-tabbar-bottom));
 }
 
-@property --ai-glow-angle {
-  syntax: '<angle>';
-  inherits: false;
-  initial-value: 0deg;
+@utility safe-composer-pad {
+  padding-bottom: calc(3.85rem + var(--mobile-tabbar-bottom));
 }
 
-@keyframes aiRainbowSpin {
-  to {
-    --ai-glow-angle: 360deg;
+/* Rich Opaque Hero Cards + Opt-In Satin-Crystal Sheen (帳目 & 結算 Top Only) + Soft Diagonal Alpha-Fade Tinted Cards (buttons stay crisp & matte) */
+@layer components {
+  /* Standard colored hero cards (整趟總覽 / PriceCalc): rich 100% opaque light gradient & deep dark gradient with gentle white pearl sheen */
+  .colored-hero-card {
+    position: relative;
+    overflow: hidden;
+    isolation: isolate;
+    background:
+      radial-gradient(
+        108% 78% at 15% -24%,
+        rgba(255, 255, 255, 0.20) 0%,
+        rgba(255, 255, 255, 0.07) 38%,
+        transparent 64%
+      ),
+      linear-gradient(
+        136deg,
+        var(--hero-from) 0%,
+        color-mix(in srgb, var(--hero-to) 82%, var(--hero-from)) 100%
+      );
+    border: 1px solid rgba(255, 255, 255, 0.34);
+    box-shadow:
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.44),
+      0 14px 32px -14px color-mix(in srgb, var(--hero-from) 46%, transparent);
+  }
+
+  :root.dark .colored-hero-card {
+    background:
+      radial-gradient(
+        110% 80% at 15% -22%,
+        rgba(255, 255, 255, 0.18) 0%,
+        rgba(255, 255, 255, 0.06) 38%,
+        transparent 64%
+      ),
+      linear-gradient(
+        136deg,
+        color-mix(in srgb, var(--hero-from) 96%, transparent) 0%,
+        color-mix(in srgb, var(--hero-to) 78%, transparent) 54%,
+        color-mix(in srgb, var(--hero-to) 52%, transparent) 100%
+      );
+    border: 1px solid color-mix(in srgb, var(--brand) 30%, rgba(255, 255, 255, 0.22));
+    box-shadow:
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.30),
+      0 18px 36px -14px rgba(0, 0, 0, 0.58);
+  }
+
+  /* Opt-in luxury satin-crystal sheen for 帳目 top & 結算 top hero cards — enhanced white pearl luster */
+  .colored-hero-glossy {
+    background:
+      radial-gradient(
+        112% 84% at 14% -24%,
+        rgba(255, 255, 255, 0.27) 0%,
+        rgba(255, 255, 255, 0.105) 38%,
+        transparent 66%
+      ),
+      radial-gradient(
+        82% 72% at 92% 110%,
+        color-mix(in srgb, var(--hero-from) 34%, transparent) 0%,
+        transparent 62%
+      ),
+      linear-gradient(
+        136deg,
+        color-mix(in srgb, var(--hero-from) 90%, #000000 10%) 0%,
+        var(--hero-from) 42%,
+        color-mix(in srgb, var(--hero-to) 72%, var(--hero-from)) 100%
+      );
+    border: 1px solid rgba(255, 255, 255, 0.42);
+    box-shadow:
+      inset 0 1.25px 0.75px rgba(255, 255, 255, 0.64),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.10),
+      0 18px 36px -14px color-mix(in srgb, var(--hero-from) 50%, transparent),
+      0 4px 12px -4px rgba(15, 23, 42, 0.14);
+  }
+
+  .colored-hero-glossy::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    z-index: 0;
+    background: linear-gradient(
+      124deg,
+      rgba(255, 255, 255, 0.18) 0%,
+      rgba(255, 255, 255, 0.07) 28%,
+      rgba(255, 255, 255, 0) 52%,
+      rgba(255, 255, 255, 0.03) 76%,
+      rgba(255, 255, 255, 0.11) 100%
+    );
+  }
+
+  .colored-hero-glossy > * {
+    position: relative;
+    z-index: 1;
+  }
+
+  :root.dark .colored-hero-glossy {
+    background:
+      radial-gradient(
+        116% 88% at 15% -20%,
+        rgba(255, 255, 255, 0.24) 0%,
+        rgba(255, 255, 255, 0.09) 38%,
+        transparent 66%
+      ),
+      radial-gradient(
+        82% 72% at 90% 110%,
+        color-mix(in srgb, var(--brand) 24%, transparent) 0%,
+        transparent 64%
+      ),
+      linear-gradient(
+        136deg,
+        color-mix(in srgb, var(--hero-from) 96%, transparent) 0%,
+        color-mix(in srgb, var(--hero-to) 80%, transparent) 54%,
+        color-mix(in srgb, var(--hero-to) 54%, transparent) 100%
+      );
+    border: 1px solid color-mix(in srgb, var(--brand) 30%, rgba(255, 255, 255, 0.28));
+    box-shadow:
+      inset 0 1.25px 0.75px rgba(255, 255, 255, 0.42),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.28),
+      0 20px 40px -14px rgba(0, 0, 0, 0.62);
+  }
+
+  :root.dark .colored-hero-glossy::before {
+    background: linear-gradient(
+      124deg,
+      rgba(255, 255, 255, 0.16) 0%,
+      rgba(255, 255, 255, 0.065) 28%,
+      rgba(255, 255, 255, 0) 52%,
+      rgba(255, 255, 255, 0.025) 76%,
+      rgba(255, 255, 255, 0.105) 100%
+    );
+  }
+
+  /* Unified Apple Style-B Soft-Tinted Glass Buttons (WCAG AA >= 5.1:1 across all 15 themes in Light & Dark) */
+  .btn-soft-brand {
+    background:
+      radial-gradient(
+        120% 95% at 18% -22%,
+        rgba(255, 255, 255, 0.56) 0%,
+        rgba(255, 255, 255, 0.16) 42%,
+        transparent 66%
+      ),
+      linear-gradient(
+        145deg,
+        color-mix(in srgb, var(--brand) 20%, var(--card)) 0%,
+        color-mix(in srgb, var(--brand-soft) 100%, var(--card)) 52%,
+        color-mix(in srgb, var(--brand) 13%, var(--card)) 100%
+      );
+    border: 1px solid color-mix(in srgb, var(--brand) 36%, var(--border));
+    color: color-mix(in srgb, var(--brand-text, var(--brand)) 90%, #0f172a);
+    box-shadow:
+      0 8px 20px -10px color-mix(in srgb, var(--brand) 40%, transparent),
+      0 1px 2px rgba(15, 23, 42, 0.06),
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.88);
+  }
+
+  :root.dark .btn-soft-brand {
+    background:
+      radial-gradient(
+        120% 95% at 18% -22%,
+        rgba(255, 255, 255, 0.15) 0%,
+        rgba(255, 255, 255, 0.045) 42%,
+        transparent 66%
+      ),
+      linear-gradient(
+        145deg,
+        color-mix(in srgb, var(--brand) 24%, var(--card)) 0%,
+        color-mix(in srgb, var(--brand-soft) 100%, var(--card)) 52%,
+        color-mix(in srgb, var(--brand) 15%, var(--card)) 100%
+      );
+    border: 1px solid color-mix(in srgb, var(--brand) 42%, rgba(255, 255, 255, 0.15));
+    color: color-mix(in srgb, var(--brand-text, var(--brand)) 84%, #ffffff);
+    box-shadow:
+      0 8px 20px -10px color-mix(in srgb, var(--brand) 46%, rgba(0, 0, 0, 0.48)),
+      0 1px 2px rgba(0, 0, 0, 0.25),
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.26);
+  }
+
+  .btn-soft-pos {
+    background:
+      radial-gradient(
+        120% 95% at 18% -22%,
+        rgba(255, 255, 255, 0.56) 0%,
+        rgba(255, 255, 255, 0.16) 42%,
+        transparent 66%
+      ),
+      linear-gradient(
+        145deg,
+        color-mix(in srgb, var(--pos) 19%, var(--card)) 0%,
+        color-mix(in srgb, var(--pos-soft) 100%, var(--card)) 52%,
+        color-mix(in srgb, var(--pos) 12%, var(--card)) 100%
+      );
+    border: 1px solid color-mix(in srgb, var(--pos) 36%, var(--border));
+    color: color-mix(in srgb, var(--pos-text, var(--pos)) 90%, #0f172a);
+    box-shadow:
+      0 8px 20px -10px color-mix(in srgb, var(--pos) 38%, transparent),
+      0 1px 2px rgba(15, 23, 42, 0.06),
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.88);
+  }
+
+  :root.dark .btn-soft-pos {
+    background:
+      radial-gradient(
+        120% 95% at 18% -22%,
+        rgba(255, 255, 255, 0.15) 0%,
+        rgba(255, 255, 255, 0.045) 42%,
+        transparent 66%
+      ),
+      linear-gradient(
+        145deg,
+        color-mix(in srgb, var(--pos) 25%, var(--card)) 0%,
+        color-mix(in srgb, var(--pos-soft) 100%, var(--card)) 52%,
+        color-mix(in srgb, var(--pos) 15%, var(--card)) 100%
+      );
+    border: 1px solid color-mix(in srgb, var(--pos) 42%, rgba(255, 255, 255, 0.15));
+    color: color-mix(in srgb, var(--pos-text, var(--pos)) 84%, #ffffff);
+    box-shadow:
+      0 8px 20px -10px color-mix(in srgb, var(--pos) 44%, rgba(0, 0, 0, 0.48)),
+      0 1px 2px rgba(0, 0, 0, 0.25),
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.26);
+  }
+
+  .btn-soft-danger {
+    background:
+      radial-gradient(
+        120% 95% at 18% -22%,
+        rgba(255, 255, 255, 0.56) 0%,
+        rgba(255, 255, 255, 0.16) 42%,
+        transparent 66%
+      ),
+      linear-gradient(
+        145deg,
+        color-mix(in srgb, var(--danger) 19%, var(--card)) 0%,
+        color-mix(in srgb, var(--danger-soft) 100%, var(--card)) 52%,
+        color-mix(in srgb, var(--danger) 12%, var(--card)) 100%
+      );
+    border: 1px solid color-mix(in srgb, var(--danger) 36%, var(--border));
+    color: color-mix(in srgb, var(--danger) 90%, #0f172a);
+    box-shadow:
+      0 8px 20px -10px color-mix(in srgb, var(--danger) 36%, transparent),
+      0 1px 2px rgba(15, 23, 42, 0.06),
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.88);
+  }
+
+  :root.dark .btn-soft-danger {
+    background:
+      radial-gradient(
+        120% 95% at 18% -22%,
+        rgba(255, 255, 255, 0.15) 0%,
+        rgba(255, 255, 255, 0.045) 42%,
+        transparent 66%
+      ),
+      linear-gradient(
+        145deg,
+        color-mix(in srgb, var(--danger) 24%, var(--card)) 0%,
+        color-mix(in srgb, var(--danger-soft) 100%, var(--card)) 52%,
+        color-mix(in srgb, var(--danger) 14%, var(--card)) 100%
+      );
+    border: 1px solid color-mix(in srgb, var(--danger) 42%, rgba(255, 255, 255, 0.15));
+    color: color-mix(in srgb, var(--danger) 82%, #ffffff);
+    box-shadow:
+      0 8px 20px -10px color-mix(in srgb, var(--danger) 44%, rgba(0, 0, 0, 0.48)),
+      0 1px 2px rgba(0, 0, 0, 0.25),
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.26);
+  }
+
+  .btn-soft-warn {
+    background:
+      radial-gradient(
+        120% 95% at 18% -22%,
+        rgba(255, 255, 255, 0.56) 0%,
+        rgba(255, 255, 255, 0.16) 42%,
+        transparent 66%
+      ),
+      linear-gradient(
+        145deg,
+        color-mix(in srgb, var(--warn) 18%, var(--card)) 0%,
+        color-mix(in srgb, var(--warn-soft) 100%, var(--card)) 52%,
+        color-mix(in srgb, var(--warn) 12%, var(--card)) 100%
+      );
+    border: 1px solid color-mix(in srgb, var(--warn) 36%, var(--border));
+    color: color-mix(in srgb, var(--warn) 88%, #0f172a);
+    box-shadow:
+      0 8px 20px -10px color-mix(in srgb, var(--warn) 36%, transparent),
+      0 1px 2px rgba(15, 23, 42, 0.06),
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.88);
+  }
+
+  :root.dark .btn-soft-warn {
+    background:
+      radial-gradient(
+        120% 95% at 18% -22%,
+        rgba(255, 255, 255, 0.15) 0%,
+        rgba(255, 255, 255, 0.045) 42%,
+        transparent 66%
+      ),
+      linear-gradient(
+        145deg,
+        color-mix(in srgb, var(--warn) 22%, var(--card)) 0%,
+        color-mix(in srgb, var(--warn-soft) 100%, var(--card)) 52%,
+        color-mix(in srgb, var(--warn) 13%, var(--card)) 100%
+      );
+    border: 1px solid color-mix(in srgb, var(--warn) 40%, rgba(255, 255, 255, 0.15));
+    color: color-mix(in srgb, var(--warn) 84%, #ffffff);
+    box-shadow:
+      0 8px 20px -10px color-mix(in srgb, var(--warn) 42%, rgba(0, 0, 0, 0.48)),
+      0 1px 2px rgba(0, 0, 0, 0.25),
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.26);
+  }
+
+  :is(.btn-soft-brand, .btn-soft-pos, .btn-soft-danger, .btn-soft-warn):hover:not(:disabled) {
+    filter: brightness(1.025);
+  }
+
+  :root.dark :is(.btn-soft-brand, .btn-soft-pos, .btn-soft-danger, .btn-soft-warn):hover:not(:disabled) {
+    filter: brightness(1.07);
+  }
+
+  /* Soft tinted colored cards: smooth diagonal alpha fade (excluding tiny square icon badges) */
+  :is(div, section, article, aside, li, p):is(.rounded-xl, .rounded-2xl, .rounded-3xl):not(.h-7):not(.h-8):not(.h-9)[style*='background: var(--brand-soft' i]:not([style*='gradient']) {
+    background-color: transparent !important;
+    background-image: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--brand) 16%, transparent) 0%,
+      color-mix(in srgb, var(--brand) 9%, transparent) 52%,
+      color-mix(in srgb, var(--brand) 3%, transparent) 100%
+    ) !important;
+  }
+
+  :is(div, section, article, aside, li, p):is(.rounded-xl, .rounded-2xl, .rounded-3xl):not(.h-7):not(.h-8):not(.h-9)[style*='background: var(--pos-soft' i]:not([style*='gradient']) {
+    background-color: transparent !important;
+    background-image: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--pos) 16%, transparent) 0%,
+      color-mix(in srgb, var(--pos) 9%, transparent) 52%,
+      color-mix(in srgb, var(--pos) 3%, transparent) 100%
+    ) !important;
+  }
+
+  :is(div, section, article, aside, li, p):is(.rounded-xl, .rounded-2xl, .rounded-3xl):not(.h-7):not(.h-8):not(.h-9)[style*='background: var(--warn-soft' i]:not([style*='gradient']) {
+    background-color: transparent !important;
+    background-image: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--warn) 15%, transparent) 0%,
+      color-mix(in srgb, var(--warn) 8%, transparent) 52%,
+      color-mix(in srgb, var(--warn) 3%, transparent) 100%
+    ) !important;
+  }
+
+  :is(div, section, article, aside, li, p):is(.rounded-xl, .rounded-2xl, .rounded-3xl):not(.h-7):not(.h-8):not(.h-9)[style*='background: var(--danger-soft' i]:not([style*='gradient']) {
+    background-color: transparent !important;
+    background-image: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--danger) 15%, transparent) 0%,
+      color-mix(in srgb, var(--danger) 8%, transparent) 52%,
+      color-mix(in srgb, var(--danger) 3%, transparent) 100%
+    ) !important;
+  }
+
+  :root.dark :is(div, section, article, aside, li, p):is(.rounded-xl, .rounded-2xl, .rounded-3xl):not(.h-7):not(.h-8):not(.h-9)[style*='background: var(--brand-soft' i]:not([style*='gradient']) {
+    background-color: transparent !important;
+    background-image: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--brand) 24%, transparent) 0%,
+      color-mix(in srgb, var(--brand) 14%, transparent) 52%,
+      color-mix(in srgb, var(--brand) 5%, transparent) 100%
+    ) !important;
+  }
+
+  :root.dark :is(div, section, article, aside, li, p):is(.rounded-xl, .rounded-2xl, .rounded-3xl):not(.h-7):not(.h-8):not(.h-9)[style*='background: var(--pos-soft' i]:not([style*='gradient']) {
+    background-color: transparent !important;
+    background-image: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--pos) 24%, transparent) 0%,
+      color-mix(in srgb, var(--pos) 14%, transparent) 52%,
+      color-mix(in srgb, var(--pos) 5%, transparent) 100%
+    ) !important;
+  }
+
+  :root.dark :is(div, section, article, aside, li, p):is(.rounded-xl, .rounded-2xl, .rounded-3xl):not(.h-7):not(.h-8):not(.h-9)[style*='background: var(--warn-soft' i]:not([style*='gradient']) {
+    background-color: transparent !important;
+    background-image: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--warn) 22%, transparent) 0%,
+      color-mix(in srgb, var(--warn) 12%, transparent) 52%,
+      color-mix(in srgb, var(--warn) 4%, transparent) 100%
+    ) !important;
+  }
+
+  :root.dark :is(div, section, article, aside, li, p):is(.rounded-xl, .rounded-2xl, .rounded-3xl):not(.h-7):not(.h-8):not(.h-9)[style*='background: var(--danger-soft' i]:not([style*='gradient']) {
+    background-color: transparent !important;
+    background-image: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--danger) 22%, transparent) 0%,
+      color-mix(in srgb, var(--danger) 12%, transparent) 52%,
+      color-mix(in srgb, var(--danger) 4%, transparent) 100%
+    ) !important;
+  }
+
+  @media (prefers-contrast: more) {
+    .colored-hero-card,
+    :root.dark .colored-hero-card,
+    .colored-hero-glossy,
+    :root.dark .colored-hero-glossy {
+      background: var(--hero-from);
+      box-shadow: none;
+    }
+
+    .colored-hero-glossy::before,
+    :root.dark .colored-hero-glossy::before {
+      display: none;
+    }
+
+    :is(:root, :root.dark) :is(div, section, article, aside, li, p):is(.rounded-xl, .rounded-2xl, .rounded-3xl):not(.h-7):not(.h-8):not(.h-9)[style*='background: var(--brand-soft' i]:not([style*='gradient']) {
+      background-color: var(--brand-soft) !important;
+      background-image: none !important;
+    }
+
+    :is(:root, :root.dark) :is(div, section, article, aside, li, p):is(.rounded-xl, .rounded-2xl, .rounded-3xl):not(.h-7):not(.h-8):not(.h-9)[style*='background: var(--pos-soft' i]:not([style*='gradient']) {
+      background-color: var(--pos-soft) !important;
+      background-image: none !important;
+    }
+
+    :is(:root, :root.dark) :is(div, section, article, aside, li, p):is(.rounded-xl, .rounded-2xl, .rounded-3xl):not(.h-7):not(.h-8):not(.h-9)[style*='background: var(--warn-soft' i]:not([style*='gradient']) {
+      background-color: var(--warn-soft) !important;
+      background-image: none !important;
+    }
+
+    :is(:root, :root.dark) :is(div, section, article, aside, li, p):is(.rounded-xl, .rounded-2xl, .rounded-3xl):not(.h-7):not(.h-8):not(.h-9)[style*='background: var(--danger-soft' i]:not([style*='gradient']) {
+      background-color: var(--danger-soft) !important;
+      background-image: none !important;
+    }
   }
 }
 
-@keyframes aiShimmerSweep {
-  0% {
-    background-position: 120% 0;
-  }
-  100% {
-    background-position: -120% 0;
-  }
+/* Apple-style Translucent Frosted Top Bar with Soft Downward Background Bloom */
+.apple-topbar {
+  border-bottom: 0.5px solid color-mix(in srgb, var(--border) 55%, transparent);
+  padding-top: env(safe-area-inset-top);
 }
 
-@keyframes aiStepFade {
+.apple-topbar::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--nav) 78%, var(--card) 22%) 0%,
+    var(--nav) 66%,
+    color-mix(in srgb, var(--nav) 78%, transparent) 100%
+  );
+  -webkit-backdrop-filter: blur(26px) saturate(210%) brightness(1.03);
+  backdrop-filter: blur(26px) saturate(210%) brightness(1.03);
+  pointer-events: none;
+}
+
+:root.dark .apple-topbar::before {
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--nav) 78%, var(--card) 22%) 0%,
+    var(--nav) 66%,
+    color-mix(in srgb, var(--nav) 78%, transparent) 100%
+  );
+  -webkit-backdrop-filter: blur(28px) saturate(210%) brightness(0.96);
+  backdrop-filter: blur(28px) saturate(210%) brightness(0.96);
+}
+
+.apple-topbar::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 16px;
+  z-index: -2;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--bg) 32%, transparent) 0%,
+    color-mix(in srgb, var(--bg) 10%, transparent) 48%,
+    transparent 100%
+  );
+  -webkit-backdrop-filter: blur(10px) saturate(145%);
+  backdrop-filter: blur(10px) saturate(145%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, transparent 100%);
+}
+
+/* Apple HIG Liquid Glass — strictly for floating functional chrome (popovers, toasts, modal thumb rails) */
+.apple-glass {
+  background: var(--tabbar-bg);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  backdrop-filter: blur(24px) saturate(185%);
+  border: 1px solid var(--tabbar-border);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), var(--glass-shadow);
+}
+
+/* Apple HIG Floating Liquid Glass Bottom Tab Bar */
+.apple-tabbar {
+  background: var(--tabbar-bg);
+  -webkit-backdrop-filter: blur(26px) saturate(190%);
+  backdrop-filter: blur(26px) saturate(190%);
+  border: 1px solid var(--tabbar-border);
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 -0.5px 0 rgba(255, 255, 255, 0.22),
+    var(--tabbar-shadow);
+}
+
+/* Solid-floor fade behind & beneath the mobile floating pill so scrolled content
+   NEVER peeks out below the menu bar or around its lower rounded corners */
+.mobile-tabbar-floor {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0.35rem;
+  bottom: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    color-mix(in srgb, var(--bg) 68%, transparent) 30%,
+    color-mix(in srgb, var(--bg) 96%, transparent) 52%,
+    var(--bg) 64%,
+    var(--bg) 100%
+  );
+}
+
+.mobile-tabbar-floor::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 5rem;
+  background: var(--bg);
+  pointer-events: none;
+}
+
+/* Progressive scroll-edge fade + gentle blur rising above the mobile floating pill on scrolling tabs */
+.mobile-tabbar-scroll-fade {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: calc(var(--mobile-tabbar-bottom) + 5.35rem);
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    color-mix(in srgb, var(--bg) 18%, transparent) 22%,
+    color-mix(in srgb, var(--bg) 56%, transparent) 42%,
+    color-mix(in srgb, var(--bg) 88%, transparent) 60%,
+    var(--bg) 74%,
+    var(--bg) 100%
+  );
+  transition: opacity 160ms ease;
+}
+
+.mobile-tabbar-scroll-fade[data-active='false'] {
+  opacity: 0;
+}
+
+.mobile-tabbar-scroll-fade::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(7px) saturate(135%);
+  backdrop-filter: blur(7px) saturate(135%);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.45) 36%,
+    #000 68%,
+    #000 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.45) 36%,
+    #000 68%,
+    #000 100%
+  );
+}
+
+/* iOS 26 Liquid Glass Draggable Oval Lens (strictly 1D X-axis transform driven in rAF) */
+.liquid-glass-lens {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.92) 0%,
+    color-mix(in srgb, var(--brand-soft) 58%, rgba(255, 255, 255, 0.80)) 100%
+  );
+  -webkit-backdrop-filter: blur(12px) saturate(190%);
+  backdrop-filter: blur(12px) saturate(190%);
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.96),
+    inset 0 -1px 1px color-mix(in srgb, var(--brand) 14%, rgba(24, 34, 53, 0.06)),
+    0 0 0 0.75px color-mix(in srgb, var(--brand) 24%, rgba(255, 255, 255, 0.72)),
+    0 4px 14px -4px color-mix(in srgb, var(--brand) 22%, rgba(15, 23, 42, 0.14)),
+    0 1px 3px rgba(15, 23, 42, 0.06);
+  transform-origin: center center;
+  transition: box-shadow 140ms ease, background 140ms ease;
+}
+
+.liquid-glass-lens[data-dragging='true'] {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.97) 0%,
+    color-mix(in srgb, var(--brand-soft) 72%, rgba(255, 255, 255, 0.82)) 100%
+  );
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 1),
+    inset 0 -1px 1.5px color-mix(in srgb, var(--brand) 22%, rgba(24, 34, 53, 0.08)),
+    0 0 0 1px color-mix(in srgb, var(--brand) 36%, rgba(255, 255, 255, 0.88)),
+    0 8px 22px -4px color-mix(in srgb, var(--brand) 28%, rgba(15, 23, 42, 0.22)),
+    0 2px 5px rgba(15, 23, 42, 0.1);
+}
+
+:root.dark .liquid-glass-lens {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--brand-soft) 72%, rgba(36, 48, 70, 0.88)) 0%,
+    color-mix(in srgb, var(--brand-soft) 45%, rgba(22, 30, 46, 0.84)) 100%
+  );
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.30),
+    inset 0 -1px 1px color-mix(in srgb, var(--brand) 18%, rgba(0, 0, 0, 0.25)),
+    0 0 0 0.75px color-mix(in srgb, var(--brand) 38%, rgba(255, 255, 255, 0.18)),
+    0 6px 16px -4px rgba(0, 0, 0, 0.55),
+    0 0 12px -2px color-mix(in srgb, var(--brand) 24%, transparent);
+}
+
+:root.dark .liquid-glass-lens[data-dragging='true'] {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--brand-soft) 88%, rgba(48, 62, 90, 0.92)) 0%,
+    color-mix(in srgb, var(--brand-soft) 58%, rgba(26, 36, 54, 0.86)) 100%
+  );
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.44),
+    inset 0 -1px 1.5px color-mix(in srgb, var(--brand) 26%, rgba(0, 0, 0, 0.30)),
+    0 0 0 1px color-mix(in srgb, var(--brand) 50%, rgba(255, 255, 255, 0.28)),
+    0 10px 24px -4px rgba(0, 0, 0, 0.68),
+    0 0 16px -2px color-mix(in srgb, var(--brand) 38%, transparent);
+}
+
+/* Higher-contrast frosted popover menu for crisp text legibility */
+.apple-popover {
+  background: var(--popover);
+  -webkit-backdrop-filter: blur(18px) saturate(175%);
+  backdrop-filter: blur(18px) saturate(175%);
+  border: 0.5px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), var(--glass-shadow);
+}
+
+/* Apple iOS Sheet Grabber (36x5pt) & Tactile Sheet Motion */
+.apple-sheet-grabber {
+  width: 36px;
+  height: 5px;
+  margin-inline: auto;
+  border-radius: 9999px;
+  background: var(--grabber);
+  flex-shrink: 0;
+}
+
+@keyframes appleSheetIn {
   from {
     opacity: 0;
-    transform: translateY(2px);
+    transform: translateY(16px);
   }
   to {
     opacity: 1;
@@ -131,73 +1081,889 @@
   }
 }
 
-/* Apple Intelligence rainbow edge glow: strictly surrounds border, NEVER covers inner text */
-.ai-rainbow-frame {
+.apple-sheet {
+  animation: appleSheetIn 260ms var(--ease-apple) both;
+}
+
+/* Zero-blur desaturating matte scrim for focused expense sheets */
+.apple-sheet-scrim {
+  touch-action: none;
+  background: rgba(11, 15, 23, 0.70);
+  -webkit-backdrop-filter: saturate(0.22) contrast(0.88);
+  backdrop-filter: saturate(0.22) contrast(0.88);
+}
+
+[data-sheet-handle='true'] {
+  touch-action: none;
+}
+
+.dark .apple-sheet-scrim {
+  background: rgba(3, 6, 12, 0.78);
+  -webkit-backdrop-filter: saturate(0.20) contrast(0.86);
+  backdrop-filter: saturate(0.20) contrast(0.86);
+}
+
+/* Elevated modal sheet specular top hairline + crisp depth shadow + seamless mobile floor skirt */
+.apple-sheet-elevated {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.72),
+    0 -12px 42px rgba(0, 0, 0, 0.32);
+}
+
+.dark .apple-sheet-elevated {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 -12px 42px rgba(0, 0, 0, 0.54);
+}
+
+/* Mobile bottom-sheet floor skirt: paints unbroken --sheet-surface past bottom:0 so iOS Safari
+   bottom safe-area overhang, toolbar shift, and upward rubber-band stretch NEVER expose a color seam */
+.apple-bottom-sheet {
   position: relative;
+}
+
+@media (max-width: 639.98px) {
+  /* Fail-safe iOS Safari / Standalone PWA root canvas sync while any bottom sheet is open:
+     top status bar stays --bg while bottom safe-area / home-bar overhang matches --sheet-surface 100% */
+  html.sheet-surface-open {
+    background-color: var(--sheet-surface, var(--card)) !important;
+    background-image: linear-gradient(
+      to bottom,
+      var(--bg) 0%,
+      var(--bg) 38%,
+      var(--sheet-surface, var(--card)) 38%,
+      var(--sheet-surface, var(--card)) 100%
+    ) !important;
+    background-repeat: no-repeat !important;
+    background-size: 100% 100% !important;
+  }
+
+  html.sheet-surface-open body {
+    background-color: transparent !important;
+  }
+
+  .apple-bottom-sheet {
+    overflow: visible !important;
+    border-bottom-width: 0 !important;
+    border-bottom-left-radius: 0 !important;
+    border-bottom-right-radius: 0 !important;
+  }
+
+  @supports (overflow-x: clip) {
+    .apple-bottom-sheet {
+      overflow-x: clip !important;
+      overflow-y: visible !important;
+    }
+  }
+
+  .apple-bottom-sheet > :first-child {
+    border-top-left-radius: 28px;
+    border-top-right-radius: 28px;
+  }
+
+  .apple-bottom-sheet::after {
+    content: '';
+    position: absolute;
+    left: -1px;
+    right: -1px;
+    top: calc(100% - 2px);
+    height: 240px;
+    background: var(--sheet-surface, var(--card));
+    pointer-events: none;
+    z-index: 0;
+  }
+}
+
+@media (min-width: 640px) {
+  .apple-sheet-elevated {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.78),
+      0 24px 64px rgba(0, 0, 0, 0.38),
+      0 4px 16px rgba(0, 0, 0, 0.14);
+  }
+
+  .dark .apple-sheet-elevated {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.16),
+      0 24px 64px rgba(0, 0, 0, 0.64),
+      0 4px 16px rgba(0, 0, 0, 0.32);
+  }
+}
+
+:root {
+  --chat-surface: transparent;
+  --chat-border: none;
+  --chat-fade-bg: var(--bg);
+}
+
+[data-nav-layout='desktop'] {
+  --chat-surface: var(--card);
+  --chat-border: 1px solid var(--border);
+  --chat-fade-bg: var(--card);
+}
+
+/* AI Assistant Chat: Progressive blur + fade from above 靈感 down to 100% hidden at bottom of 對話框 */
+.chat-composer-fade-blur {
+  position: absolute;
+  top: 0;
+  bottom: -2px;
+  left: -1rem;
+  right: -1rem;
+  z-index: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    color-mix(in srgb, var(--chat-fade-bg) 16%, transparent) 20%,
+    color-mix(in srgb, var(--chat-fade-bg) 48%, transparent) 42%,
+    color-mix(in srgb, var(--chat-fade-bg) 82%, transparent) 66%,
+    color-mix(in srgb, var(--chat-fade-bg) 97%, transparent) 84%,
+    var(--chat-fade-bg) 93%,
+    var(--chat-fade-bg) 100%
+  );
+  transition: opacity 160ms ease;
+}
+
+@media (min-width: 640px) {
+  .chat-composer-fade-blur {
+    left: -1.5rem;
+    right: -1.5rem;
+  }
+}
+
+@media (min-width: 768px) {
+  [data-nav-layout='compact'] .chat-composer-fade-blur {
+    left: -2rem;
+    right: -2rem;
+  }
+  [data-nav-layout='desktop'] .chat-composer-fade-blur {
+    left: -1.25rem;
+    right: -1.25rem;
+  }
+}
+
+.chat-composer-fade-blur[data-active='false'] {
+  opacity: 0;
+}
+
+.chat-composer-fade-blur::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(10px) saturate(140%);
+  backdrop-filter: blur(10px) saturate(140%);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.30) 26%,
+    rgba(0, 0, 0, 0.76) 56%,
+    #000 82%,
+    #000 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.30) 26%,
+    rgba(0, 0, 0, 0.76) 56%,
+    #000 82%,
+    #000 100%
+  );
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes voiceWave {
+  0%,
+  100% {
+    transform: scaleY(0.32);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.voice-wave-bar {
+  width: 3px;
+  border-radius: 9999px;
+  transform-origin: center;
+  animation: voiceWave 0.9s ease-in-out infinite;
+}
+
+@keyframes aiSiriOrbit {
+  0% {
+    transform: translate(-50%, -50%) rotate(0deg);
+  }
+  100% {
+    transform: translate(-50%, -50%) rotate(360deg);
+  }
+}
+
+@keyframes aiSiriOrbitCCW {
+  0% {
+    transform: translate(-50%, -50%) rotate(360deg);
+  }
+  100% {
+    transform: translate(-50%, -50%) rotate(0deg);
+  }
+}
+
+@keyframes aiHaloWanderX {
+  0% {
+    transform: translate(-6px, -2px) scale(0.98);
+    opacity: 0.64;
+  }
+  28% {
+    transform: translate(11px, 2px) scale(1.06);
+    opacity: 0.84;
+  }
+  56% {
+    transform: translate(-4px, 3px) scale(1.02);
+    opacity: 0.7;
+  }
+  80% {
+    transform: translate(9px, -3px) scale(1.05);
+    opacity: 0.82;
+  }
+  100% {
+    transform: translate(-6px, -2px) scale(0.98);
+    opacity: 0.64;
+  }
+}
+
+@keyframes aiHaloOrbitCW {
+  0% {
+    transform: translate(0px, -7px) scale(1.01);
+    opacity: 0.68;
+  }
+  25% {
+    transform: translate(11px, 0px) scale(1.06);
+    opacity: 0.84;
+  }
+  50% {
+    transform: translate(0px, 7px) scale(1.02);
+    opacity: 0.7;
+  }
+  75% {
+    transform: translate(-6px, 0px) scale(1.04);
+    opacity: 0.78;
+  }
+  100% {
+    transform: translate(0px, -7px) scale(1.01);
+    opacity: 0.68;
+  }
+}
+
+@keyframes aiHaloOrbitCCW {
+  0% {
+    transform: translate(0px, 6px) scale(1.01);
+    opacity: 0.62;
+  }
+  25% {
+    transform: translate(10px, -2px) scale(1.06);
+    opacity: 0.8;
+  }
+  50% {
+    transform: translate(-2px, -6px) scale(1.02);
+    opacity: 0.66;
+  }
+  75% {
+    transform: translate(-6px, 2px) scale(1.04);
+    opacity: 0.74;
+  }
+  100% {
+    transform: translate(0px, 6px) scale(1.01);
+    opacity: 0.62;
+  }
+}
+
+@keyframes aiDotBounce {
+  0%,
+  72%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.42;
+  }
+  36% {
+    transform: translateY(-3.5px);
+    opacity: 1;
+  }
+}
+
+@keyframes aiShimmerSweep {
+  0% {
+    background-position: 140% 0;
+  }
+  100% {
+    background-position: -140% 0;
+  }
+}
+
+@keyframes aiStepFade {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Apple Intelligence / New Siri Orbiting & Wandering Rainbow Capsule */
+.ai-glow-stage {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 24px;
+  margin: -2px 0;
+  overflow: visible;
+}
+
+.ai-glow-stage-left {
+  justify-content: flex-start;
+  padding: 20px 24px 20px 18px;
+  margin: -2px 0 -2px -2px;
+}
+
+.ai-glow-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 9999px;
   isolation: isolate;
 }
 
-.ai-rainbow-frame::before {
-  content: '';
+/* Outer ambient glow: balanced blue/purple/pink/orange halo with controlled roam inside scrollports */
+.ai-glow-halo {
   position: absolute;
-  inset: -1.5px;
-  border-radius: inherit;
-  padding: 2px;
-  background: conic-gradient(
-    from var(--ai-glow-angle),
-    #38bdf8,
-    #6366f1,
-    #c084fc,
-    #f472b6,
-    #fb923c,
-    #38bdf8
-  );
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-  animation: aiRainbowSpin 2.4s linear infinite;
+  inset: -4px;
+  z-index: 0;
+  border-radius: 9999px;
   pointer-events: none;
-  z-index: 2;
+  transform: translateZ(0);
+  filter: blur(11px) saturate(1.24);
 }
 
-.ai-rainbow-frame::after {
-  content: '';
+.ai-glow-halo-a,
+.ai-glow-halo-b,
+.ai-glow-halo-c {
   position: absolute;
-  inset: -2px;
-  border-radius: inherit;
-  background: conic-gradient(
-    from var(--ai-glow-angle),
-    rgba(56, 189, 248, 0.5),
-    rgba(99, 102, 241, 0.5),
-    rgba(192, 132, 252, 0.5),
-    rgba(244, 114, 182, 0.5),
-    rgba(251, 146, 60, 0.45),
-    rgba(56, 189, 248, 0.5)
+  inset: 0;
+  border-radius: 9999px;
+  will-change: transform, opacity;
+}
+
+.ai-glow-halo-a {
+  background: radial-gradient(
+    ellipse 66% 94% at 34% 50%,
+    rgba(59, 130, 246, 0.78),
+    rgba(139, 92, 246, 0.68) 44%,
+    rgba(192, 132, 252, 0.44) 74%,
+    transparent 100%
   );
-  filter: blur(10px);
-  opacity: 0.65;
-  animation: aiRainbowSpin 2.4s linear infinite;
+  animation: aiHaloWanderX 3.4s ease-in-out infinite;
+}
+
+.ai-glow-halo-b {
+  background: radial-gradient(
+    ellipse 66% 94% at 66% 50%,
+    rgba(244, 114, 182, 0.78),
+    rgba(251, 146, 60, 0.68) 46%,
+    rgba(253, 186, 116, 0.42) 76%,
+    transparent 100%
+  );
+  animation: aiHaloOrbitCW 4.2s linear infinite;
+}
+
+.ai-glow-halo-c {
+  background: radial-gradient(
+    ellipse 62% 90% at 50% 50%,
+    rgba(96, 165, 250, 0.7),
+    rgba(168, 85, 247, 0.6) 48%,
+    rgba(244, 114, 182, 0.44) 78%,
+    transparent 100%
+  );
+  animation: aiHaloOrbitCCW 5.1s linear infinite;
+}
+
+/* 2px capsule ring clipped cleanly with GPU-accelerated orbiting blue/purple/pink/orange beams */
+.ai-glow-ring {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 9999px;
+  padding: 2px;
+  overflow: hidden;
+  isolation: isolate;
+  transform: translateZ(0);
+  -webkit-clip-path: inset(0 round 9999px);
+  clip-path: inset(0 round 9999px);
+  -webkit-mask-image: -webkit-radial-gradient(white, black);
+  mask-image: radial-gradient(white, black);
+  background: rgba(139, 92, 246, 0.22);
+}
+
+.ai-glow-beam-1 {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 0;
+  width: max(360px, 150%);
+  aspect-ratio: 1;
+  background: conic-gradient(
+    from 0deg,
+    #4f8cff 0deg,
+    #8b5cf6 60deg,
+    #d946ef 122deg,
+    #f472b6 180deg,
+    #fb7185 236deg,
+    #fb923c 296deg,
+    #4f8cff 360deg
+  );
+  will-change: transform;
+  animation: aiSiriOrbit 2.1s linear infinite;
   pointer-events: none;
-  z-index: -1;
+}
+
+.ai-glow-beam-2 {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 0;
+  width: max(360px, 150%);
+  aspect-ratio: 1;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    rgba(255, 255, 255, 0.14) 18deg,
+    rgba(255, 255, 255, 0.96) 44deg,
+    rgba(255, 255, 255, 0.22) 64deg,
+    transparent 86deg,
+    transparent 180deg,
+    rgba(255, 255, 255, 0.1) 202deg,
+    rgba(255, 255, 255, 0.88) 226deg,
+    rgba(255, 255, 255, 0.18) 244deg,
+    transparent 266deg
+  );
+  mix-blend-mode: screen;
+  will-change: transform;
+  animation: aiSiriOrbitCCW 2.5s linear infinite;
+  pointer-events: none;
+}
+
+.ai-glow-pill-inner {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 9999px;
+  transform: translateZ(0);
+  padding: 8px 16px;
+  background: var(--card);
+}
+
+/* Monochrome 3 bouncing dots matching the text tone */
+.ai-bounce-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding-top: 2px;
+  flex-shrink: 0;
+}
+
+.ai-bounce-dot {
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 9999px;
+  background: var(--ink);
+  animation: aiDotBounce 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 .ai-shimmer-text {
   background: linear-gradient(
     110deg,
     var(--muted) 22%,
-    var(--ink) 50%,
-    var(--muted) 78%
+    var(--ink) 48%,
+    var(--muted) 74%
   );
-  background-size: 220% 100%;
+  background-size: 260% 100%;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
   -webkit-text-fill-color: transparent;
-  animation: aiShimmerSweep 1.85s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: aiShimmerSweep 1.9s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 .ai-step-fade {
-  animation: aiStepFade 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: aiStepFade 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Apple Music Replay-inspired Animated Mesh Aurora Stage */
+@keyframes replayDriftA {
+  0%,
+  100% {
+    transform: translate(-8%, -6%) scale(1);
+  }
+  50% {
+    transform: translate(12%, 10%) scale(1.14);
+  }
+}
+
+@keyframes replayDriftB {
+  0%,
+  100% {
+    transform: translate(10%, 8%) scale(1.06);
+  }
+  50% {
+    transform: translate(-12%, -10%) scale(0.94);
+  }
+}
+
+@keyframes replayDriftC {
+  0%,
+  100% {
+    transform: translate(4%, -10%) scale(0.96);
+  }
+  50% {
+    transform: translate(-8%, 12%) scale(1.12);
+  }
+}
+
+.replay-stage {
+  position: relative;
+  overflow: hidden;
+  border-radius: 28px;
+  isolation: isolate;
+  transform: translateZ(0);
+  box-shadow: 0 24px 60px -18px rgba(15, 23, 42, 0.45);
+}
+
+.replay-orb-1,
+.replay-orb-2,
+.replay-orb-3 {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  filter: blur(56px);
+  opacity: 0.52;
+  will-change: transform;
+}
+
+.replay-orb-1 {
+  top: -18%;
+  left: -14%;
+  width: 68%;
+  height: 68%;
+  animation: replayDriftA 9s ease-in-out infinite;
+}
+
+.replay-orb-2 {
+  right: -18%;
+  bottom: -16%;
+  width: 72%;
+  height: 72%;
+  animation: replayDriftB 11s ease-in-out infinite;
+}
+
+.replay-orb-3 {
+  top: 28%;
+  left: 24%;
+  width: 54%;
+  height: 54%;
+  opacity: 0.36;
+  animation: replayDriftC 13s ease-in-out infinite;
+}
+
+.replay-glass {
+  background: rgba(15, 23, 42, 0.44);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(20px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.replay-watermark {
+  mix-blend-mode: overlay;
+  color: rgba(255, 255, 255, 0.34);
+  -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.96) 0%, rgba(0, 0, 0, 0.74) 100%);
+  mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.96) 0%, rgba(0, 0, 0, 0.74) 100%);
+}
+
+/* Light-mode Replay card surface & high-contrast typography */
+.replay-stage-light {
+  color: #0f172a !important;
+  box-shadow: 0 20px 50px -18px rgba(15, 23, 42, 0.16);
+}
+.replay-stage-light .replay-orb-1,
+.replay-stage-light .replay-orb-2,
+.replay-stage-light .replay-orb-3 {
+  opacity: 0.42;
+}
+.replay-stage-light .replay-glass {
+  background: rgba(255, 255, 255, 0.82);
+  border-color: rgba(15, 23, 42, 0.1);
+  color: #0f172a;
+}
+.replay-stage-light .replay-watermark {
+  mix-blend-mode: multiply;
+  color: rgba(15, 23, 42, 0.11);
+}
+.replay-stage-light .text-white,
+.replay-stage-light .text-white\/95,
+.replay-stage-light .text-white\/90 {
+  color: #0f172a !important;
+}
+.replay-stage-light .text-white\/85,
+.replay-stage-light .text-white\/80,
+.replay-stage-light .text-white\/75 {
+  color: rgba(15, 23, 42, 0.84) !important;
+}
+.replay-stage-light .text-white\/70,
+.replay-stage-light .text-white\/65,
+.replay-stage-light .text-white\/60,
+.replay-stage-light .text-white\/55,
+.replay-stage-light .text-white\/50 {
+  color: rgba(15, 23, 42, 0.72) !important;
+}
+.replay-stage-light .bg-white\/55,
+.replay-stage-light .bg-white\/45 {
+  background-color: rgba(15, 23, 42, 0.45) !important;
+}
+.replay-stage-light .bg-white\/25,
+.replay-stage-light .bg-white\/20,
+.replay-stage-light .bg-white\/15 {
+  background-color: rgba(15, 23, 42, 0.12) !important;
+}
+.replay-stage-light .divide-white\/20 > :not(:first-child),
+.replay-stage-light .divide-white\/20 > :not(:last-child),
+.replay-stage-light .divide-white\/18 > :not(:first-child),
+.replay-stage-light .divide-white\/18 > :not(:last-child),
+.replay-stage-light .divide-white\/15 > :not(:first-child),
+.replay-stage-light .divide-white\/15 > :not(:last-child),
+.replay-stage-light .divide-white\/12 > :not(:first-child),
+.replay-stage-light .divide-white\/12 > :not(:last-child),
+.replay-stage-light .border-white\/20,
+.replay-stage-light .border-white\/18,
+.replay-stage-light .border-white\/15,
+.replay-stage-light .border-white\/12 {
+  border-color: rgba(15, 23, 42, 0.14) !important;
+}
+.replay-stage-light .bg-white {
+  background-color: #0f172a !important;
+}
+.replay-stage-light .ring-white\/50 {
+  --tw-ring-color: rgba(15, 23, 42, 0.25) !important;
+}
+.replay-stage-light .hover\:bg-white\/40:hover {
+  background-color: rgba(15, 23, 42, 0.12) !important;
+}
+
+/* Accessibility Media Queries (placed after surface & animation rules to win cascade cleanly) */
+@media (prefers-contrast: more) {
+  :root {
+    --border: rgba(24, 34, 53, 0.28);
+    --muted: #3f4a5c;
+    --danger: #842f37;
+    --danger-fill: #963b43;
+    --danger-soft: rgba(150, 59, 67, 0.14);
+    --nav: #f7f8fa;
+    --popover: #ffffff;
+    --glass-border: rgba(24, 34, 53, 0.28);
+    --tabbar-bg: #ffffff;
+    --tabbar-border: rgba(24, 34, 53, 0.32);
+    --grabber: rgba(24, 34, 53, 0.42);
+    --switch-off: rgba(24, 34, 53, 0.45);
+  }
+
+  :root.dark {
+    --border: rgba(255, 255, 255, 0.28);
+    --muted: #cbd5e1;
+    --danger: #e8a2a8;
+    --danger-fill: #a84f57;
+    --danger-soft: rgba(232, 162, 168, 0.18);
+    --nav: #141a26;
+    --popover: #141a26;
+    --glass-border: rgba(255, 255, 255, 0.32);
+    --tabbar-bg: #141a26;
+    --tabbar-border: rgba(255, 255, 255, 0.34);
+    --grabber: rgba(248, 250, 252, 0.48);
+    --switch-off: rgba(248, 250, 252, 0.45);
+  }
+
+  .apple-glass,
+  .apple-popover,
+  .apple-tabbar {
+    border-width: 1px;
+    border-color: var(--tabbar-border);
+  }
+
+  .liquid-glass-lens,
+  :root.dark .liquid-glass-lens {
+    box-shadow: 0 0 0 1.5px var(--brand);
+  }
+
+  .apple-sheet-scrim {
+    background: rgba(11, 15, 23, 0.84);
+  }
+
+  .apple-topbar::before,
+  :root.dark .apple-topbar::before {
+    background: var(--nav);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .apple-topbar::after,
+  .mobile-tabbar-scroll-fade::before,
+  .chat-composer-fade-blur::before {
+    display: none;
+  }
+
+  .dark .apple-sheet-scrim {
+    background: rgba(3, 6, 12, 0.90);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .apple-glass,
+  .apple-popover,
+  .apple-tabbar,
+  .apple-topbar::before,
+  :root.dark .apple-topbar::before,
+  .replay-glass,
+  .replay-stage-light .replay-glass {
+    background: var(--card);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .apple-topbar::after,
+  .mobile-tabbar-scroll-fade::before,
+  .chat-composer-fade-blur::before {
+    display: none;
+  }
+
+  .liquid-glass-lens,
+  :root.dark .liquid-glass-lens {
+    background: color-mix(in srgb, var(--brand-soft) 85%, var(--card));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .replay-stage:not(.replay-stage-light) .replay-glass {
+    background: rgba(15, 23, 42, 0.92);
+    border-color: rgba(255, 255, 255, 0.24);
+  }
+
+  .replay-stage-light .replay-glass {
+    background: var(--card);
+    border-color: var(--border);
+    color: #0f172a;
+  }
+
+  [class*="backdrop-blur"] {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+
+  .apple-sheet-scrim {
+    background: rgba(11, 15, 23, 0.88);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .dark .apple-sheet-scrim {
+    background: rgba(3, 6, 12, 0.92);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ai-glow-beam-1,
+  .ai-glow-beam-2,
+  .ai-glow-halo-a,
+  .ai-glow-halo-b,
+  .ai-glow-halo-c,
+  .ai-bounce-dot,
+  .ai-shimmer-text,
+  .ai-step-fade,
+  .replay-orb-1,
+  .replay-orb-2,
+  .replay-orb-3,
+  .apple-sheet,
+  .voice-wave-bar,
+  .animate-pulse,
+  .animate-ping,
+  .animate-bounce {
+    animation: none !important;
+  }
+
+  .ai-shimmer-text {
+    background: none;
+    color: var(--ink);
+    -webkit-text-fill-color: var(--ink);
+  }
+
+  html {
+    scroll-behavior: auto !important;
+  }
+
+  html,
+  body,
+  .apple-sheet,
+  .apple-tabbar,
+  .apple-glass,
+  .apple-popover,
+  .liquid-glass-lens,
+  .replay-stage > div {
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Global Large Font Mode (文字加大模式) */
+html[data-font-scale='large'] {
+  font-size: 19.5px;
+}
+
+html[data-font-scale='large'] .text-\[9px\] {
+  font-size: 11px !important;
+}
+
+html[data-font-scale='large'] .text-\[10px\] {
+  font-size: 12.5px !important;
+}
+
+html[data-font-scale='large'] .text-\[11px\] {
+  font-size: 13.5px !important;
+}
+
+html[data-font-scale='large'] .text-\[12px\] {
+  font-size: 14.5px !important;
+}
+
+html[data-font-scale='large'] .text-\[13px\] {
+  font-size: 15.5px !important;
+}
+
+html[data-font-scale='large'] .text-\[14px\] {
+  font-size: 17px !important;
+}
+
+html[data-font-scale='large'] .text-\[15px\] {
+  font-size: 18px !important;
+}
+
+html[data-font-scale='large'] .text-\[17px\] {
+  font-size: 20px !important;
+}
+
+html[data-font-scale='large'] .text-\[34px\] {
+  font-size: 38px !important;
 }

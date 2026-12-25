@@ -26,14 +26,14 @@ export interface AvatarPalette {
 
 export const AVATAR_PALETTES: AvatarPalette[] = [
   { id: 'cobalt', label: '鈷藍', bg: '#2563EB', fg: '#FFFFFF' },
-  { id: 'emerald', label: '翠綠', bg: '#059669', fg: '#FFFFFF' },
-  { id: 'amber', label: '琥珀', bg: '#D97706', fg: '#FFFFFF' },
+  { id: 'emerald', label: '翠綠', bg: '#047857', fg: '#FFFFFF' },
+  { id: 'amber', label: '琥珀', bg: '#b45309', fg: '#FFFFFF' },
   { id: 'rose', label: '玫瑰', bg: '#E11D48', fg: '#FFFFFF' },
   { id: 'violet', label: '紫羅蘭', bg: '#7C3AED', fg: '#FFFFFF' },
-  { id: 'teal', label: '青綠', bg: '#0D9488', fg: '#FFFFFF' },
-  { id: 'coral', label: '珊瑚', bg: '#EA580C', fg: '#FFFFFF' },
+  { id: 'teal', label: '青綠', bg: '#0f766e', fg: '#FFFFFF' },
+  { id: 'coral', label: '珊瑚', bg: '#c2410c', fg: '#FFFFFF' },
   { id: 'indigo', label: '靛青', bg: '#4F46E5', fg: '#FFFFFF' },
-  { id: 'sky', label: '晴空', bg: '#0284C7', fg: '#FFFFFF' },
+  { id: 'sky', label: '晴空', bg: '#0369a1', fg: '#FFFFFF' },
   { id: 'pink', label: '櫻粉', bg: '#DB2777', fg: '#FFFFFF' },
 ];
 
@@ -94,6 +94,29 @@ export function formatPresetAvatar(colorId: string, iconId: AvatarIconId): strin
   return `preset:${colorId}:${iconId}`;
 }
 
+export async function renderCroppedAvatar(
+  img: HTMLImageElement,
+  sx: number,
+  sy: number,
+  sSize: number,
+  size = 160
+): Promise<string> {
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('無法處理頭像圖片');
+  ctx.drawImage(img, sx, sy, sSize, sSize, 0, 0, size, size);
+
+  const webp = canvas.toDataURL('image/webp', 0.78);
+  if (webp.startsWith('data:image/webp') && webp.length <= 64_000) {
+    return webp;
+  }
+  const jpeg = canvas.toDataURL('image/jpeg', 0.78);
+  if (jpeg.length <= 64_000) return jpeg;
+  return canvas.toDataURL('image/jpeg', 0.55);
+}
+
 export async function compressAvatarFile(file: File): Promise<string> {
   const img = new Image();
   const objectUrl = URL.createObjectURL(file);
@@ -104,25 +127,10 @@ export async function compressAvatarFile(file: File): Promise<string> {
       img.src = objectUrl;
     });
 
-    const size = 160;
     const srcMin = Math.min(img.naturalWidth, img.naturalHeight);
     const sx = Math.floor((img.naturalWidth - srcMin) / 2);
     const sy = Math.floor((img.naturalHeight - srcMin) / 2);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('無法處理頭像圖片');
-    ctx.drawImage(img, sx, sy, srcMin, srcMin, 0, 0, size, size);
-
-    const webp = canvas.toDataURL('image/webp', 0.78);
-    if (webp.startsWith('data:image/webp') && webp.length <= 64_000) {
-      return webp;
-    }
-    const jpeg = canvas.toDataURL('image/jpeg', 0.78);
-    if (jpeg.length <= 64_000) return jpeg;
-    return canvas.toDataURL('image/jpeg', 0.55);
+    return await renderCroppedAvatar(img, sx, sy, srcMin, 160);
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
@@ -134,8 +142,8 @@ const SIZE_CLASSES: Record<
   AvatarSize,
   { box: string; icon: string; text: string }
 > = {
-  xs: { box: 'h-4 w-4', icon: 'h-2.5 w-2.5', text: 'text-[9px]' },
-  sm: { box: 'h-5 w-5', icon: 'h-3 w-3', text: 'text-[10px]' },
+  xs: { box: 'h-4 w-4', icon: 'h-2.5 w-2.5', text: 'text-[11px]' },
+  sm: { box: 'h-5 w-5', icon: 'h-3 w-3', text: 'text-[11px]' },
   md: { box: 'h-8 w-8', icon: 'h-4 w-4', text: 'text-xs' },
   lg: { box: 'h-11 w-11', icon: 'h-5 w-5', text: 'text-sm' },
   xl: { box: 'h-16 w-16', icon: 'h-7 w-7', text: 'text-xl' },
