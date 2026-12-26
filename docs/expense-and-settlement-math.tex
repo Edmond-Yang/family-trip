@@ -16,6 +16,10 @@
 \begin{document}
 \maketitle
 
+\noindent\fbox{\parbox{\dimexpr\textwidth-2\fboxsep-2\fboxrule\relax}{%
+\textbf{Implementation Sync Note:} \texttt{src/shared/ledger-math.ts} is the authoritative living specification and additionally supports informational \texttt{includedTaxMinor}, direct TWD tax refunds (\texttt{taxRefundBaseMinor}), upfront trip prepayments (\texttt{trip\_prepayments}), and scaled \texttt{BigInt} decimal share weights.}}
+\vspace{0.8em}
+
 \begin{abstract}
 This document specifies the exact integer-arithmetic accounting pipeline used by the Kairos travel expense-splitting application. It covers payer-specific foreign exchange (FX) and card-fee resolution, per-item versus whole-order discount handling, foreign-to-base currency conversion under both estimated and credit-card statement modes, exact integer allocation via the Largest Remainder (Hamilton) Method, all four expense splitting modes, and trip-level debt settlement.
 \end{abstract}

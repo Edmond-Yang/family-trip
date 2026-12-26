@@ -39,10 +39,15 @@ const LEFT_ACTION_WIDTH = 84;
 const SINGLE_RIGHT_WIDTH = 84;
 const DUAL_RIGHT_WIDTH = 148;
 const SNAP_THRESHOLD = 42;
+const CLOSE_DRAG_THRESHOLD = 22;
+const FLICK_VELOCITY = 0.24;
+const TAP_WOBBLE_TOLERANCE = 18;
 const FULL_PIN_THRESHOLD = 80;
 const LONG_PRESS_VISUAL_MS = 130;
 const LONG_PRESS_TRIGGER_MS = 420;
 const LONG_PRESS_MOVE_TOLERANCE = 8;
+
+let activeOpenExpenseRowCloseFn: (() => void) | null = null;
 
 export function SwipeableExpenseRow({
   expense,
@@ -64,9 +69,13 @@ export function SwipeableExpenseRow({
   const [dragging, setDragging] = useState(false);
   const [pressing, setPressing] = useState(false);
 
+  const rowRootRef = useRef<HTMLDivElement | null>(null);
   const startXRef = useRef(0);
   const startYRef = useRef(0);
   const startOffsetRef = useRef(0);
+  const lastXRef = useRef(0);
+  const lastTimeRef = useRef(0);
+  const velocityXRef = useRef(0);
   const axisRef = useRef<'none' | 'x' | 'y'>('none');
   const didSwipeRef = useRef(false);
   const didLongPressRef = useRef(false);
@@ -76,6 +85,51 @@ export function SwipeableExpenseRow({
   const longPressTimerRef = useRef<number | null>(null);
   const onPeekRef = useRef(onPeek);
   onPeekRef.current = onPeek;
+
+  const closeRow = useCallback(() => {
+    setDragging(false);
+    setOffsetX(0);
+  }, []);
+
+  // Ensure at most one row stays swiped open, and auto-close on outside tap or list scroll
+  useEffect(() => {
+    if (offsetX === 0) {
+      if (activeOpenExpenseRowCloseFn === closeRow) {
+        activeOpenExpenseRowCloseFn = null;
+      }
+      return;
+    }
+
+    if (
+      activeOpenExpenseRowCloseFn &&
+      activeOpenExpenseRowCloseFn !== closeRow
+    ) {
+      activeOpenExpenseRowCloseFn();
+    }
+    activeOpenExpenseRowCloseFn = closeRow;
+
+    const onDocPointerDown = (ev: PointerEvent) => {
+      const root = rowRootRef.current;
+      if (root && ev.target instanceof Node && !root.contains(ev.target)) {
+        closeRow();
+      }
+    };
+    const onDocScroll = () => {
+      if (!dragging) {
+        closeRow();
+      }
+    };
+
+    document.addEventListener('pointerdown', onDocPointerDown, true);
+    window.addEventListener('scroll', onDocScroll, true);
+    return () => {
+      document.removeEventListener('pointerdown', onDocPointerDown, true);
+      window.removeEventListener('scroll', onDocScroll, true);
+      if (activeOpenExpenseRowCloseFn === closeRow) {
+        activeOpenExpenseRowCloseFn = null;
+      }
+    };
+  }, [offsetX, dragging, closeRow]);
 
   const clearLongPressTimers = useCallback(() => {
     if (pressVisualTimerRef.current !== null) {
@@ -93,7 +147,16 @@ export function SwipeableExpenseRow({
     return () => clearLongPressTimers();
   }, [clearLongPressTimers]);
 
-  function clampOffset(val: number) {
+  function clampOffset(val: number, startOffset: number) {
+    // Directional zero-crossing lock:
+    // Closing an open right tray ([編輯 | 刪除]) stops cleanly at 0 and NEVER crosses into [釘選],
+    // and closing an open left tray ([釘選]) stops cleanly at 0 and NEVER crosses into [編輯 | 刪除].
+    if (startOffset < -10) {
+      return Math.max(-rightActionWidth - 12, Math.min(0, val));
+    }
+    if (startOffset > 10) {
+      return Math.max(0, Math.min(LEFT_ACTION_WIDTH + 12, val));
+    }
     return Math.max(
       -rightActionWidth - 12,
       Math.min(LEFT_ACTION_WIDTH + 12, val)
@@ -105,6 +168,9 @@ export function SwipeableExpenseRow({
     startXRef.current = e.clientX;
     startYRef.current = e.clientY;
     startOffsetRef.current = offsetX;
+    lastXRef.current = e.clientX;
+    lastTimeRef.current = performance.now();
+    velocityXRef.current = 0;
     axisRef.current = 'none';
     didSwipeRef.current = false;
     didLongPressRef.current = false;
@@ -170,7 +236,17 @@ export function SwipeableExpenseRow({
     }
 
     if (axisRef.current === 'x') {
-      setOffsetX(clampOffset(startOffsetRef.current + dx));
+      const now = performance.now();
+      const dt = now - lastTimeRef.current;
+      if (dt > 0) {
+        const instV = (e.clientX - lastXRef.current) / dt;
+        velocityXRef.current = velocityXRef.current * 0.35 + instV * 0.65;
+        lastXRef.current = e.clientX;
+        lastTimeRef.current = now;
+      }
+      setOffsetX(
+        clampOffset(startOffsetRef.current + dx, startOffsetRef.current)
+      );
     }
   }
 
@@ -188,6 +264,12 @@ export function SwipeableExpenseRow({
       capturedPointerIdRef.current = null;
     }
 
+    const dx = e.clientX - startXRef.current;
+    const dy = e.clientY - startYRef.current;
+    const startOffset = startOffsetRef.current;
+    const vx = velocityXRef.current;
+    velocityXRef.current = 0;
+
     if (axisRef.current !== 'x') {
       axisRef.current = 'none';
       return;
@@ -195,16 +277,62 @@ export function SwipeableExpenseRow({
     axisRef.current = 'none';
     setDragging(false);
 
-    if (offsetX >= FULL_PIN_THRESHOLD) {
+    // 1. Closing from an already-open right tray ([編輯 | 刪除], startOffset < -10):
+    // Any gentle right drag (>= 22px), right flick, or tap-with-wobble closes straight to 0 (never opens Pin).
+    if (startOffset < -10) {
+      const liveX = clampOffset(startOffset + dx, startOffset);
+      const isTapWobble = Math.hypot(dx, dy) < TAP_WOBBLE_TOLERANCE;
+      const shouldClose =
+        isTapWobble ||
+        liveX >= startOffset + CLOSE_DRAG_THRESHOLD ||
+        vx > FLICK_VELOCITY;
+      if (shouldClose) {
+        suppressClickUntilRef.current = performance.now() + 260;
+        didSwipeRef.current = false;
+        setOffsetX(0);
+      } else {
+        setOffsetX(-rightActionWidth);
+      }
+      return;
+    }
+
+    // 2. Closing or completing Pin from an already-open left tray ([釘選], startOffset > 10):
+    if (startOffset > 10) {
+      const liveX = clampOffset(startOffset + dx, startOffset);
+      if (dx > 18 && liveX >= FULL_PIN_THRESHOLD) {
+        suppressClickUntilRef.current = performance.now() + 260;
+        didSwipeRef.current = false;
+        setOffsetX(0);
+        onTogglePin();
+        return;
+      }
+      const isTapWobble = Math.hypot(dx, dy) < TAP_WOBBLE_TOLERANCE;
+      const shouldClose =
+        isTapWobble ||
+        liveX <= startOffset - CLOSE_DRAG_THRESHOLD ||
+        vx < -FLICK_VELOCITY;
+      if (shouldClose) {
+        suppressClickUntilRef.current = performance.now() + 260;
+        didSwipeRef.current = false;
+        setOffsetX(0);
+      } else {
+        setOffsetX(LEFT_ACTION_WIDTH);
+      }
+      return;
+    }
+
+    // 3. Starting from closed rest state (startOffset === 0):
+    const liveX = clampOffset(dx, 0);
+    if (liveX >= FULL_PIN_THRESHOLD) {
       setOffsetX(0);
       onTogglePin();
       return;
     }
-    if (offsetX >= SNAP_THRESHOLD) {
+    if (liveX >= SNAP_THRESHOLD || (vx > 0.32 && liveX >= 18)) {
       setOffsetX(LEFT_ACTION_WIDTH);
       return;
     }
-    if (offsetX <= -SNAP_THRESHOLD) {
+    if (liveX <= -SNAP_THRESHOLD || (vx < -0.32 && liveX <= -18)) {
       setOffsetX(-rightActionWidth);
       return;
     }
@@ -297,6 +425,7 @@ export function SwipeableExpenseRow({
 
   return (
     <div
+      ref={rowRootRef}
       className={`group relative overflow-hidden select-none ${
         isPending && !contained ? 'rounded-2xl' : ''
       }`}

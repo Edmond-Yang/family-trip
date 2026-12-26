@@ -1,7 +1,12 @@
 import type { Context, Hono } from 'hono';
+import { checkRateLimit, getExternalRequestUrl } from './security';
 import { resolvePrimaryDeviceContext } from './session';
 import type { AppDeps, AppVariables, Env } from './types';
-import { isWebPushConfigured, notifyUsersPush } from './web-push';
+import {
+  isAllowedWebPushEndpoint,
+  isWebPushConfigured,
+  notifyUsersPush,
+} from './web-push';
 
 function requireAuth(c: Context<{ Bindings: Env; Variables: AppVariables }>) {
   const user = c.get('authUser');
@@ -141,19 +146,49 @@ export function registerPushRoutes(
     const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
     const p256dh = typeof body.keys?.p256dh === 'string' ? body.keys.p256dh.trim() : '';
     const authKey = typeof body.keys?.auth === 'string' ? body.keys.auth.trim() : '';
+    const appOrigin = new URL(getExternalRequestUrl(c)).origin;
 
     if (
-      !endpoint.startsWith('https://') ||
-      endpoint.length > 2048 ||
+      !isAllowedWebPushEndpoint(endpoint, appOrigin) ||
       p256dh.length < 32 ||
-      authKey.length < 16
+      p256dh.length > 256 ||
+      !/^[A-Za-z0-9+/_=-]+$/.test(p256dh) ||
+      authKey.length < 16 ||
+      authKey.length > 128 ||
+      !/^[A-Za-z0-9+/_=-]+$/.test(authKey)
     ) {
-      return c.json({ error: '無效的推播訂閱資料' }, 400);
+      return c.json({ error: '無效的推播訂閱資料或不受信任的推播端點' }, 400);
     }
 
     await ensurePushSubscriptionsTable(c.env.DB);
     const nowIso = deps.now().toISOString();
     const deviceLabel = (body.deviceLabel || auth.session.deviceLabel || '已登入裝置').slice(0, 64);
+
+    // Block cross-user endpoint hijacking if the endpoint is actively bound to another logged-in user
+    const existingOwner = await c.env.DB.prepare(
+      `SELECT ps.user_id, ps.session_id, s.revoked_at, s.expires_at
+       FROM push_subscriptions ps
+       LEFT JOIN sessions s ON s.id = ps.session_id
+       WHERE ps.endpoint = ?`
+    )
+      .bind(endpoint)
+      .first<{
+        user_id: string;
+        session_id: string | null;
+        revoked_at: string | null;
+        expires_at: string | null;
+      }>();
+
+    if (existingOwner && existingOwner.user_id !== auth.user.id) {
+      const otherSessionStillActive =
+        existingOwner.session_id === null ||
+        (existingOwner.revoked_at === null &&
+          typeof existingOwner.expires_at === 'string' &&
+          existingOwner.expires_at > nowIso);
+      if (otherSessionStillActive) {
+        return c.json({ error: '此推播端點已綁定其他登入中的帳號' }, 409);
+      }
+    }
 
     // Replace any stale endpoint previously bound to this same login session
     await c.env.DB.prepare(
@@ -274,13 +309,31 @@ export function registerPushRoutes(
       );
     }
 
+    const now = deps.now();
+    const testLimit = await checkRateLimit(
+      c.env.DB,
+      `push_test:${auth.user.id}`,
+      5,
+      60,
+      now
+    );
+    if (!testLimit.allowed) {
+      return c.json({ error: '測試通知發送過於頻繁，請稍候再試' }, 429);
+    }
+
     await ensurePushSubscriptionsTable(c.env.DB);
-    const result = await notifyUsersPush(c.env.DB, c.env, [auth.user.id], {
-      title: 'Kairos 旅遊助手 · 測試通知',
-      body: `${auth.user.displayName}，這台裝置已成功啟用系統推播通知！`,
-      url: '/',
-      tag: 'family-trip-test',
-    });
+    const result = await notifyUsersPush(
+      c.env.DB,
+      c.env,
+      [auth.user.id],
+      {
+        title: 'Kairos 旅遊助手 · 測試通知',
+        body: `${auth.user.displayName}，這台裝置已成功啟用系統推播通知！`,
+        url: '/',
+        tag: 'family-trip-test',
+      },
+      now.toISOString()
+    );
 
     if (result.sent === 0) {
       return c.json(

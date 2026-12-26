@@ -402,6 +402,78 @@
   padding-bottom: calc(3.85rem + var(--mobile-tabbar-bottom));
 }
 
+/* Responsive Wide-Display Shell System: Laptop (13"–16") -> 24" -> 27" 5K (2560px) -> 32" 6K/4K (3008px–3840px) */
+.kairos-shell-container {
+  width: 100%;
+  max-width: 72rem;
+}
+
+@media (min-width: 1280px) {
+  .kairos-shell-container {
+    max-width: min(84rem, calc(100vw - 3rem));
+  }
+}
+
+@media (min-width: 1536px) {
+  .kairos-shell-container {
+    max-width: min(98rem, calc(100vw - 5rem));
+  }
+}
+
+@media (min-width: 1920px) {
+  .kairos-shell-container {
+    max-width: min(114rem, calc(100vw - 7rem));
+  }
+}
+
+@media (min-width: 2400px) {
+  .kairos-shell-container {
+    max-width: min(136rem, calc(100vw - 9rem));
+  }
+}
+
+@media (min-width: 2960px) {
+  .kairos-shell-container {
+    max-width: min(168rem, calc(100vw - 12rem));
+  }
+}
+
+/* Responsive AI Chat Stage Width: scales smoothly with 13"–32" displays while preserving readable measure */
+.kairos-chat-container {
+  width: 100%;
+  max-width: 56rem;
+}
+
+@media (min-width: 1280px) {
+  .kairos-chat-container {
+    max-width: 66rem;
+  }
+}
+
+@media (min-width: 1536px) {
+  .kairos-chat-container {
+    max-width: 76rem;
+  }
+}
+
+@media (min-width: 1920px) {
+  .kairos-chat-container {
+    max-width: 88rem;
+  }
+}
+
+@media (min-width: 2400px) {
+  .kairos-chat-container {
+    max-width: min(106rem, calc(100vw - 14rem));
+  }
+}
+
+@media (min-width: 2960px) {
+  .kairos-chat-container {
+    max-width: min(126rem, calc(100vw - 18rem));
+  }
+}
+
 /* Rich Opaque Hero Cards + Opt-In Satin-Crystal Sheen (帳目 & 結算 Top Only) + Soft Diagonal Alpha-Fade Tinted Cards (buttons stay crisp & matte) */
 @layer components {
   /* Standard colored hero cards (整趟總覽 / PriceCalc): rich 100% opaque light gradient & deep dark gradient with gentle white pearl sheen */
@@ -471,6 +543,7 @@
     box-shadow:
       inset 0 1.25px 0.75px rgba(255, 255, 255, 0.64),
       inset 0 -1px 0 rgba(0, 0, 0, 0.10),
+      0 -6px 24px -10px color-mix(in srgb, var(--hero-from) 34%, transparent),
       0 18px 36px -14px color-mix(in srgb, var(--hero-from) 50%, transparent),
       0 4px 12px -4px rgba(15, 23, 42, 0.14);
   }
@@ -520,6 +593,7 @@
     box-shadow:
       inset 0 1.25px 0.75px rgba(255, 255, 255, 0.42),
       inset 0 -1px 0 rgba(0, 0, 0, 0.28),
+      0 -8px 28px -10px color-mix(in srgb, var(--hero-from) 46%, transparent),
       0 20px 40px -14px rgba(0, 0, 0, 0.62);
   }
 
@@ -836,58 +910,65 @@
   }
 }
 
-/* Apple-style Translucent Frosted Top Bar with Soft Downward Background Bloom */
+/* Apple-style Progressive Fade & Blur Top Bar — Smooth downward dissolve with ZERO border seam so Hero Card ambient glow breathes freely */
 .apple-topbar {
-  border-bottom: 0.5px solid color-mix(in srgb, var(--border) 55%, transparent);
+  border-bottom: none;
   padding-top: env(safe-area-inset-top);
 }
 
 .apple-topbar::before {
   content: '';
   position: absolute;
-  inset: 0;
+  inset: 0 0 -22px 0;
   z-index: -1;
+  pointer-events: none;
   background: linear-gradient(
     to bottom,
-    color-mix(in srgb, var(--nav) 78%, var(--card) 22%) 0%,
-    var(--nav) 66%,
-    color-mix(in srgb, var(--nav) 78%, transparent) 100%
+    var(--bg) 0%,
+    color-mix(in srgb, var(--bg) 94%, transparent) 34%,
+    color-mix(in srgb, var(--bg) 74%, transparent) 56%,
+    color-mix(in srgb, var(--bg) 36%, transparent) 76%,
+    color-mix(in srgb, var(--bg) 10%, transparent) 90%,
+    transparent 100%
   );
-  -webkit-backdrop-filter: blur(26px) saturate(210%) brightness(1.03);
-  backdrop-filter: blur(26px) saturate(210%) brightness(1.03);
-  pointer-events: none;
 }
 
 :root.dark .apple-topbar::before {
   background: linear-gradient(
     to bottom,
-    color-mix(in srgb, var(--nav) 78%, var(--card) 22%) 0%,
-    var(--nav) 66%,
-    color-mix(in srgb, var(--nav) 78%, transparent) 100%
+    var(--bg) 0%,
+    color-mix(in srgb, var(--bg) 94%, transparent) 34%,
+    color-mix(in srgb, var(--bg) 74%, transparent) 56%,
+    color-mix(in srgb, var(--bg) 36%, transparent) 76%,
+    color-mix(in srgb, var(--bg) 10%, transparent) 90%,
+    transparent 100%
   );
-  -webkit-backdrop-filter: blur(28px) saturate(210%) brightness(0.96);
-  backdrop-filter: blur(28px) saturate(210%) brightness(0.96);
 }
 
 .apple-topbar::after {
   content: '';
   position: absolute;
-  left: 0;
-  right: 0;
-  top: 100%;
-  height: 16px;
+  inset: 0 0 -22px 0;
   z-index: -2;
   pointer-events: none;
-  background: linear-gradient(
+  -webkit-backdrop-filter: blur(18px) saturate(175%);
+  backdrop-filter: blur(18px) saturate(175%);
+  -webkit-mask-image: linear-gradient(
     to bottom,
-    color-mix(in srgb, var(--bg) 32%, transparent) 0%,
-    color-mix(in srgb, var(--bg) 10%, transparent) 48%,
+    #000 0%,
+    #000 38%,
+    rgba(0, 0, 0, 0.62) 60%,
+    rgba(0, 0, 0, 0.22) 80%,
     transparent 100%
   );
-  -webkit-backdrop-filter: blur(10px) saturate(145%);
-  backdrop-filter: blur(10px) saturate(145%);
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 0%, transparent 100%);
+  mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    #000 38%,
+    rgba(0, 0, 0, 0.62) 60%,
+    rgba(0, 0, 0, 0.22) 80%,
+    transparent 100%
+  );
 }
 
 /* Apple HIG Liquid Glass — strictly for floating functional chrome (popovers, toasts, modal thumb rails) */

@@ -1531,10 +1531,10 @@ export function TranslateTab({
                 duration: reducedMotion ? 0.01 : 0.16,
                 ease: APPLE_EASE,
               }}
-              className={`flex flex-1 min-h-0 w-full max-w-4xl 2xl:max-w-5xl flex-col ${
+              className={`kairos-chat-container flex flex-1 min-h-0 flex-col ${
                 compactNav
                   ? 'mx-auto'
-                  : 'mx-auto overflow-hidden rounded-3xl px-5 py-3.5 lg:p-5'
+                  : 'mx-auto overflow-hidden rounded-3xl px-5 py-3.5 lg:p-5 2xl:p-6'
               }`}
               style={{
                 background: 'var(--chat-surface)',
@@ -1626,7 +1626,7 @@ export function TranslateTab({
                       duration: reducedMotion ? 0.01 : 0.16,
                       ease: APPLE_EASE,
                     }}
-                    className="my-auto w-full max-w-2xl py-1 text-center space-y-2.5 sm:space-y-3.5 [@media(max-height:680px)]:space-y-2"
+                    className="my-auto w-full max-w-2xl 2xl:max-w-4xl min-[2400px]:max-w-5xl py-1 text-center space-y-2.5 sm:space-y-3.5 [@media(max-height:680px)]:space-y-2"
                   >
                     <div
                       className="mx-auto flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-2xl [@media(max-height:680px)]:hidden"
@@ -1742,7 +1742,7 @@ export function TranslateTab({
                         }`}
                       >
                         <div
-                          className={`max-w-[86%] md:max-w-[78%] space-y-2 rounded-2xl px-4 py-3 leading-relaxed ${textMain} ${
+                          className={`max-w-[86%] md:max-w-[78%] 2xl:max-w-[70%] space-y-2 rounded-2xl px-4 py-3 leading-relaxed ${textMain} ${
                             m.role === 'user'
                               ? 'rounded-br-md text-white'
                               : 'rounded-bl-md'
@@ -2425,7 +2425,7 @@ export function TranslateTab({
                   : 'pb-2'
               }`}
             >
-              <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12 xl:gap-6 lg:items-start">
+              <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12 xl:gap-6 2xl:gap-9 min-[2400px]:gap-12 lg:items-start">
                 {/* Unified Seamless Bilingual Card */}
                 <section
                   className="rounded-3xl overflow-visible lg:col-span-5 xl:col-span-4 lg:sticky lg:top-0"
@@ -2913,7 +2913,7 @@ export function TranslateTab({
                       duration: reducedMotion ? 0.01 : 0.16,
                       ease: APPLE_EASE,
                     }}
-                    className="grid grid-cols-2 gap-2.5 xl:grid-cols-3"
+                    className="grid grid-cols-2 gap-2.5 xl:grid-cols-3 min-[2200px]:grid-cols-4"
                   >
                     {visiblePhrases.customs.map((p) => (
                       <div

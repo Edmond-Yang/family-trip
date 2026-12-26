@@ -8,6 +8,20 @@ import './index.css';
 initAccentTheme();
 installGlobalModalScrollLock();
 
+// Warm PWA Service Worker early on startup so OS Web Push is ready on the very first tap without reopening
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  const registerSw = () => {
+    void navigator.serviceWorker
+      .register('/sw.js', { scope: '/' })
+      .catch(() => undefined);
+  };
+  if (document.readyState === 'complete') {
+    registerSw();
+  } else {
+    window.addEventListener('load', registerSw, { once: true });
+  }
+}
+
 const RELOAD_GUARD_KEY = 'ft_chunk_reload_ts';
 
 function tryAutoReloadOnce(): boolean {

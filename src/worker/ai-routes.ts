@@ -144,6 +144,12 @@ async function resolveUserAiCredentials(
       .bind(userId)
       .first<{ encrypted_value: string; provider?: string }>();
     if (ownRow?.encrypted_value) {
+      if (
+        env.DATA_ENCRYPTION_KEY?.trim() &&
+        !ownRow.encrypted_value.startsWith('enc:v1:')
+      ) {
+        throw new Error('Unencrypted AI secret rejected');
+      }
       const decrypted = (
         await decryptField(
           ownRow.encrypted_value,
@@ -179,6 +185,14 @@ async function resolveUserAiCredentials(
            AND g.status = 'active'
            AND g.expires_at > ?
            AND (g.max_calls = 0 OR g.used_calls < g.max_calls)
+           AND EXISTS (
+             SELECT 1 FROM trip_members tm_l
+             JOIN trip_members tm_b ON tm_l.trip_id = tm_b.trip_id
+             WHERE tm_l.user_id = g.lender_user_id
+               AND tm_b.user_id = g.borrower_user_id
+               AND tm_l.status = 'active'
+               AND tm_b.status = 'active'
+           )
          ORDER BY g.approved_at DESC, g.created_at DESC
          LIMIT 1`
       )
@@ -192,6 +206,12 @@ async function resolveUserAiCredentials(
       }>();
 
     if (grantRow?.encrypted_value && grantRow.lender_user_id) {
+      if (
+        env.DATA_ENCRYPTION_KEY?.trim() &&
+        !grantRow.encrypted_value.startsWith('enc:v1:')
+      ) {
+        throw new Error('Unencrypted AI grant secret rejected');
+      }
       const decrypted = (
         await decryptField(
           grantRow.encrypted_value,
@@ -217,7 +237,31 @@ async function resolveUserAiCredentials(
   return null;
 }
 
-async function consumeGrantCallIfNeeded(
+/**
+ * Atomically reserves 1 call against a borrowed AI grant BEFORE invoking any external AI provider,
+ * eliminating TOCTOU parallel quota-exhaustion races.
+ */
+async function reserveGrantCallIfNeeded(
+  db: D1Database,
+  grantId: string | null,
+  nowIso: string
+): Promise<boolean> {
+  if (!grantId) return true;
+  const res = await db
+    .prepare(
+      `UPDATE ai_key_grants
+       SET used_calls = used_calls + 1
+       WHERE id = ?
+         AND status = 'active'
+         AND expires_at > ?
+         AND (max_calls = 0 OR used_calls < max_calls)`
+    )
+    .bind(grantId, nowIso)
+    .run();
+  return (res.meta.changes ?? 0) === 1;
+}
+
+async function refundGrantCallIfNeeded(
   db: D1Database,
   grantId: string | null
 ): Promise<void> {
@@ -225,12 +269,16 @@ async function consumeGrantCallIfNeeded(
   await db
     .prepare(
       `UPDATE ai_key_grants
-       SET used_calls = used_calls + 1
-       WHERE id = ? AND status = 'active'`
+       SET used_calls = CASE WHEN used_calls > 0 THEN used_calls - 1 ELSE 0 END
+       WHERE id = ?`
     )
     .bind(grantId)
-    .run();
+    .run()
+    .catch(() => null);
 }
+
+const GRANT_EXHAUSTED_MSG =
+  '暫時借用的 AI 額度已用罄或授權已失效，請重新申請或綁定個人金鑰';
 
 export async function getUserAiStatus(
   db: D1Database,
@@ -277,6 +325,14 @@ export async function getUserAiStatus(
          AND g.status = 'active'
          AND g.expires_at > ?
          AND (g.max_calls = 0 OR g.used_calls < g.max_calls)
+         AND EXISTS (
+           SELECT 1 FROM trip_members tm_l
+           JOIN trip_members tm_b ON tm_l.trip_id = tm_b.trip_id
+           WHERE tm_l.user_id = g.lender_user_id
+             AND tm_b.user_id = g.borrower_user_id
+             AND tm_l.status = 'active'
+             AND tm_b.status = 'active'
+         )
        ORDER BY g.approved_at DESC, g.created_at DESC
        LIMIT 1`
     )
@@ -518,20 +574,57 @@ function normalizeMemberIdList(
   return out;
 }
 
-function toGeminiImageParts(
+const ALLOWED_AI_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/heic',
+  'image/heif',
+]);
+const MAX_AI_IMAGE_BASE64_LEN = 6_000_000; // ~4.5 MB binary per image
+
+function parseGeminiImageParts(
   rawImages: Array<{ mimeType?: string; dataUrl?: string }>
-): Array<{ inlineData: { mimeType: string; data: string } }> {
-  return rawImages
-    .slice(0, 4)
-    .map((img) => {
-      const dataUrl = img.dataUrl || '';
-      const commaIdx = dataUrl.indexOf(',');
-      const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
-      const mimeMatch = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
-      const mimeType = img.mimeType || mimeMatch?.[1] || 'image/jpeg';
-      return { inlineData: { mimeType, data: base64 } };
-    })
-    .filter((p) => p.inlineData.data.length > 0);
+): {
+  parts: Array<{ inlineData: { mimeType: string; data: string } }>;
+  error?: string;
+} {
+  const parts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
+  for (const img of rawImages.slice(0, 4)) {
+    const dataUrl = (img.dataUrl || '').trim();
+    if (!dataUrl) continue;
+    const commaIdx = dataUrl.indexOf(',');
+    const base64 = (commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl).replace(
+      /\s+/g,
+      ''
+    );
+    if (!base64) continue;
+    if (base64.length > MAX_AI_IMAGE_BASE64_LEN) {
+      return { parts: [], error: '單張圖片檔案過大，請壓縮至 4 MB 內再試' };
+    }
+    const mimeMatch = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/i);
+    const rawMime = (img.mimeType || mimeMatch?.[1] || 'image/jpeg')
+      .trim()
+      .toLowerCase();
+    const normalizedMime =
+      rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    if (!ALLOWED_AI_IMAGE_MIMES.has(normalizedMime)) {
+      return { parts: [], error: '不支援的圖片格式，請使用 JPEG、PNG、WebP 或 HEIC' };
+    }
+    parts.push({ inlineData: { mimeType: normalizedMime, data: base64 } });
+  }
+  return { parts };
+}
+
+function clampGrantInt(
+  raw: unknown,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
 }
 
 function parseAudioDataUrl(
@@ -826,7 +919,9 @@ export function registerAiRoutes(
     }>();
     const messages = (body.messages ?? []).slice(-6);
     const intent = body.intent ?? 'general';
-    const imageParts = toGeminiImageParts(body.images ?? []);
+    const imageParsed = parseGeminiImageParts(body.images ?? []);
+    if (imageParsed.error) return c.json({ error: imageParsed.error }, 400);
+    const imageParts = imageParsed.parts;
     const audioParsed = parseAudioDataUrl(body.audioDataUrl);
     if (audioParsed.error) return c.json({ error: audioParsed.error }, 400);
     const audioParts = audioParsed.parts;
@@ -837,6 +932,10 @@ export function registerAiRoutes(
       audioParts.length === 0
     ) {
       return c.json({ error: '請輸入想詢問的內容、錄製語音或附上照片' }, 400);
+    }
+
+    if (!(await reserveGrantCallIfNeeded(c.env.DB, creds.grantId, nowIso))) {
+      return c.json({ error: GRANT_EXHAUSTED_MSG, code: 'AI_KEY_REQUIRED' }, 403);
     }
 
     await ensureTripContextColumns(c.env.DB);
@@ -942,21 +1041,19 @@ export function registerAiRoutes(
         thinkingLevel: resolveTripThinkingLevel(trip?.ai_models_json),
       });
 
-      await Promise.all([
-        logAiUsage(c.env.DB, {
-          tripId,
-          userId: user.id,
-          action: hasImages ? 'translate_image' : 'translate_text',
-          model,
-          promptTokens: result.promptTokens,
-          outputTokens: result.outputTokens,
-          nowIso,
-        }),
-        consumeGrantCallIfNeeded(c.env.DB, creds.grantId),
-      ]);
+      await logAiUsage(c.env.DB, {
+        tripId,
+        userId: user.id,
+        action: hasImages ? 'translate_image' : 'translate_text',
+        model,
+        promptTokens: result.promptTokens,
+        outputTokens: result.outputTokens,
+        nowIso,
+      });
 
       return c.json({ reply: result.text, model, provider: creds.provider });
     } catch (err) {
+      await refundGrantCallIfNeeded(c.env.DB, creds.grantId);
       return c.json(
         { error: err instanceof Error ? err.message : 'AI 回覆失敗' },
         502
@@ -996,6 +1093,10 @@ export function registerAiRoutes(
     }>();
     const text = (body.text || '').trim().slice(0, 600);
     if (!text) return c.json({ error: '請輸入要翻譯的文字' }, 400);
+
+    if (!(await reserveGrantCallIfNeeded(c.env.DB, creds.grantId, nowIso))) {
+      return c.json({ error: GRANT_EXHAUSTED_MSG, code: 'AI_KEY_REQUIRED' }, 403);
+    }
 
     const targetLang: 'ja' | 'ko' | 'en' =
       body.targetLang === 'ko'
@@ -1041,18 +1142,15 @@ export function registerAiRoutes(
         thinkingLevel: resolveTripThinkingLevel(tripRow?.ai_models_json),
       });
 
-      await Promise.all([
-        logAiUsage(c.env.DB, {
-          tripId,
-          userId: user.id,
-          action: 'translate_text',
-          model,
-          promptTokens: result.promptTokens,
-          outputTokens: result.outputTokens,
-          nowIso,
-        }),
-        consumeGrantCallIfNeeded(c.env.DB, creds.grantId),
-      ]);
+      await logAiUsage(c.env.DB, {
+        tripId,
+        userId: user.id,
+        action: 'translate_text',
+        model,
+        promptTokens: result.promptTokens,
+        outputTokens: result.outputTokens,
+        nowIso,
+      });
 
       const parsed = parseGeminiJson<{
         detectedSourceLang?: string;
@@ -1074,6 +1172,7 @@ export function registerAiRoutes(
         provider: creds.provider,
       });
     } catch (err) {
+      await refundGrantCallIfNeeded(c.env.DB, creds.grantId);
       return c.json(
         { error: err instanceof Error ? err.message : '翻譯服務發生錯誤' },
         502
@@ -1119,6 +1218,10 @@ export function registerAiRoutes(
       );
     }
 
+    if (!(await reserveGrantCallIfNeeded(c.env.DB, creds.grantId, nowIso))) {
+      return c.json({ error: GRANT_EXHAUSTED_MSG, code: 'AI_KEY_REQUIRED' }, 403);
+    }
+
     const targetLang: 'ja' | 'ko' | 'en' =
       body.targetLang === 'ko'
         ? 'ko'
@@ -1159,18 +1262,15 @@ export function registerAiRoutes(
         thinkingLevel: resolveTripThinkingLevel(tripRow?.ai_models_json),
       });
 
-      await Promise.all([
-        logAiUsage(c.env.DB, {
-          tripId,
-          userId: user.id,
-          action: 'translate_text',
-          model,
-          promptTokens: result.promptTokens,
-          outputTokens: result.outputTokens,
-          nowIso,
-        }),
-        consumeGrantCallIfNeeded(c.env.DB, creds.grantId),
-      ]);
+      await logAiUsage(c.env.DB, {
+        tripId,
+        userId: user.id,
+        action: 'translate_text',
+        model,
+        promptTokens: result.promptTokens,
+        outputTokens: result.outputTokens,
+        nowIso,
+      });
 
       const parsed = parseGeminiJson<{
         detectedSourceLang?: string;
@@ -1190,6 +1290,7 @@ export function registerAiRoutes(
         provider: creds.provider,
       });
     } catch (err) {
+      await refundGrantCallIfNeeded(c.env.DB, creds.grantId);
       return c.json(
         { error: err instanceof Error ? err.message : '語音翻譯發生錯誤' },
         502
@@ -1239,6 +1340,10 @@ export function registerAiRoutes(
         : null;
     if (!text && !hasAudio) {
       return c.json({ error: '請輸入消費描述或錄製語音' }, 400);
+    }
+
+    if (!(await reserveGrantCallIfNeeded(c.env.DB, creds.grantId, nowIso))) {
+      return c.json({ error: GRANT_EXHAUSTED_MSG, code: 'AI_KEY_REQUIRED' }, 403);
     }
 
     const parts: Array<
@@ -1300,18 +1405,15 @@ export function registerAiRoutes(
         thinkingLevel: resolveTripThinkingLevel(trip?.ai_models_json),
       });
 
-      await Promise.all([
-        logAiUsage(c.env.DB, {
-          tripId,
-          userId: user.id,
-          action: 'parse_receipt',
-          model,
-          promptTokens: result.promptTokens,
-          outputTokens: result.outputTokens,
-          nowIso,
-        }),
-        consumeGrantCallIfNeeded(c.env.DB, creds.grantId),
-      ]);
+      await logAiUsage(c.env.DB, {
+        tripId,
+        userId: user.id,
+        action: 'parse_receipt',
+        model,
+        promptTokens: result.promptTokens,
+        outputTokens: result.outputTokens,
+        nowIso,
+      });
 
       const parsed = parseGeminiJson<
         {
@@ -1434,6 +1536,7 @@ export function registerAiRoutes(
         provider: creds.provider,
       });
     } catch (err) {
+      await refundGrantCallIfNeeded(c.env.DB, creds.grantId);
       return c.json(
         { error: err instanceof Error ? err.message : '無法解析消費描述' },
         502
@@ -1475,7 +1578,9 @@ export function registerAiRoutes(
     }>();
 
     const mode = body.mode === 'menu' ? 'menu' : 'receipt';
-    const imageParts = toGeminiImageParts(body.images ?? []);
+    const imageParsed = parseGeminiImageParts(body.images ?? []);
+    if (imageParsed.error) return c.json({ error: imageParsed.error }, 400);
+    const imageParts = imageParsed.parts;
     if (imageParts.length === 0) {
       return c.json({ error: '請至少提供一張圖片' }, 400);
     }
@@ -1484,6 +1589,10 @@ export function registerAiRoutes(
     if (audioParsed.error) return c.json({ error: audioParsed.error }, 400);
     const audioParts = audioParsed.parts;
     const hasAudio = audioParts.length > 0;
+
+    if (!(await reserveGrantCallIfNeeded(c.env.DB, creds.grantId, nowIso))) {
+      return c.json({ error: GRANT_EXHAUSTED_MSG, code: 'AI_KEY_REQUIRED' }, 403);
+    }
 
     const trip = await c.env.DB.prepare(
       `SELECT default_foreign_currency, custom_categories_json, ai_models_json FROM trips WHERE id = ?`
@@ -1523,18 +1632,15 @@ export function registerAiRoutes(
           thinkingLevel: resolveTripThinkingLevel(trip?.ai_models_json),
         });
 
-        await Promise.all([
-          logAiUsage(c.env.DB, {
-            tripId,
-            userId: user.id,
-            action: 'translate_image',
-            model,
-            promptTokens: result.promptTokens,
-            outputTokens: result.outputTokens,
-            nowIso,
-          }),
-          consumeGrantCallIfNeeded(c.env.DB, creds.grantId),
-        ]);
+        await logAiUsage(c.env.DB, {
+          tripId,
+          userId: user.id,
+          action: 'translate_image',
+          model,
+          promptTokens: result.promptTokens,
+          outputTokens: result.outputTokens,
+          nowIso,
+        });
 
         const menu = parseGeminiJson<Record<string, unknown>>(result.text);
         return c.json({ mode: 'menu', menu, model, provider: creds.provider });
@@ -1609,18 +1715,15 @@ export function registerAiRoutes(
       let totalPromptTokens = result.promptTokens;
       let totalOutputTokens = result.outputTokens;
       const recordReceiptUsage = () =>
-        Promise.all([
-          logAiUsage(c.env.DB, {
-            tripId,
-            userId: user.id,
-            action: 'parse_receipt',
-            model,
-            promptTokens: totalPromptTokens,
-            outputTokens: totalOutputTokens,
-            nowIso,
-          }),
-          consumeGrantCallIfNeeded(c.env.DB, creds.grantId),
-        ]);
+        logAiUsage(c.env.DB, {
+          tripId,
+          userId: user.id,
+          action: 'parse_receipt',
+          model,
+          promptTokens: totalPromptTokens,
+          outputTokens: totalOutputTokens,
+          nowIso,
+        });
 
       interface RawReceiptJson {
         photoIndices?: number[];
@@ -2163,6 +2266,7 @@ export function registerAiRoutes(
         transcript: voiceTranscript,
       });
     } catch (err) {
+      await refundGrantCallIfNeeded(c.env.DB, creds.grantId);
       return c.json(
         { error: err instanceof Error ? err.message : '圖片辨識失敗' },
         502
@@ -2221,6 +2325,10 @@ export function registerAiRoutes(
       return c.json({ error: '請輸入分帳指示或錄製語音' }, 400);
     }
 
+    if (!(await reserveGrantCallIfNeeded(c.env.DB, creds.grantId, nowIso))) {
+      return c.json({ error: GRANT_EXHAUSTED_MSG, code: 'AI_KEY_REQUIRED' }, 403);
+    }
+
     const trip = await c.env.DB.prepare(
       `SELECT default_foreign_currency, ai_models_json FROM trips WHERE id = ?`
     )
@@ -2245,14 +2353,26 @@ export function registerAiRoutes(
       .join('、');
 
     const exp = body.expense ?? {};
+    const safeExpTitle = String(exp.title || '未命名').slice(0, 80);
+    const safeExpCurrency = String(
+      exp.currency || trip?.default_foreign_currency || 'JPY'
+    )
+      .trim()
+      .slice(0, 8);
+    const safePaidBy = String(exp.paidByUserId || '未指定').slice(0, 64);
+    const safeSplitMode = String(exp.splitMode || 'equal').slice(0, 24);
     const expItems = Array.isArray(exp.items) ? exp.items.slice(0, 60) : [];
     const itemsContextStr =
       expItems.length > 0
         ? expItems
-            .map(
-              (it) =>
-                `- id:${it.id} | ${it.label}${it.translatedLabel ? `(${it.translatedLabel})` : ''} | ${Math.round(Number(it.amountMinor || 0))}`
-            )
+            .map((it) => {
+              const safeId = String(it.id || '').slice(0, 64);
+              const safeLabel = String(it.label || '').slice(0, 80);
+              const safeTrans = it.translatedLabel
+                ? String(it.translatedLabel).slice(0, 80)
+                : '';
+              return `- id:${safeId} | ${safeLabel}${safeTrans ? `(${safeTrans})` : ''} | ${Math.round(Number(it.amountMinor || 0))}`;
+            })
             .join('\n')
         : '（無品項明細）';
 
@@ -2269,7 +2389,7 @@ export function registerAiRoutes(
       ...audioParsed.parts,
       {
         text: [
-          `目前消費：${exp.title || '未命名'}；幣別：${exp.currency || trip?.default_foreign_currency || 'JPY'}；總額：${Math.round(Number(exp.totalForeignMinor || 0))}；目前付款人 id：${exp.paidByUserId || '未指定'}；目前模式：${exp.splitMode || 'equal'}。`,
+          `目前消費：${safeExpTitle}；幣別：${safeExpCurrency}；總額：${Math.round(Number(exp.totalForeignMinor || 0))}；目前付款人 id：${safePaidBy}；目前模式：${safeSplitMode}。`,
           `品項清單：\n${itemsContextStr}`,
           text ? `使用者指示：${text}` : '請聽取語音中的分帳指示並輸出 JSON。',
         ].join('\n'),
@@ -2297,18 +2417,15 @@ export function registerAiRoutes(
         thinkingLevel: resolveTripThinkingLevel(trip?.ai_models_json),
       });
 
-      await Promise.all([
-        logAiUsage(c.env.DB, {
-          tripId,
-          userId: user.id,
-          action: 'parse_receipt',
-          model,
-          promptTokens: result.promptTokens,
-          outputTokens: result.outputTokens,
-          nowIso,
-        }),
-        consumeGrantCallIfNeeded(c.env.DB, creds.grantId),
-      ]);
+      await logAiUsage(c.env.DB, {
+        tripId,
+        userId: user.id,
+        action: 'parse_receipt',
+        model,
+        promptTokens: result.promptTokens,
+        outputTokens: result.outputTokens,
+        nowIso,
+      });
 
       const parsed = parseGeminiJson<{
         transcript?: string;
@@ -2415,6 +2532,7 @@ export function registerAiRoutes(
           itemAssignments.length > 0 ? itemAssignments : undefined,
       });
     } catch (err) {
+      await refundGrantCallIfNeeded(c.env.DB, creds.grantId);
       return c.json(
         { error: err instanceof Error ? err.message : 'AI 分帳解析失敗' },
         502
@@ -2454,13 +2572,19 @@ export function registerAiRoutes(
     }>();
 
     const text = (body.text || '').trim().slice(0, 400);
-    const imageParts = toGeminiImageParts(body.images ?? []);
+    const imageParsed = parseGeminiImageParts(body.images ?? []);
+    if (imageParsed.error) return c.json({ error: imageParsed.error }, 400);
+    const imageParts = imageParsed.parts;
     const audioParsed = parseAudioDataUrl(body.audioDataUrl);
     if (audioParsed.error) return c.json({ error: audioParsed.error }, 400);
     const audioParts = audioParsed.parts;
 
     if (!text && imageParts.length === 0 && audioParts.length === 0) {
       return c.json({ error: '請輸入商品價格、錄製語音或拍攝標價牌' }, 400);
+    }
+
+    if (!(await reserveGrantCallIfNeeded(c.env.DB, creds.grantId, nowIso))) {
+      return c.json({ error: GRANT_EXHAUSTED_MSG, code: 'AI_KEY_REQUIRED' }, 403);
     }
 
     const trip = await c.env.DB.prepare(
@@ -2507,18 +2631,15 @@ export function registerAiRoutes(
         thinkingLevel: resolveTripThinkingLevel(trip?.ai_models_json),
       });
 
-      await Promise.all([
-        logAiUsage(c.env.DB, {
-          tripId,
-          userId: user.id,
-          action: hasImages ? 'translate_image' : 'parse_receipt',
-          model,
-          promptTokens: result.promptTokens,
-          outputTokens: result.outputTokens,
-          nowIso,
-        }),
-        consumeGrantCallIfNeeded(c.env.DB, creds.grantId),
-      ]);
+      await logAiUsage(c.env.DB, {
+        tripId,
+        userId: user.id,
+        action: hasImages ? 'translate_image' : 'parse_receipt',
+        model,
+        promptTokens: result.promptTokens,
+        outputTokens: result.outputTokens,
+        nowIso,
+      });
 
       const parsed = parseGeminiJson<{
         itemName?: string;
@@ -2547,6 +2668,7 @@ export function registerAiRoutes(
         provider: creds.provider,
       });
     } catch (err) {
+      await refundGrantCallIfNeeded(c.env.DB, creds.grantId);
       return c.json(
         { error: err instanceof Error ? err.message : '商品估價辨識失敗' },
         502
@@ -2699,10 +2821,12 @@ export function registerAiRoutes(
     await c.env.DB.prepare(`DELETE FROM user_ai_secrets WHERE user_id = ?`)
       .bind(user.id)
       .run();
-    // Immediately revoke any active grants lent by this user
+    // Immediately revoke any active or pending grants lent by this user
     await c.env.DB.prepare(
-      `UPDATE ai_key_grants SET status = 'revoked', revoked_at = ?
-       WHERE lender_user_id = ? AND status = 'active'`
+      `UPDATE ai_key_grants
+       SET status = CASE WHEN status = 'pending' THEN 'rejected' ELSE 'revoked' END,
+           revoked_at = ?
+       WHERE lender_user_id = ? AND status IN ('active', 'pending')`
     )
       .bind(nowIso, user.id)
       .run();
@@ -2824,14 +2948,18 @@ export function registerAiRoutes(
 
     await ensureAiGrantsTable(c.env.DB);
     const now = deps.now();
-    const durationHours = Math.min(
-      168,
-      Math.max(1, Math.round(Number(body.durationHours ?? 72)))
+    const reqLimit = await checkRateLimit(
+      c.env.DB,
+      `ai_grant_req:${user.id}`,
+      10,
+      300,
+      now
     );
-    const maxCalls = Math.min(
-      500,
-      Math.max(0, Math.round(Number(body.maxCalls ?? 100)))
-    );
+    if (!reqLimit.allowed) {
+      return c.json({ error: '租借申請過於頻繁，請稍候再試' }, 429);
+    }
+    const durationHours = clampGrantInt(body.durationHours, 72, 1, 168);
+    const maxCalls = clampGrantInt(body.maxCalls, 100, 0, 500);
     const note = (body.note || '').trim().slice(0, 80);
     const grantId = crypto.randomUUID();
     const nowIso = now.toISOString();
@@ -2910,14 +3038,8 @@ export function registerAiRoutes(
 
     const now = deps.now();
     const nowIso = now.toISOString();
-    const durationHours = Math.min(
-      168,
-      Math.max(1, Math.round(Number(body.durationHours ?? 72)))
-    );
-    const maxCalls = Math.min(
-      500,
-      Math.max(0, Math.round(Number(body.maxCalls ?? 100)))
-    );
+    const durationHours = clampGrantInt(body.durationHours, 72, 1, 168);
+    const maxCalls = clampGrantInt(body.maxCalls, 100, 0, 500);
     const note = (body.note || '').trim().slice(0, 80);
     const expiresAt = new Date(
       now.getTime() + durationHours * 3600 * 1000
@@ -2995,14 +3117,8 @@ export function registerAiRoutes(
       .catch(() => ({} as { durationHours?: number; maxCalls?: number }));
     const now = deps.now();
     const nowIso = now.toISOString();
-    const durationHours = Math.min(
-      168,
-      Math.max(1, Math.round(Number(body.durationHours ?? 72)))
-    );
-    const maxCalls = Math.min(
-      500,
-      Math.max(0, Math.round(Number(body.maxCalls ?? 100)))
-    );
+    const durationHours = clampGrantInt(body.durationHours, 72, 1, 168);
+    const maxCalls = clampGrantInt(body.maxCalls, 100, 0, 500);
     const expiresAt = new Date(
       now.getTime() + durationHours * 3600 * 1000
     ).toISOString();

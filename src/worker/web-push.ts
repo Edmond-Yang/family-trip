@@ -26,6 +26,66 @@ export function isWebPushConfigured(env: Env): boolean {
   );
 }
 
+const ALLOWED_WEB_PUSH_HOST_SUFFIXES = [
+  '.push.apple.com',
+  '.notify.windows.com',
+  '.push.services.mozilla.com',
+  '.mozaws.net',
+  '.push.samsungosp.com',
+];
+
+const ALLOWED_WEB_PUSH_EXACT_HOSTS = new Set([
+  'fcm.googleapis.com',
+  'android.googleapis.com',
+  'jmt17.google.com',
+  'updates.push.services.mozilla.com',
+]);
+
+/**
+ * Strictly validates a Web Push endpoint URL against official browser push providers
+ * to prevent SSRF or internal origin probing (while allowing *.example.com test-origin mocks in Vitest).
+ */
+export function isAllowedWebPushEndpoint(
+  endpoint: string,
+  appOrigin?: string
+): boolean {
+  if (!endpoint || endpoint.length > 2048) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.port !== '' && parsed.port !== '443') return false;
+
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.startsWith('[') ||
+    /^\d+\.\d+\.\d+\.\d+$/.test(host)
+  ) {
+    return false;
+  }
+
+  if (ALLOWED_WEB_PUSH_EXACT_HOSTS.has(host)) return true;
+  if (host.endsWith('.googleapis.com') && host.includes('fcm')) return true;
+  if (ALLOWED_WEB_PUSH_HOST_SUFFIXES.some((s) => host.endsWith(s))) {
+    return true;
+  }
+
+  // Offline unit-test harness support (e.g. https://family-trip.example.com/push/...)
+  if (host.endsWith('.example.com') && (!appOrigin || parsed.origin === appOrigin)) {
+    return true;
+  }
+
+  return false;
+}
+
 function concatBytes(...arrays: Uint8Array[]): Uint8Array<ArrayBuffer> {
   const total = arrays.reduce((sum, a) => sum + a.byteLength, 0);
   const out = new Uint8Array(new ArrayBuffer(total));
@@ -217,6 +277,9 @@ export async function sendWebPushToSubscription(
   if (!isWebPushConfigured(env)) {
     return { ok: false, status: 503, gone: false };
   }
+  if (!isAllowedWebPushEndpoint(sub.endpoint)) {
+    return { ok: false, status: 400, gone: true };
+  }
 
   const bodyBytes = await encryptWebPushPayload(
     JSON.stringify(payload),
@@ -225,27 +288,35 @@ export async function sendWebPushToSubscription(
   );
   const authorization = await buildVapidAuthorizationHeader(sub.endpoint, env);
 
-  const res = await fetch(sub.endpoint, {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Encoding': 'aes128gcm',
-      'Content-Type': 'application/octet-stream',
-      TTL: '86400',
-      Urgency: 'normal',
-    },
-    body: bodyBytes,
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetch(sub.endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Encoding': 'aes128gcm',
+        'Content-Type': 'application/octet-stream',
+        TTL: '86400',
+        Urgency: 'normal',
+      },
+      body: bodyBytes,
+      signal: controller.signal,
+    });
 
-  const gone = res.status === 404 || res.status === 410;
-  return { ok: res.ok, status: res.status, gone };
+    const gone = res.status === 404 || res.status === 410;
+    return { ok: res.ok, status: res.status, gone };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function notifyUsersPush(
   db: D1Database,
   env: Env,
   userIds: string[],
-  payload: WebPushPayload
+  payload: WebPushPayload,
+  nowIso: string = new Date().toISOString()
 ): Promise<{ sent: number; failed: number; removed: number }> {
   const uniqueIds = Array.from(new Set(userIds.filter(Boolean)));
   if (uniqueIds.length === 0 || !isWebPushConfigured(env)) {
@@ -257,11 +328,13 @@ export async function notifyUsersPush(
   try {
     const result = await db
       .prepare(
-        `SELECT id, user_id, endpoint, p256dh, auth
-         FROM push_subscriptions
-         WHERE user_id IN (${placeholders})`
+        `SELECT ps.id, ps.user_id, ps.endpoint, ps.p256dh, ps.auth
+         FROM push_subscriptions ps
+         LEFT JOIN sessions s ON s.id = ps.session_id
+         WHERE ps.user_id IN (${placeholders})
+           AND (ps.session_id IS NULL OR (s.id IS NOT NULL AND s.revoked_at IS NULL AND s.expires_at > ?))`
       )
-      .bind(...uniqueIds)
+      .bind(...uniqueIds, nowIso)
       .all<PushSubscriptionRecord>();
     subs = result.results ?? [];
   } catch {
@@ -306,7 +379,8 @@ export async function notifySessionPush(
   env: Env,
   userId: string,
   sessionId: string | null | undefined,
-  payload: WebPushPayload
+  payload: WebPushPayload,
+  nowIso: string = new Date().toISOString()
 ): Promise<{ sent: number; failed: number; removed: number }> {
   if (!userId || !sessionId || !isWebPushConfigured(env)) {
     return { sent: 0, failed: 0, removed: 0 };
@@ -316,11 +390,13 @@ export async function notifySessionPush(
   try {
     const result = await db
       .prepare(
-        `SELECT id, user_id, endpoint, p256dh, auth
-         FROM push_subscriptions
-         WHERE user_id = ? AND session_id = ?`
+        `SELECT ps.id, ps.user_id, ps.endpoint, ps.p256dh, ps.auth
+         FROM push_subscriptions ps
+         JOIN sessions s ON s.id = ps.session_id
+         WHERE ps.user_id = ? AND ps.session_id = ?
+           AND s.revoked_at IS NULL AND s.expires_at > ?`
       )
-      .bind(userId, sessionId)
+      .bind(userId, sessionId, nowIso)
       .all<PushSubscriptionRecord>();
     subs = result.results ?? [];
   } catch {

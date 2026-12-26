@@ -176,12 +176,39 @@ export function allocateByWeights(
     result[e.id] = 0;
   }
 
-  if (allIntegerWeights) {
-    const absTotalBig = BigInt(absTotal);
-    const weightSumBig = active.reduce((acc, e) => acc + BigInt(e.weight), 0n);
+  // Scale decimal share weights (up to 6 decimal places) into exact BigInt integers
+  // to avoid IEEE-754 floating-point remainder drift on fractional shares like 1.5 or 0.25.
+  const DECIMAL_WEIGHT_SCALE = 1_000_000;
+  const scaledBigWeights: Array<{ id: string; weightBig: bigint }> | null =
+    allIntegerWeights
+      ? active.map((e) => ({ id: e.id, weightBig: BigInt(e.weight) }))
+      : (() => {
+          const scaled = active.map((e) => ({
+            id: e.id,
+            scaledInt: Math.round(e.weight * DECIMAL_WEIGHT_SCALE),
+          }));
+          if (
+            scaled.every(
+              (s) => Number.isSafeInteger(s.scaledInt) && s.scaledInt > 0
+            )
+          ) {
+            return scaled.map((s) => ({
+              id: s.id,
+              weightBig: BigInt(s.scaledInt),
+            }));
+          }
+          return null;
+        })();
 
-    const exactParts = active.map((e) => {
-      const numerator = absTotalBig * BigInt(e.weight);
+  if (scaledBigWeights) {
+    const absTotalBig = BigInt(absTotal);
+    const weightSumBig = scaledBigWeights.reduce(
+      (acc, e) => acc + e.weightBig,
+      0n
+    );
+
+    const exactParts = scaledBigWeights.map((e) => {
+      const numerator = absTotalBig * e.weightBig;
       const floorBig = numerator / weightSumBig;
       const remBig = numerator % weightSumBig;
       return {
@@ -383,7 +410,7 @@ export function calculateExpenseBreakdown(
     baseBeforeFeeMinor = expense.actualBaseBeforeFeeMinor;
     if (grossForeignMinor > 0) {
       effectiveFxRate = Number(
-        (baseBeforeFeeMinor / grossForeignMinor).toFixed(4)
+        (baseBeforeFeeMinor / grossForeignMinor).toFixed(6)
       );
     }
     if (taxRefundMinor > 0 && grossForeignMinor > 0) {
@@ -678,6 +705,15 @@ export function calculateTripSettlement(
     if (!hubUserId) {
       throw new Error('single_hub settlement mode requires hubUserId');
     }
+    const knownUserSet = new Set([
+      ...members.map((m) => m.id),
+      ...allUserIds,
+    ]);
+    if (!knownUserSet.has(hubUserId)) {
+      throw new Error(
+        `single_hub settlement hubUserId (${hubUserId}) is not a member of this trip`
+      );
+    }
     for (const b of balances) {
       if (b.userId === hubUserId || b.netBalanceBase === 0) continue;
       if (b.netBalanceBase < 0) {
@@ -842,7 +878,7 @@ export function exportToTripExportV1(params: {
  */
 export function escapeCsvCell(raw: string | number): string {
   let str = String(raw);
-  if (/^[=+\-@\t\r]/.test(str)) {
+  if (/^\s*[=+\-@]/.test(str) || /^[\t\r]/.test(str)) {
     str = `'${str}`;
   }
   if (/[",\r\n]/.test(str)) {
@@ -902,7 +938,7 @@ export function exportTripToCsv(params: {
       exp.title,
       exp.currency,
       netForeign,
-      exp.fxRate,
+      breakdown?.effectiveFxRate ?? exp.fxRate,
       Number(((exp.fxFeeBps ?? 0) / 100).toFixed(2)),
       breakdown?.finalBaseTotalMinor ?? '',
       exp.paidBy ? (memberNameMap.get(exp.paidBy) ?? exp.paidBy) : '待確認',

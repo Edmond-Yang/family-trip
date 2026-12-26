@@ -930,10 +930,37 @@ describe('Exporters (trip_export_v1 & CSV safety)', () => {
     ]);
   });
 
-  it('guards against CSV formula injection and includes UTF-8 BOM', () => {
+  it('guards against CSV formula injection (including leading whitespace) and includes UTF-8 BOM', () => {
     expect(escapeCsvCell('=CMD()')).toBe("'=CMD()");
+    expect(escapeCsvCell('  =CMD()')).toBe("'  =CMD()");
+    expect(escapeCsvCell('\t@SUM(1,2)')).toBe(`"'\t@SUM(1,2)"`);
     expect(escapeCsvCell('+1+1')).toBe("'+1+1");
     expect(escapeCsvCell('普通,品項')).toBe('"普通,品項"');
+
+    // Decimal shares use exact scaled BigInt Euclidean division without IEEE-754 remainder drift
+    const decimalShares = allocateByWeights(100, [
+      { id: 'a', weight: 0.5 },
+      { id: 'b', weight: 0.5 },
+      { id: 'c', weight: 2.0 },
+    ]);
+    expect(decimalShares).toEqual({ a: 17, b: 17, c: 66 });
+
+    // Small-unit currencies like KRW preserve 6-decimal effectiveFxRate precision
+    const krwBill = calculateExpenseBreakdown({
+      id: 'krw-prec',
+      title: '首爾超市',
+      spentAt: '2027-05-12',
+      status: 'settled_split',
+      createdBy: 'u1',
+      paidBy: 'u1',
+      currency: 'KRW',
+      subtotalMinor: 100000,
+      fxRate: 0.024,
+      actualBaseBeforeFeeMinor: 2385,
+      splitMode: 'equal',
+      participantIds: ['u1', 'u2'],
+    });
+    expect(krwBill.effectiveFxRate).toBe(0.02385);
 
     const csv = exportTripToCsv({
       tripName: '2027 日本家族旅',

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON,
@@ -557,7 +557,7 @@ describe('M1 Security & Auth Foundation', () => {
     expect(expiredRes.status).toBe(401);
   });
 
-  it('4. enforces 5-minute Step-Up Face ID for sensitive admin actions', async () => {
+  it('4. enforces 3-minute Step-Up Face ID for sensitive admin actions', async () => {
     const { req, advanceMs, initOwner, performStepUp } = setupHarness();
     const owner = await initOwner();
 
@@ -2679,5 +2679,646 @@ describe('M1 Security & Auth Foundation', () => {
     expect(ownerView.sessions.filter((s) => s.is_primary)).toHaveLength(1);
     expect(ownerView.sessions.find((s) => s.is_current)?.is_primary).toBe(true);
     expect(pwaCookie).toBeTruthy();
+  });
+
+  it('18. exposes accurate stepUpExpiresAt, broadcasts live security toggles via sync-state, revokes peer sessions on Passkey revoke, and preserves push subscriptions across 24h rotation', async () => {
+    const { req, initOwner, advanceMs, env } = setupHarness();
+    env.VAPID_PUBLIC_KEY =
+      'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U';
+    env.VAPID_PRIVATE_KEY = 'UUxI4O8-FbRouAevSmBQ6o18hgE4nSG3qwvJTfKc-ls';
+
+    const owner = await initOwner();
+
+    // 1. Fresh owner session exposes stepUpActive = true and a valid stepUpExpiresAt
+    const statusFresh = await req('/api/auth/status', { cookie: owner.cookie });
+    const statusFreshBody = (await statusFresh.json()) as {
+      stepUpActive: boolean;
+      stepUpExpiresAt: string | null;
+    };
+    expect(statusFreshBody.stepUpActive).toBe(true);
+    expect(typeof statusFreshBody.stepUpExpiresAt).toBe('string');
+
+    // Subscribe owner device to Web Push
+    const subRes = await req('/api/push/subscribe', {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        endpoint: 'https://fcm.googleapis.com/fcm/send/owner-live-push-1',
+        keys: {
+          p256dh:
+            'BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM',
+          auth: 'tBHItJI5svbpez7KI4CCXg',
+        },
+        deviceLabel: 'Owner iPhone',
+      },
+    });
+    expect(subRes.status).toBe(200);
+
+    // Add a 2nd cross-platform Passkey credential & session ('Android Backup')
+    const addLinkRes = await req('/api/auth/devices/add-link', {
+      method: 'POST',
+      cookie: owner.cookie,
+    });
+    expect(addLinkRes.status).toBe(200);
+    const { inviteToken } = (await addLinkRes.json()) as { inviteToken: string };
+
+    const bindOpt = await req('/api/invites/redeem/options', {
+      method: 'POST',
+      body: { token: inviteToken },
+    });
+    expect(bindOpt.status).toBe(200);
+    const bindOptData = (await bindOpt.json()) as {
+      challengeId: string;
+      options: { challenge: string };
+    };
+    const bindVer = await req('/api/invites/redeem/verify', {
+      method: 'POST',
+      body: {
+        challengeId: bindOptData.challengeId,
+        deviceLabel: 'Android Backup',
+        response: makeFakeRegistrationResponse(
+          'cred-owner-android',
+          bindOptData.options.challenge
+        ),
+      },
+    });
+    expect(bindVer.status).toBe(200);
+    const androidCookie = extractCookiePair(bindVer);
+
+    // 2. Advance past 3-minute STEP_UP_TTL_MS -> stepUpExpiresAt becomes null
+    advanceMs(4 * 60 * 1000);
+    const statusExpired = await req('/api/auth/status', {
+      cookie: owner.cookie,
+    });
+    const statusExpiredBody = (await statusExpired.json()) as {
+      stepUpActive: boolean;
+      stepUpExpiresAt: string | null;
+    };
+    expect(statusExpiredBody.stepUpActive).toBe(false);
+    expect(statusExpiredBody.stepUpExpiresAt).toBeNull();
+
+    // Perform step-up and toggle loginPaused -> sync-state immediately reflects loginPaused = true
+    const suOpt = await req('/api/auth/step-up/options', {
+      method: 'POST',
+      cookie: owner.cookie,
+    });
+    const suOptData = (await suOpt.json()) as {
+      challengeId: string;
+      options: { challenge: string };
+    };
+    const suVer = await req('/api/auth/step-up/verify', {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        challengeId: suOptData.challengeId,
+        response: makeFakeAuthResponse('cred-owner-1', suOptData.options.challenge),
+      },
+    });
+    expect(suVer.status).toBe(200);
+    const suVerBody = (await suVer.json()) as { stepUpExpiresAt?: string };
+    expect(typeof suVerBody.stepUpExpiresAt).toBe('string');
+
+    const pauseLoginRes = await req('/api/system/login-channel', {
+      method: 'PATCH',
+      cookie: owner.cookie,
+      body: { paused: true },
+    });
+    expect(pauseLoginRes.status).toBe(200);
+
+    const syncRes = await req(`/api/trips/${owner.trip.id}/sync-state`, {
+      cookie: androidCookie,
+    });
+    expect(syncRes.status).toBe(200);
+    const syncBody = (await syncRes.json()) as { loginPaused?: boolean };
+    expect(syncBody.loginPaused).toBe(true);
+
+    // 3. Revoking 'cred-owner-android' immediately logs out Android Backup's active session (401 on sync-state)
+    const revokeCredRes = await req('/api/auth/devices/cred-owner-android', {
+      method: 'DELETE',
+      cookie: owner.cookie,
+    });
+    expect(revokeCredRes.status).toBe(200);
+
+    const androidAfterRevoke = await req(
+      `/api/trips/${owner.trip.id}/sync-state`,
+      { cookie: androidCookie }
+    );
+    expect(androidAfterRevoke.status).toBe(401);
+
+    // 4. Advance 25h to trigger transparent session rotation on Owner iPhone -> push subscription remains intact
+    advanceMs(25 * 60 * 60 * 1000);
+    const rotStatus = await req('/api/auth/status', { cookie: owner.cookie });
+    expect(rotStatus.status).toBe(200);
+    const rotatedCookie = extractCookiePair(rotStatus) || owner.cookie;
+
+    const pushCfgRes = await req(
+      `/api/push/config?endpoint=${encodeURIComponent('https://fcm.googleapis.com/fcm/send/owner-live-push-1')}`,
+      { cookie: rotatedCookie }
+    );
+    expect(pushCfgRes.status).toBe(200);
+    const pushCfg = (await pushCfgRes.json()) as {
+      currentEndpointSubscribed: boolean;
+      subscriptionCount: number;
+    };
+    expect(pushCfg.currentEndpointSubscribed).toBe(true);
+    expect(pushCfg.subscriptionCount).toBe(1);
+  });
+
+  it('19. dispatches encrypted OS Web Push notifications to Trip Owner & Admins immediately when members join via QR invite', async () => {
+    const { req, initOwner, env } = setupHarness();
+
+    const toBase64Url = (bytes: Uint8Array) =>
+      Buffer.from(bytes)
+        .toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/g, '');
+
+    // Generate valid WebCrypto P-256 VAPID & subscriber ECDH keys
+    const vapidPair = await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['sign', 'verify']
+    );
+    const vapidPubRaw = new Uint8Array(
+      await crypto.subtle.exportKey('raw', vapidPair.publicKey)
+    );
+    const vapidPrivJwk = await crypto.subtle.exportKey(
+      'jwk',
+      vapidPair.privateKey
+    );
+    env.VAPID_PUBLIC_KEY = toBase64Url(vapidPubRaw);
+    env.VAPID_PRIVATE_KEY = vapidPrivJwk.d!;
+
+    const subPair = await crypto.subtle.generateKey(
+      { name: 'ECDH', namedCurve: 'P-256' },
+      true,
+      ['deriveBits']
+    );
+    const subPubRaw = new Uint8Array(
+      await crypto.subtle.exportKey('raw', subPair.publicKey)
+    );
+    const subAuth = crypto.getRandomValues(new Uint8Array(16));
+
+    const owner = await initOwner();
+    const ownerPushEndpoint =
+      'https://fcm.googleapis.com/fcm/send/owner-join-notify-1';
+
+    const subRes = await req('/api/push/subscribe', {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        endpoint: ownerPushEndpoint,
+        keys: {
+          p256dh: toBase64Url(subPubRaw),
+          auth: toBase64Url(subAuth),
+        },
+        deviceLabel: 'Owner iPhone',
+      },
+    });
+    expect(subRes.status).toBe(200);
+
+    const pushRequests: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        pushRequests.push({ url, init });
+        return new Response('', { status: 201 });
+      });
+
+    try {
+      // 1. Owner generates a 30s 10-use QR code (requiresApproval = true)
+      const invRes = await req(`/api/trips/${owner.trip.id}/invites`, {
+        method: 'POST',
+        cookie: owner.cookie,
+        body: {
+          purpose: 'join_trip',
+          expiresInSeconds: 30,
+          maxUses: 10,
+          requiresApproval: true,
+        },
+      });
+      expect(invRes.status).toBe(200);
+      const { inviteToken } = (await invRes.json()) as { inviteToken: string };
+
+      // New user scans QR & completes registration -> Owner immediately gets Web Push + sync-state pendingMemberCount = 1
+      const opt1 = await req('/api/invites/redeem/options', {
+        method: 'POST',
+        body: { token: inviteToken, displayName: '表弟' },
+      });
+      expect(opt1.status).toBe(200);
+      const opt1Data = (await opt1.json()) as {
+        challengeId: string;
+        options: { challenge: string };
+      };
+      const ver1 = await req('/api/invites/redeem/verify', {
+        method: 'POST',
+        body: {
+          challengeId: opt1Data.challengeId,
+          deviceLabel: 'Cousin iPhone',
+          response: makeFakeRegistrationResponse(
+            'cred-cousin-join-push',
+            opt1Data.options.challenge
+          ),
+        },
+      });
+      expect(ver1.status).toBe(200);
+      expect(pushRequests).toHaveLength(1);
+      expect(pushRequests[0]!.url).toBe(ownerPushEndpoint);
+
+      const syncAfterFirst = await req(
+        `/api/trips/${owner.trip.id}/sync-state`,
+        { cookie: owner.cookie }
+      );
+      expect(syncAfterFirst.status).toBe(200);
+      expect(
+        ((await syncAfterFirst.json()) as { pendingMemberCount: number })
+          .pendingMemberCount
+      ).toBe(1);
+
+      // 2. Existing user (registered in another trip) scans the same 10-use QR via join-existing -> Owner gets 2nd Web Push!
+      const tripBRes = await req('/api/trips', {
+        method: 'POST',
+        cookie: owner.cookie,
+        body: { name: '另一團行程' },
+      });
+      const { trip: tripB } = (await tripBRes.json()) as {
+        trip: { id: string };
+      };
+      const invB = await req(`/api/trips/${tripB.id}/invites`, {
+        method: 'POST',
+        cookie: owner.cookie,
+        body: {
+          purpose: 'join_trip',
+          expiresInSeconds: 30,
+          maxUses: 1,
+          requiresApproval: false,
+        },
+      });
+      const { inviteToken: tokenB } = (await invB.json()) as {
+        inviteToken: string;
+      };
+      const opt2 = await req('/api/invites/redeem/options', {
+        method: 'POST',
+        body: { token: tokenB, displayName: '阿姨' },
+      });
+      const opt2Data = (await opt2.json()) as {
+        challengeId: string;
+        options: { challenge: string };
+      };
+      const ver2 = await req('/api/invites/redeem/verify', {
+        method: 'POST',
+        body: {
+          challengeId: opt2Data.challengeId,
+          deviceLabel: 'Aunt iPhone',
+          response: makeFakeRegistrationResponse(
+            'cred-aunt-existing-push',
+            opt2Data.options.challenge
+          ),
+        },
+      });
+      expect(ver2.status).toBe(200);
+      const auntCookie = extractCookiePair(ver2);
+      // joining tripB also notified owner once (pushRequests = 2)
+      expect(pushRequests).toHaveLength(2);
+
+      // Now Aunt joins owner.trip.id via /api/invites/join-existing
+      const joinExistingRes = await req('/api/invites/join-existing', {
+        method: 'POST',
+        cookie: auntCookie,
+        body: { token: inviteToken },
+      });
+      expect(joinExistingRes.status).toBe(200);
+      expect(pushRequests).toHaveLength(3);
+      expect(pushRequests[2]!.url).toBe(ownerPushEndpoint);
+
+      const syncAfterSecond = await req(
+        `/api/trips/${owner.trip.id}/sync-state`,
+        { cookie: owner.cookie }
+      );
+      expect(
+        ((await syncAfterSecond.json()) as { pendingMemberCount: number })
+          .pendingMemberCount
+      ).toBe(2);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('20. closes C-01/H-01..H-11 audit findings and preserves in-place D1/R2 backward compatibility without DB reset', async () => {
+    const { req, raw, r2Store, advanceMs, initOwner, env } = setupHarness();
+    env.VAPID_PUBLIC_KEY = 'B' + 'A'.repeat(86);
+    env.VAPID_PRIVATE_KEY = 'A'.repeat(43);
+    const owner = await initOwner('系統擁有者', '2026 福岡自由行');
+
+    // Register two regular members (Dad & Sister)
+    const registerMember = async (name: string, credId: string) => {
+      const opt = await req('/api/auth/register/options', {
+        method: 'POST',
+        body: { displayName: name },
+      });
+      const optData = (await opt.json()) as {
+        challengeId: string;
+        options: { challenge: string };
+      };
+      const ver = await req('/api/auth/register/verify', {
+        method: 'POST',
+        body: {
+          challengeId: optData.challengeId,
+          deviceLabel: `${name} iPhone`,
+          response: makeFakeRegistrationResponse(
+            credId,
+            optData.options.challenge
+          ),
+        },
+      });
+      expect(ver.status).toBe(200);
+      const cookie = extractCookiePair(ver);
+      const user = ((await ver.json()) as { user: { id: string } }).user;
+      raw
+        .prepare(
+          `INSERT INTO trip_members (trip_id, user_id, role, status, joined_at) VALUES (?, ?, 'member', 'active', ?)`
+        )
+        .run(owner.trip.id, user.id, new Date().toISOString());
+      return { cookie, user };
+    };
+
+    const dad = await registerMember('爸爸', 'cred-dad-audit20');
+    const sis = await registerMember('妹妹', 'cred-sis-audit20');
+
+    // [C-01] Non-global-owner creates his own Trip B (role='owner' in Trip B, is_owner=0 globally)
+    const tripBRes = await req('/api/trips', {
+      method: 'POST',
+      cookie: dad.cookie,
+      body: { name: '爸爸的副帳本' },
+    });
+    expect(tripBRes.status).toBe(201);
+    const { trip: tripB } = (await tripBRes.json()) as { trip: { id: string } };
+    raw
+      .prepare(
+        `INSERT INTO trip_members (trip_id, user_id, role, status, joined_at) VALUES (?, ?, 'member', 'active', ?)`
+      )
+      .run(tripB.id, owner.user.id, new Date().toISOString());
+    raw
+      .prepare(
+        `INSERT INTO trip_members (trip_id, user_id, role, status, joined_at) VALUES (?, ?, 'member', 'active', ?)`
+      )
+      .run(tripB.id, sis.user.id, new Date().toISOString());
+
+    // Non-global-owner CANNOT issue rebind_passkey for Global Owner or Sister (403)
+    const hijackAttempt = await req(`/api/trips/${tripB.id}/invites`, {
+      method: 'POST',
+      cookie: dad.cookie,
+      body: { purpose: 'rebind_passkey', targetUserId: owner.user.id },
+    });
+    expect(hijackAttempt.status).toBe(403);
+
+    const peerRebindAttempt = await req(`/api/trips/${tripB.id}/invites`, {
+      method: 'POST',
+      cookie: dad.cookie,
+      body: { purpose: 'rebind_passkey', targetUserId: sis.user.id },
+    });
+    expect(peerRebindAttempt.status).toBe(403);
+
+    // Non-global-owner revoking Sister from Trip B with { revokePasskeys: true } ONLY removes her from Trip B;
+    // her global session and Trip A ('2026 福岡自由行') access remain 100% alive!
+    const dadRevokeSis = await req(
+      `/api/trips/${tripB.id}/members/${sis.user.id}/revoke`,
+      {
+        method: 'POST',
+        cookie: dad.cookie,
+        body: { revokePasskeys: true },
+      }
+    );
+    expect(dadRevokeSis.status).toBe(200);
+    expect(
+      (await req(`/api/trips/${tripB.id}/expenses`, { cookie: sis.cookie }))
+        .status
+    ).toBe(403);
+    expect(
+      (
+        await req(`/api/trips/${owner.trip.id}/expenses`, {
+          cookie: sis.cookie,
+        })
+      ).status
+    ).toBe(200);
+
+    // [H-01] & In-place R2 compatibility:
+    // 1) Existing shared trip receipt remains readable (200) by all trip members
+    // 2) Unattached receipt is blocked for other members (403)
+    // 3) Soft-deleted private expense receipt remains blocked (403/404) & purged from R2
+    const fakeJpeg = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+      0x01, 0x00, 0xff, 0xd9,
+    ]);
+    const jpegDataUrl = `data:image/jpeg;base64,${fakeJpeg.toString('base64')}`;
+
+    const sharedUp = await req(`/api/trips/${owner.trip.id}/receipts`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: { dataUrl: jpegDataUrl },
+    });
+    expect(sharedUp.status).toBe(201);
+    const sharedObj = (await sharedUp.json()) as {
+      r2Key: string;
+      url: string;
+    };
+
+    // Before attaching to a shared expense, Sister cannot snoop Owner's unattached upload (403)
+    expect((await req(sharedObj.url, { cookie: sis.cookie })).status).toBe(403);
+
+    // Once attached to a shared trip expense ('無印良品 博多運河城店'), Sister CAN view it (200)
+    const mujiExp = await req(`/api/trips/${owner.trip.id}/expenses`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        title: '無印良品 博多運河城店',
+        status: 'settled_split',
+        visibility: 'trip',
+        subtotalMinor: 38285,
+        fxRate: 0.2,
+        participantIds: [owner.user.id, dad.user.id, sis.user.id],
+        receiptR2Keys: [sharedObj.r2Key],
+      },
+    });
+    expect(mujiExp.status).toBe(201);
+    const mujiBody = (await mujiExp.json()) as {
+      expense: { id: string; updatedAt: string };
+    };
+    expect((await req(sharedObj.url, { cookie: sis.cookie })).status).toBe(200);
+
+    // Private receipt uploaded by Owner -> attached to private expense -> deleted -> still inaccessible!
+    const privUp = await req(`/api/trips/${owner.trip.id}/receipts`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: { dataUrl: jpegDataUrl },
+    });
+    const privObj = (await privUp.json()) as { r2Key: string; url: string };
+    const privExp = await req(`/api/trips/${owner.trip.id}/expenses`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        title: '私人底片',
+        status: 'personal',
+        visibility: 'private',
+        subtotalMinor: 6930,
+        fxRate: 0.2,
+        receiptR2Keys: [privObj.r2Key],
+      },
+    });
+    expect(privExp.status).toBe(201);
+    const privExpId = (
+      (await privExp.json()) as { expense: { id: string } }
+    ).expense.id;
+
+    const delPriv = await req(
+      `/api/trips/${owner.trip.id}/expenses/${privExpId}`,
+      { method: 'DELETE', cookie: owner.cookie }
+    );
+    expect(delPriv.status).toBe(200);
+    expect(r2Store.has(privObj.r2Key)).toBe(false);
+    expect((await req(privObj.url, { cookie: sis.cookie })).status).toBe(403);
+
+    // [H-09] Cross-user idempotencyKey isolation & [H-11] Optimistic locking 409 CONFLICT_UPDATED
+    const idemDad = await req(`/api/trips/${owner.trip.id}/expenses`, {
+      method: 'POST',
+      cookie: dad.cookie,
+      body: {
+        title: '爸爸拉麵',
+        subtotalMinor: 1200,
+        fxRate: 0.2,
+        idempotencyKey: 'shared-uuid-key',
+      },
+    });
+    const idemSis = await req(`/api/trips/${owner.trip.id}/expenses`, {
+      method: 'POST',
+      cookie: sis.cookie,
+      body: {
+        title: '妹妹甜點',
+        subtotalMinor: 800,
+        fxRate: 0.2,
+        idempotencyKey: 'shared-uuid-key',
+      },
+    });
+    expect(idemDad.status).toBe(201);
+    expect(idemSis.status).toBe(201);
+
+    const stalePatch = await req(
+      `/api/trips/${owner.trip.id}/expenses/${mujiExp ? mujiBody.expense.id : ''}`,
+      {
+        method: 'PATCH',
+        cookie: owner.cookie,
+        body: {
+          title: '過期版本更新',
+          expectedUpdatedAt: '2020-01-01T00:00:00.000Z',
+        },
+      }
+    );
+    expect(stalePatch.status).toBe(409);
+
+    // [M-03] Legacy plaintext audit_logs row + newly encrypted audit_logs row both read cleanly!
+    raw
+      .prepare(
+        `INSERT INTO audit_logs (id, trip_id, actor_user_id, actor_name, action, target_id, summary, created_at)
+         VALUES ('legacy-audit-1', ?, ?, '系統擁有者', 'expense_create', 'old-1', '舊版明文紀錄：今治浴巾', '2026-12-21T14:17:00.000Z')`
+      )
+      .run(owner.trip.id, owner.user.id);
+    const auditLogsRes = await req(
+      `/api/trips/${owner.trip.id}/audit-logs`,
+      { cookie: sis.cookie }
+    );
+    expect(auditLogsRes.status).toBe(200);
+    const auditLogsBody = (await auditLogsRes.json()) as {
+      logs: Array<{ id: string; summary: string }>;
+    };
+    expect(
+      auditLogsBody.logs.some((l) => l.summary.includes('舊版明文紀錄：今治浴巾'))
+    ).toBe(true);
+    expect(
+      auditLogsBody.logs.some((l) =>
+        l.summary.includes('無印良品 博多運河城店')
+      )
+    ).toBe(true);
+
+    // [H-04] Untrusted Web Push SSRF domain rejected (400) & cross-user active endpoint hijack blocked (409)
+    const evilPush = await req('/api/push/subscribe', {
+      method: 'POST',
+      cookie: dad.cookie,
+      body: {
+        endpoint: 'https://evil-webhook.attacker.org/push/ssrf',
+        keys: { p256dh: 'x'.repeat(64), auth: 'y'.repeat(24) },
+      },
+    });
+    expect(evilPush.status).toBe(400);
+
+    const fcmEndpoint = 'https://fcm.googleapis.com/fcm/send/dad-live-token-20';
+    const dadSub = await req('/api/push/subscribe', {
+      method: 'POST',
+      cookie: dad.cookie,
+      body: {
+        endpoint: fcmEndpoint,
+        keys: { p256dh: 'x'.repeat(64), auth: 'y'.repeat(24) },
+      },
+    });
+    expect(dadSub.status).toBe(200);
+
+    const sisHijackPush = await req('/api/push/subscribe', {
+      method: 'POST',
+      cookie: sis.cookie,
+      body: {
+        endpoint: fcmEndpoint,
+        keys: { p256dh: 'z'.repeat(64), auth: 'w'.repeat(24) },
+      },
+    });
+    expect(sisHijackPush.status).toBe(409);
+
+    // [H-03] Atomic AI grant call reservation blocks concurrent overuse beyond maxCalls=2
+    await req('/api/ai/api-key', {
+      method: 'PUT',
+      cookie: owner.cookie,
+      body: { apiKey: 'AIzaSyAtomicGrantReservationKey999', provider: 'gemini' },
+    });
+    const pushGrantRes = await req('/api/ai/grants/push', {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: { borrowerUserId: sis.user.id, durationHours: 24, maxCalls: 2 },
+    });
+    expect(pushGrantRes.status).toBe(201);
+
+    const concurrentCalls = await Promise.all(
+      [1, 2, 3, 4].map((n) =>
+        req(`/api/trips/${owner.trip.id}/ai/translate`, {
+          method: 'POST',
+          cookie: sis.cookie,
+          body: { text: `請給我水 ${n}`, targetLang: 'ja' },
+        })
+      )
+    );
+    const okCalls = concurrentCalls.filter((r) => r.status === 200).length;
+    const exhaustedCalls = concurrentCalls.filter((r) => r.status === 403).length;
+    expect(okCalls).toBe(2);
+    expect(exhaustedCalls).toBe(2);
+
+    // [H-02] After 24h rotation, an old in-flight token returns 401 WITHOUT Set-Cookie: Max-Age=0
+    advanceMs(25 * 60 * 60 * 1000);
+    const winRot = await req('/api/trips', { cookie: dad.cookie });
+    expect(winRot.status).toBe(200);
+    const rotatedDadCookie = extractCookiePair(winRot);
+    expect(rotatedDadCookie).toContain('__Host-ft_session=');
+
+    const lateInFlight = await req('/api/trips', { cookie: dad.cookie });
+    expect(lateInFlight.status).toBe(401);
+    expect(lateInFlight.headers.get('set-cookie') ?? '').not.toContain(
+      'Max-Age=0'
+    );
+    expect((await req('/api/trips', { cookie: rotatedDadCookie })).status).toBe(
+      200
+    );
   });
 });

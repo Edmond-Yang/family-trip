@@ -161,6 +161,48 @@ function isBrowserPushSupported(): boolean {
   );
 }
 
+async function getPushServiceWorkerRegistration(): Promise<ServiceWorkerRegistration | null> {
+  if (!isBrowserPushSupported()) return null;
+  try {
+    return (
+      (await navigator.serviceWorker.getRegistration('/')) ??
+      (await navigator.serviceWorker.getRegistration()) ??
+      null
+    );
+  } catch {
+    return null;
+  }
+}
+
+async function ensureActivePushServiceWorker(): Promise<ServiceWorkerRegistration> {
+  const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+  const readyReg = await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise<ServiceWorkerRegistration>((resolve) =>
+      window.setTimeout(() => resolve(reg), 3500)
+    ),
+  ]);
+  const targetReg = readyReg ?? reg;
+  const candidate =
+    targetReg.active ?? targetReg.waiting ?? targetReg.installing;
+  if (candidate && candidate.state !== 'activated') {
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        candidate.removeEventListener('statechange', onState);
+        resolve();
+      };
+      const onState = () => {
+        if (candidate.state === 'activated' || candidate.state === 'redundant') {
+          done();
+        }
+      };
+      candidate.addEventListener('statechange', onState);
+      window.setTimeout(done, 2500);
+    });
+  }
+  return targetReg;
+}
+
 function patchDevicePushCacheForUser(
   userId: string,
   partial: Partial<DevicePushCacheEntry>
@@ -235,7 +277,7 @@ async function fetchPushStatusIntoCache(
     const pushSupported = isBrowserPushSupported();
     let currentEndpoint: string | null = null;
     if (pushSupported) {
-      const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+      const reg = await getPushServiceWorkerRegistration();
       const sub = reg ? await reg.pushManager.getSubscription() : null;
       currentEndpoint = sub?.endpoint ?? null;
     }
@@ -260,12 +302,6 @@ async function fetchPushStatusIntoCache(
         pushSubscribed: currentEndpoint
           ? Boolean(data.currentEndpointSubscribed)
           : false,
-        pushLoaded: true,
-      });
-    }
-    if (pushSupported) {
-      return patchDevicePushCacheForUser(userId, {
-        pushSubscribed: Boolean(currentEndpoint),
         pushLoaded: true,
       });
     }
@@ -401,7 +437,11 @@ function SwipeableSettingsRow({
     }
     axisRef.current = 'none';
     setDragging(false);
-    if (offsetX <= -snapThreshold) {
+    const keepOpen =
+      startOffsetRef.current < -10
+        ? offsetX <= startOffsetRef.current + 24
+        : offsetX <= -snapThreshold;
+    if (keepOpen) {
       setOffsetX(-actionWidth);
     } else {
       setOffsetX(0);
@@ -726,6 +766,9 @@ export function PersonalSettingsModal({
   const [pushConfigured, setPushConfigured] = useState(
     () => cachedDevicePush?.pushConfigured ?? false
   );
+  const [pushConfigChecked, setPushConfigChecked] = useState(
+    () => cachedDevicePush?.pushLoaded ?? false
+  );
   const [pushVapidKey, setPushVapidKey] = useState<string | null>(
     () => cachedDevicePush?.pushVapidKey ?? null
   );
@@ -756,6 +799,7 @@ export function PersonalSettingsModal({
     setMaxDevices(entry.maxDevices);
     setDevicesLoaded(entry.devicesLoaded);
     setPushConfigured(entry.pushConfigured);
+    setPushConfigChecked(entry.pushLoaded);
     setPushVapidKey(entry.pushVapidKey);
     setPushSubCount(entry.pushSubCount);
     setPushSubs(entry.pushSubs);
@@ -763,12 +807,29 @@ export function PersonalSettingsModal({
   }
 
   const pushSupported = isBrowserPushSupported();
+  const [isStandaloneDisplay, setIsStandaloneDisplay] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(display-mode: standalone)').matches ||
+        Boolean((navigator as Navigator & { standalone?: boolean }).standalone)
+      : false
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(display-mode: standalone)');
+    const updateStandalone = () => {
+      setIsStandaloneDisplay(
+        mq.matches ||
+          Boolean((navigator as Navigator & { standalone?: boolean }).standalone)
+      );
+    };
+    updateStandalone();
+    mq.addEventListener?.('change', updateStandalone);
+    return () => mq.removeEventListener?.('change', updateStandalone);
+  }, []);
   const isIosNeedsPwa =
     typeof navigator !== 'undefined' &&
     /iPhone|iPad|iPod/i.test(navigator.userAgent) &&
-    typeof window !== 'undefined' &&
-    !window.matchMedia('(display-mode: standalone)').matches &&
-    !(navigator as Navigator & { standalone?: boolean }).standalone;
+    !isStandaloneDisplay;
 
   function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
     const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
@@ -785,6 +846,7 @@ export function PersonalSettingsModal({
     const entry = await fetchPushStatusIntoCache(user.id);
     if (entry && isMountedRef.current) {
       setPushConfigured(entry.pushConfigured);
+      setPushConfigChecked(entry.pushLoaded);
       setPushVapidKey(entry.pushVapidKey);
       setPushSubCount(entry.pushSubCount);
       setPushSubs(entry.pushSubs);
@@ -824,7 +886,7 @@ export function PersonalSettingsModal({
     setPushBusy(true);
     try {
       if (pushSubscribed) {
-        const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+        const reg = await getPushServiceWorkerRegistration();
         const sub = reg ? await reg.pushManager.getSubscription() : null;
         const endpoint = sub?.endpoint;
         if (sub) await sub.unsubscribe();
@@ -838,26 +900,55 @@ export function PersonalSettingsModal({
         if (typeof data.subscriptionCount === 'number') {
           setPushSubCount(data.subscriptionCount);
         }
-        await loadPushStatus();
+        await Promise.all([loadPushStatus(), loadMyDevices()]);
         onNotify('已停用此裝置的系統推播通知');
         return;
       }
 
-      if (!pushConfigured || !pushVapidKey) {
-        throw new Error('伺服器尚未完成推播通知設定');
-      }
-      const perm = await Notification.requestPermission();
+      // Request OS notification permission immediately inside the synchronous user gesture
+      const currentPerm = Notification.permission;
+      const perm =
+        currentPerm === 'granted'
+          ? 'granted'
+          : await Notification.requestPermission();
       if (perm !== 'granted') {
         throw new Error('尚未允許通知權限，請至瀏覽器或系統設定開啟');
       }
-      const reg = await navigator.serviceWorker.register('/sw.js');
-      await navigator.serviceWorker.ready;
+
+      let activeConfigured = pushConfigured;
+      let activeVapidKey = pushVapidKey;
+      if (!activeConfigured || !activeVapidKey) {
+        const fresh = await fetchPushStatusIntoCache(user.id);
+        if (fresh && isMountedRef.current) {
+          syncDevicePushStateFromCache(fresh);
+        }
+        activeConfigured = fresh?.pushConfigured ?? false;
+        activeVapidKey = fresh?.pushVapidKey ?? null;
+      }
+      if (!activeConfigured || !activeVapidKey) {
+        throw new Error('伺服器尚未完成推播通知設定');
+      }
+
+      const reg = await ensureActivePushServiceWorker();
       let sub = await reg.pushManager.getSubscription();
       if (!sub) {
-        sub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(pushVapidKey),
-        });
+        try {
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(activeVapidKey),
+          });
+        } catch (subErr) {
+          // Recover cleanly if a stale browser subscription had a mismatched applicationServerKey
+          const existing = await reg.pushManager.getSubscription();
+          if (existing) {
+            await existing.unsubscribe().catch(() => false);
+          }
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(activeVapidKey),
+          });
+          void subErr;
+        }
       }
       const subJson = sub.toJSON();
       const detailedDeviceLabel = await detectDetailedDeviceLabel();
@@ -882,7 +973,7 @@ export function PersonalSettingsModal({
       if (typeof data.subscriptionCount === 'number') {
         setPushSubCount(data.subscriptionCount);
       }
-      await loadPushStatus();
+      await Promise.all([loadPushStatus(), loadMyDevices()]);
       onNotify('已開啟此裝置的系統推播通知');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '操作推播通知失敗');
@@ -965,6 +1056,22 @@ export function PersonalSettingsModal({
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user.id]);
+
+  useEffect(() => {
+    const onRefreshVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void loadPushStatus();
+        void loadMyDevices();
+      }
+    };
+    document.addEventListener('visibilitychange', onRefreshVisible);
+    window.addEventListener('focus', onRefreshVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onRefreshVisible);
+      window.removeEventListener('focus', onRefreshVisible);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user.id]);
@@ -2588,7 +2695,7 @@ export function PersonalSettingsModal({
                                   ? 'iPhone 請先點分享 → 加入主畫面後啟用'
                                   : !pushSupported
                                     ? '目前瀏覽器不支援系統推播'
-                                    : !pushConfigured
+                                    : pushConfigChecked && !pushConfigured
                                       ? '伺服器尚未完成推播通知設定'
                                       : '關閉網頁也能在通知列收到記帳動態'}
                             </p>
@@ -2602,7 +2709,9 @@ export function PersonalSettingsModal({
                             pushBusy ||
                             !pushSupported ||
                             isIosNeedsPwa ||
-                            (!pushSubscribed && !pushConfigured)
+                            (!pushSubscribed &&
+                              pushConfigChecked &&
+                              !pushConfigured)
                           }
                           onChange={() => void handleToggleWebPush()}
                         />

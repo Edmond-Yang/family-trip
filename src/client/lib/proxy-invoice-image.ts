@@ -35,10 +35,12 @@ export interface ProxyInvoiceData {
   proxyUser: TripMember;
   entries: ProxyInvoiceExpenseEntry[];
   totalOwedBase: number;
+  totalPaidBase: number;
   totalItemCount: number;
   byPayer: ProxyInvoicePayerSummary[];
   prepaidNetBase: number;
   netDueBase: number;
+  netCreditBase: number;
 }
 
 export interface ProxyInvoiceImageOptions {
@@ -181,17 +183,24 @@ export function buildProxyInvoiceData(
   const balanceRow = settlement?.balances.find(
     (b) => b.userId === proxyUser.user_id
   );
+  const totalPaidBase = balanceRow?.totalPaidBase ?? 0;
   const prepaidNetBase = balanceRow?.prepaidNetBase ?? 0;
-  const netDueBase = Math.max(0, totalOwedBase - prepaidNetBase);
+  // Exact ledger balance identity: netBalanceBase = totalPaidBase - totalOwedBase + prepaidNetBase
+  // (> 0 means net receivable/creditor; < 0 means net due/debtor)
+  const rawNetDue = totalOwedBase - totalPaidBase - prepaidNetBase;
+  const netDueBase = Math.max(0, rawNetDue);
+  const netCreditBase = Math.max(0, -rawNetDue);
 
   return {
     proxyUser,
     entries,
     totalOwedBase,
+    totalPaidBase,
     totalItemCount,
     byPayer,
     prepaidNetBase,
     netDueBase,
+    netCreditBase,
   };
 }
 
@@ -315,7 +324,8 @@ export async function generateProxyInvoiceImages(
   const hasOverflowPayers = overflowPayers.length > 0;
   const page1PayerCardH = measurePayerCardH(
     page1Payers.length,
-    !hasOverflowPayers && invoice.prepaidNetBase !== 0
+    !hasOverflowPayers &&
+      (invoice.prepaidNetBase !== 0 || invoice.totalPaidBase > 0)
   );
 
   const page1FixedTop =
@@ -349,12 +359,14 @@ export async function generateProxyInvoiceImages(
     slices: ProxyInvoiceEntrySlice[];
   }> = [];
 
+  const hasAdjustmentNote =
+    invoice.prepaidNetBase !== 0 || invoice.totalPaidBase > 0;
   const firstPagePayers =
     page1Payers.length > 0
       ? {
           items: page1Payers,
           isContinued: false,
-          showPrepaidNote: !hasOverflowPayers && invoice.prepaidNetBase !== 0,
+          showPrepaidNote: !hasOverflowPayers && hasAdjustmentNote,
         }
       : undefined;
 
@@ -367,7 +379,7 @@ export async function generateProxyInvoiceImages(
         payers: {
           items: chunk,
           isContinued: true,
-          showPrepaidNote: isLastChunk && invoice.prepaidNetBase !== 0,
+          showPrepaidNote: isLastChunk && hasAdjustmentNote,
         },
         slices: [],
       });
@@ -614,10 +626,22 @@ export async function generateProxyInvoiceImages(
       );
       ctx.fillStyle = palette.muted;
       ctx.font = `600 14px ${fontFamily}`;
-      const heroSub =
-        invoice.prepaidNetBase > 0
-          ? `${tripName} · 原計 ${formatTwd(invoice.totalOwedBase)} · 已預付 ${formatTwd(invoice.prepaidNetBase)}`
-          : `${tripName} · 共 ${invoice.entries.length} 筆消費 · ${invoice.totalItemCount} 項商品`;
+      const subParts = [`${tripName}`];
+      if (invoice.totalPaidBase > 0 || invoice.prepaidNetBase !== 0) {
+        subParts.push(`消費分攤 ${formatTwd(invoice.totalOwedBase)}`);
+        if (invoice.totalPaidBase > 0) {
+          subParts.push(`本人代墊 ${formatTwd(invoice.totalPaidBase)}`);
+        }
+        if (invoice.prepaidNetBase > 0) {
+          subParts.push(`已預付 ${formatTwd(invoice.prepaidNetBase)}`);
+        } else if (invoice.prepaidNetBase < 0) {
+          subParts.push(`已預收 ${formatTwd(Math.abs(invoice.prepaidNetBase))}`);
+        }
+      } else {
+        subParts.push(`共 ${invoice.entries.length} 筆消費`);
+        subParts.push(`${invoice.totalItemCount} 項商品`);
+      }
+      const heroSub = subParts.join(' · ');
       ctx.fillText(truncateText(ctx, heroSub, cardW - 52), pad + 26, y + 118);
 
       // Divider hairline inside hero card
@@ -631,20 +655,26 @@ export async function generateProxyInvoiceImages(
       // Hero Total Amount Row
       ctx.fillStyle = palette.muted;
       ctx.font = `600 15px ${fontFamily}`;
-      ctx.fillText(
-        invoice.prepaidNetBase > 0
-          ? '折抵預付後應付總額'
-          : isProxy
-            ? '代購應付總金額'
-            : '應付消費總金額',
-        pad + 26,
-        y + 188
-      );
+      const heroAmountLabel =
+        invoice.netCreditBase > 0
+          ? '折抵本人代墊後應收總額'
+          : invoice.totalPaidBase > 0 || invoice.prepaidNetBase !== 0
+            ? '結算互抵後應付總額'
+            : isProxy
+              ? '代購應付總金額'
+              : '應付消費總金額';
+      ctx.fillText(heroAmountLabel, pad + 26, y + 188);
 
       ctx.fillStyle = palette.ink;
       ctx.font = `900 40px ${fontFamily}`;
       ctx.textAlign = 'right';
-      ctx.fillText(formatTwd(invoice.netDueBase), pad + cardW - 26, y + 194);
+      ctx.fillText(
+        invoice.netCreditBase > 0
+          ? `+${formatTwd(invoice.netCreditBase)}`
+          : formatTwd(invoice.netDueBase),
+        pad + cardW - 26,
+        y + 194
+      );
       ctx.textAlign = 'left';
 
       y += heroHeaderH;
@@ -693,14 +723,25 @@ export async function generateProxyInvoiceImages(
           py += 42;
         });
 
-        if (plan.payers.showPrepaidNote && invoice.prepaidNetBase !== 0) {
+        if (plan.payers.showPrepaidNote && hasAdjustmentNote) {
           ctx.textAlign = 'left';
           ctx.fillStyle = palette.muted;
           ctx.font = `500 13px ${fontFamily}`;
+          const adjNotes: string[] = [];
+          if (invoice.totalPaidBase > 0) {
+            adjNotes.push(`本人已代墊 ${formatTwd(invoice.totalPaidBase)}`);
+          }
+          if (invoice.prepaidNetBase > 0) {
+            adjNotes.push(`已預付 ${formatTwd(invoice.prepaidNetBase)}`);
+          } else if (invoice.prepaidNetBase < 0) {
+            adjNotes.push(`已預收 ${formatTwd(Math.abs(invoice.prepaidNetBase))}`);
+          }
           ctx.fillText(
-            invoice.prepaidNetBase > 0
-              ? `＊已另預付 ${formatTwd(invoice.prepaidNetBase)}，實付金額如上方總計。`
-              : `＊另有預收調整 ${formatTwd(Math.abs(invoice.prepaidNetBase))}。`,
+            truncateText(
+              ctx,
+              `＊${adjNotes.join('、')}，互抵後結算金額如上方總計。`,
+              cardW - 48
+            ),
             pad + 24,
             py + 22
           );
@@ -767,10 +808,14 @@ export async function generateProxyInvoiceImages(
 
       ctx.fillStyle = palette.ink;
       ctx.font = `800 20px ${fontFamily}`;
+      const contNetText =
+        invoice.netCreditBase > 0
+          ? `淨應收 +${formatTwd(invoice.netCreditBase)}`
+          : `總應付 ${formatTwd(invoice.netDueBase)}`;
       ctx.fillText(
         truncateText(
           ctx,
-          `${invoice.proxyUser.display_name} · 總應付 ${formatTwd(invoice.netDueBase)}`,
+          `${invoice.proxyUser.display_name} · ${contNetText}`,
           cardW - pageBadgeW - 64
         ),
         pad + 24,
@@ -822,14 +867,25 @@ export async function generateProxyInvoiceImages(
           py += 42;
         });
 
-        if (plan.payers.showPrepaidNote && invoice.prepaidNetBase !== 0) {
+        if (plan.payers.showPrepaidNote && hasAdjustmentNote) {
           ctx.textAlign = 'left';
           ctx.fillStyle = palette.muted;
           ctx.font = `500 13px ${fontFamily}`;
+          const adjNotes: string[] = [];
+          if (invoice.totalPaidBase > 0) {
+            adjNotes.push(`本人已代墊 ${formatTwd(invoice.totalPaidBase)}`);
+          }
+          if (invoice.prepaidNetBase > 0) {
+            adjNotes.push(`已預付 ${formatTwd(invoice.prepaidNetBase)}`);
+          } else if (invoice.prepaidNetBase < 0) {
+            adjNotes.push(`已預收 ${formatTwd(Math.abs(invoice.prepaidNetBase))}`);
+          }
           ctx.fillText(
-            invoice.prepaidNetBase > 0
-              ? `＊已另預付 ${formatTwd(invoice.prepaidNetBase)}，實付金額如上方總計。`
-              : `＊另有預收調整 ${formatTwd(Math.abs(invoice.prepaidNetBase))}。`,
+            truncateText(
+              ctx,
+              `＊${adjNotes.join('、')}，互抵後結算金額如上方總計。`,
+              cardW - 48
+            ),
             pad + 24,
             py + 22
           );
@@ -1013,7 +1069,9 @@ export async function generateProxyInvoiceImages(
           ctx.fillStyle = palette.accent;
           ctx.font = `800 19px ${fontFamily}`;
           ctx.fillText(
-            `總金額 ${formatTwd(invoice.netDueBase)}`,
+            invoice.netCreditBase > 0
+              ? `淨應收 +${formatTwd(invoice.netCreditBase)}`
+              : `總應付 ${formatTwd(invoice.netDueBase)}`,
             pad + cardW - 24,
             footerBarY + 32
           );

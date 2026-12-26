@@ -66,6 +66,7 @@ export function PhotoLightbox({
   const [naturalRatios, setNaturalRatios] = useState<Record<string, number>>(
     {}
   );
+  const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
   const reducedTransparency = useMediaFlag(
     '(prefers-reduced-transparency: reduce)'
@@ -669,49 +670,67 @@ export function PhotoLightbox({
             const isActive = i === activeIndex;
             const ratio = naturalRatios[src];
             const isWideReceipt = ratio !== undefined && ratio > 1.25;
+            const isBroken = Boolean(brokenImages[src]);
             return (
               <div
                 key={`${src}-${i}`}
                 className="flex h-full w-full shrink-0 items-center justify-center px-4"
               >
-                <img
-                  src={src}
-                  alt={`收據照片 ${i + 1}`}
-                  draggable={false}
-                  onLoad={(e) => {
-                    const el = e.currentTarget;
-                    if (el.naturalWidth > 0 && el.naturalHeight > 0) {
-                      const nextRatio = el.naturalWidth / el.naturalHeight;
-                      setNaturalRatios((prev) =>
-                        prev[src] === nextRatio
-                          ? prev
-                          : { ...prev, [src]: nextRatio }
-                      );
+                {isBroken ? (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="flex max-w-xs flex-col items-center justify-center gap-2 rounded-3xl border border-white/15 bg-white/10 px-6 py-8 text-center backdrop-blur-md"
+                  >
+                    <p className="text-sm font-bold text-white">
+                      收據原圖無法載入
+                    </p>
+                    <p className="text-xs leading-relaxed text-white/75">
+                      圖片可能已被清除、損毀，或目前處於離線狀態
+                    </p>
+                  </div>
+                ) : (
+                  <img
+                    src={src}
+                    alt={`收據照片 ${i + 1}`}
+                    draggable={false}
+                    onError={() =>
+                      setBrokenImages((prev) => ({ ...prev, [src]: true }))
                     }
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    toggleZoomAt(e.clientX, e.clientY);
-                  }}
-                  className={`rounded-2xl object-contain shadow-2xl will-change-transform ${
-                    isWideReceipt
-                      ? 'w-[88vw] max-w-5xl h-auto max-h-[80dvh]'
-                      : 'h-[80dvh] max-h-[80dvh] w-auto max-w-[92vw]'
-                  }`}
-                  style={
-                    isActive
-                      ? {
-                          transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
-                          transition:
-                            dragging || reducedMotion
-                              ? 'none'
-                              : `transform 240ms ${APPLE_EASE_CSS}`,
-                          cursor: scale > 1.05 ? 'grab' : 'zoom-in',
-                        }
-                      : undefined
-                  }
-                />
+                    onLoad={(e) => {
+                      const el = e.currentTarget;
+                      if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+                        const nextRatio = el.naturalWidth / el.naturalHeight;
+                        setNaturalRatios((prev) =>
+                          prev[src] === nextRatio
+                            ? prev
+                            : { ...prev, [src]: nextRatio }
+                        );
+                      }
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      toggleZoomAt(e.clientX, e.clientY);
+                    }}
+                    className={`rounded-2xl object-contain shadow-2xl will-change-transform ${
+                      isWideReceipt
+                        ? 'w-[88vw] max-w-5xl h-auto max-h-[80dvh]'
+                        : 'h-[80dvh] max-h-[80dvh] w-auto max-w-[92vw]'
+                    }`}
+                    style={
+                      isActive
+                        ? {
+                            transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                            transition:
+                              dragging || reducedMotion
+                                ? 'none'
+                                : `transform 240ms ${APPLE_EASE_CSS}`,
+                            cursor: scale > 1.05 ? 'grab' : 'zoom-in',
+                          }
+                        : undefined
+                    }
+                  />
+                )}
               </div>
             );
           })}

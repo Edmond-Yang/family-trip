@@ -430,6 +430,14 @@ export function ReceiptCaptureModal({
     setError(null);
     try {
       const r2Keys = await uploadReceiptsToR2(trip.id, photos);
+      if (r2Keys.length === 0) {
+        throw new Error('收據原圖上傳失敗，請確認網路連線後再試');
+      }
+      if (r2Keys.length < photos.length) {
+        onNotify(
+          `已上傳 ${r2Keys.length} / ${photos.length} 張收據原圖，部分照片因網路未完成上傳`
+        );
+      }
       onReadyDrafts([
         {
           title: hintText.trim() || '收據消費',

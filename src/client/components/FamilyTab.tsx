@@ -225,7 +225,11 @@ function SwipeableProxyRow({
     }
     axisRef.current = 'none';
     setDragging(false);
-    if (offsetX <= -PROXY_SNAP_THRESHOLD) {
+    const keepOpen =
+      startOffsetRef.current < -10
+        ? offsetX <= startOffsetRef.current + 22
+        : offsetX <= -PROXY_SNAP_THRESHOLD;
+    if (keepOpen) {
       setOffsetX(-PROXY_DELETE_WIDTH);
     } else {
       setOffsetX(0);
@@ -1030,7 +1034,7 @@ function InviteQrSheet({
 
 interface MemberMenuSheetProps {
   member: TripMember;
-  isOwner: boolean;
+  isGlobalOwner: boolean;
   busy: boolean;
   deviceBindPaused: boolean;
   forceLogoutBusy: boolean;
@@ -1042,7 +1046,7 @@ interface MemberMenuSheetProps {
 
 function MemberMenuSheet({
   member,
-  isOwner,
+  isGlobalOwner,
   busy,
   deviceBindPaused,
   forceLogoutBusy,
@@ -1155,32 +1159,34 @@ function MemberMenuSheet({
             role="menu"
             className="space-y-2 px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] sm:px-5 sm:pb-5"
           >
-            <button
-              type="button"
-              role="menuitem"
-              disabled={busy || deviceBindPaused}
-              onClick={() => {
-                pendingActionRef.current = () => onRebindPasskey(member);
-                dismiss();
-              }}
-              className="flex min-h-[46px] w-full items-center gap-3 rounded-2xl px-4 py-2.5 text-left text-sm font-semibold transition cursor-pointer disabled:opacity-45"
-              style={{
-                background: 'var(--subtle)',
-                color: 'var(--ink)',
-              }}
-            >
-              <RefreshCw
-                className="h-4 w-4 shrink-0"
-                style={{ color: 'var(--brand-text)' }}
-              />
-              <span>
-                {deviceBindPaused
-                  ? '換機重綁 Passkey · 已暫停'
-                  : '換機重綁 Passkey'}
-              </span>
-            </button>
+            {isGlobalOwner && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy || deviceBindPaused}
+                onClick={() => {
+                  pendingActionRef.current = () => onRebindPasskey(member);
+                  dismiss();
+                }}
+                className="flex min-h-[46px] w-full items-center gap-3 rounded-2xl px-4 py-2.5 text-left text-sm font-semibold transition cursor-pointer disabled:opacity-45"
+                style={{
+                  background: 'var(--subtle)',
+                  color: 'var(--ink)',
+                }}
+              >
+                <RefreshCw
+                  className="h-4 w-4 shrink-0"
+                  style={{ color: 'var(--brand-text)' }}
+                />
+                <span>
+                  {deviceBindPaused
+                    ? '換機重綁 Passkey · 已暫停'
+                    : '換機重綁 Passkey'}
+                </span>
+              </button>
+            )}
 
-            {isOwner && member.status === 'active' && (
+            {isGlobalOwner && member.status === 'active' && (
               <button
                 type="button"
                 role="menuitem"
@@ -3197,6 +3203,7 @@ interface Props {
   trips: TripDetail[];
   members: TripMember[];
   currentUserId: string;
+  isGlobalOwner?: boolean;
   personalFxFeeBps?: number | null;
   personalCashbackBps?: number | null;
   stepUpActive: boolean;
@@ -3249,6 +3256,7 @@ export function FamilyTab({
   trip,
   members,
   currentUserId,
+  isGlobalOwner = false,
   personalFxFeeBps = null,
   personalCashbackBps = null,
   stepUpActive,
@@ -3518,20 +3526,25 @@ export function FamilyTab({
     const dismissInvite = (reason: 'used' | 'expired') => {
       if (closed || !active) return;
       closed = true;
+      const wasSheetOpen = inviteSheetOpenRef.current;
       onClearInvite();
-      if (inviteSheetDismissRef.current) {
-        inviteSheetDismissRef.current();
-      } else {
-        setInviteSheetOpen(false);
+      if (wasSheetOpen) {
+        if (inviteSheetDismissRef.current) {
+          inviteSheetDismissRef.current();
+        } else {
+          setInviteSheetOpen(false);
+        }
       }
       if (reason === 'used') {
         onNotify(
           latestInvite.purpose === 'rebind_passkey'
             ? '換機重綁 QR Code 已使用，已自動關閉'
-            : '帳本邀請 QR Code 已達上限，已自動關閉'
+            : wasSheetOpen
+              ? '帳本邀請 QR Code 已達上限，已自動關閉'
+              : '新成員已透過邀請加入帳本'
         );
         void onTripUpdated();
-      } else {
+      } else if (wasSheetOpen) {
         onNotify('QR Code 已過期，已自動關閉');
       }
     };
@@ -3589,8 +3602,18 @@ export function FamilyTab({
       }
     }, 500);
 
+    let lastSeenUsedCount = 0;
+
     const checkInviteStatus = async () => {
-      if (!active || closed || !isAdmin || !latestInvite.id) return;
+      if (
+        !active ||
+        closed ||
+        !isAdmin ||
+        !latestInvite.id ||
+        !inviteSheetOpenRef.current
+      ) {
+        return;
+      }
       try {
         const res = await fetch(`/api/trips/${trip.id}/invites`);
         if (!res.ok || !active || closed) return;
@@ -3603,11 +3626,15 @@ export function FamilyTab({
           }>;
         };
         const matched = data.invites?.find((inv) => inv.id === latestInvite.id);
-        if (
-          matched &&
-          (matched.used_count >= matched.max_uses || matched.revoked_at !== null)
-        ) {
+        if (!matched) return;
+        if (matched.used_count >= matched.max_uses || matched.revoked_at !== null) {
           dismissInvite('used');
+          return;
+        }
+        if (matched.used_count > lastSeenUsedCount) {
+          lastSeenUsedCount = matched.used_count;
+          onNotify('有新成員已掃碼送出申請，可於下方核准');
+          void onTripUpdated();
         }
       } catch {
         // Ignore transient network errors
@@ -3615,13 +3642,13 @@ export function FamilyTab({
     };
 
     const pollTimer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && inviteSheetOpenRef.current) {
         void checkInviteStatus();
       }
     }, 2500);
 
     const onVis = () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && inviteSheetOpenRef.current) {
         void checkInviteStatus();
       }
     };
@@ -4014,7 +4041,7 @@ export function FamilyTab({
   ];
 
   return (
-    <div className="grid grid-cols-1 gap-3.5 sm:gap-5 lg:grid-cols-12 xl:gap-7 lg:items-start">
+    <div className="grid grid-cols-1 gap-3.5 sm:gap-5 lg:grid-cols-12 xl:gap-7 2xl:gap-10 min-[2400px]:gap-12 lg:items-start">
       {/* GROUP 1: 行程摘要卡 Hero 焦點 */}
       <section
         className="lg:col-span-12 rounded-3xl overflow-hidden"
@@ -6207,7 +6234,7 @@ export function FamilyTab({
       {actionMenuMember && (
         <MemberMenuSheet
           member={actionMenuMember}
-          isOwner={isOwner}
+          isGlobalOwner={isGlobalOwner}
           busy={busy}
           deviceBindPaused={deviceBindPaused}
           forceLogoutBusy={forceLogoutBusyId === actionMenuMember.user_id}
@@ -6232,8 +6259,9 @@ export function FamilyTab({
           onRevokeMember={(target) => {
             setConfirmState({
               title: `撤銷「${target.display_name}」的帳本權限？`,
-              description:
-                '撤銷後該成員將無法再檢視或編輯此帳本，並同步登出其裝置。既有消費與分帳紀錄仍會保留。',
+              description: isGlobalOwner
+                ? '撤銷後該成員將無法再檢視或編輯此帳本，並同步登出其裝置。既有消費與分帳紀錄仍會保留。'
+                : '撤銷後該成員將無法再檢視或編輯此帳本。既有消費與分帳紀錄仍會保留。',
               confirmLabel: '確認撤銷權限',
               confirmTone: 'danger',
               onConfirm: () => onMemberAction(target.user_id, 'revoke'),

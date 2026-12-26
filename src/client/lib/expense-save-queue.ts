@@ -16,9 +16,13 @@ export interface QueuedExpenseSaveJob extends ExpenseSaveJobInput {
   error?: string;
   createdAt: number;
   retryCount: number;
+  nonRetryable?: boolean;
+  httpStatus?: number;
 }
 
-const STORAGE_KEY = 'ft_pending_expense_saves_v1';
+export const PENDING_EXPENSE_SAVES_STORAGE_KEY = 'ft_pending_expense_saves_v1';
+export const MAX_AUTO_SAVE_RETRIES = 5;
+const STORAGE_KEY = PENDING_EXPENSE_SAVES_STORAGE_KEY;
 
 export function loadPendingExpenseSaves(): QueuedExpenseSaveJob[] {
   try {
@@ -82,7 +86,10 @@ export function createQueuedExpenseSaveJob(
 export async function executeExpenseSaveJob(
   job: QueuedExpenseSaveJob,
   timeoutMs = 25_000
-): Promise<{ ok: true; unchanged?: boolean } | { ok: false; error: string }> {
+): Promise<
+  | { ok: true; unchanged?: boolean }
+  | { ok: false; error: string; status?: number; nonRetryable?: boolean }
+> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return { ok: false, error: '目前離線，已暫存待網路恢復後上傳' };
   }
@@ -103,7 +110,18 @@ export async function executeExpenseSaveJob(
         typeof (data as { error?: unknown }).error === 'string'
           ? (data as { error: string }).error
           : `伺服器回應錯誤 ${res.status}`;
-      return { ok: false, error: serverMsg };
+      const nonRetryable =
+        res.status >= 400 &&
+        res.status < 500 &&
+        res.status !== 401 &&
+        res.status !== 408 &&
+        res.status !== 429;
+      return {
+        ok: false,
+        error: serverMsg,
+        status: res.status,
+        nonRetryable,
+      };
     }
     const okData = (await res.json().catch(() => ({}))) as {
       unchanged?: boolean;

@@ -131,6 +131,9 @@ export function ExpenseDetailModal({
   >(() => (expense.status !== 'personal' ? 'by_member' : 'receipt_order'));
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [activeReceiptIdx, setActiveReceiptIdx] = useState(0);
+  const [brokenReceipts, setBrokenReceipts] = useState<Record<string, boolean>>(
+    {}
+  );
   const [itemPageIndex, setItemPageIndex] = useState(0);
   const [splitMemberFilter, setSplitMemberFilter] = useState<string>('all');
   const [splitPageIndex, setSplitPageIndex] = useState(0);
@@ -1680,14 +1683,31 @@ export function ExpenseDetailModal({
             border: '1px solid var(--border)',
           }}
         >
-          <img
-            key={receiptUrls[safeReceiptIdx]}
-            src={receiptUrls[safeReceiptIdx]}
-            alt={`收據 ${safeReceiptIdx + 1}`}
-            loading="lazy"
-            decoding="async"
-            className="absolute inset-0 h-full w-full object-contain p-1.5 sm:p-2 transition-opacity duration-150"
-          />
+          {brokenReceipts[receiptUrls[safeReceiptIdx] ?? ''] ? (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 px-6 text-center">
+              <p className="text-xs font-bold" style={{ color: 'var(--ink)' }}>
+                收據原圖無法載入
+              </p>
+              <p className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                圖片可能已被清除、損毀，或目前處於離線狀態
+              </p>
+            </div>
+          ) : (
+            <img
+              key={receiptUrls[safeReceiptIdx]}
+              src={receiptUrls[safeReceiptIdx]}
+              alt={`收據 ${safeReceiptIdx + 1}`}
+              loading="lazy"
+              decoding="async"
+              onError={() => {
+                const failedUrl = receiptUrls[safeReceiptIdx];
+                if (failedUrl) {
+                  setBrokenReceipts((prev) => ({ ...prev, [failedUrl]: true }));
+                }
+              }}
+              className="absolute inset-0 h-full w-full object-contain p-1.5 sm:p-2 transition-opacity duration-150"
+            />
+          )}
           <span className="pointer-events-none absolute right-2.5 bottom-2.5 z-10 rounded-full bg-black/70 px-2.5 py-1 text-[11px] font-semibold text-white">
             {safeReceiptIdx + 1} / {receiptUrls.length} · 放大
           </span>

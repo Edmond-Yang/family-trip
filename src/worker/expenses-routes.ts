@@ -15,6 +15,8 @@ import {
 } from '../shared/ledger-math';
 import { ensureTripContextColumns } from './app';
 import { recordAuditLog } from './audit';
+import { checkRateLimit } from './security';
+import { isStepUpActive } from './session';
 import type { AppDeps, AppVariables, Env } from './types';
 import { isWebPushConfigured, notifyUsersPush } from './web-push';
 import {
@@ -300,19 +302,122 @@ async function getTripRole(
 
 async function loadTripMembers(
   db: D1Database,
-  tripId: string
+  tripId: string,
+  includeRevoked = false
 ): Promise<MemberProfile[]> {
   const rows = await db
     .prepare(
-      `SELECT tm.user_id AS id, u.display_name AS displayName
-       FROM trip_members tm
-       JOIN users u ON u.id = tm.user_id
-       WHERE tm.trip_id = ? AND tm.status = 'active'
-       ORDER BY tm.joined_at ASC`
+      includeRevoked
+        ? `SELECT tm.user_id AS id, u.display_name AS displayName
+           FROM trip_members tm
+           JOIN users u ON u.id = tm.user_id
+           WHERE tm.trip_id = ? AND tm.status IN ('active', 'revoked')
+           ORDER BY tm.joined_at ASC`
+        : `SELECT tm.user_id AS id, u.display_name AS displayName
+           FROM trip_members tm
+           JOIN users u ON u.id = tm.user_id
+           WHERE tm.trip_id = ? AND tm.status = 'active'
+           ORDER BY tm.joined_at ASC`
     )
     .bind(tripId)
     .all<MemberProfile>();
   return rows.results;
+}
+
+async function validateAndNormalizeReceiptR2Keys(params: {
+  db: D1Database;
+  bucket: R2Bucket | undefined;
+  tripId: string;
+  userId: string;
+  incomingKeys: unknown;
+  existingKeys?: string[];
+  currentExpenseId?: string;
+}): Promise<{ keys: string[]; error?: string; status?: 400 | 403 }> {
+  if (!Array.isArray(params.incomingKeys)) {
+    return { keys: [] };
+  }
+  const prefix = `trips/${params.tripId}/`;
+  const keyPattern = /^trips\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/;
+  const existingSet = new Set(params.existingKeys ?? []);
+  const deduped: string[] = [];
+  for (const raw of params.incomingKeys) {
+    if (typeof raw !== 'string') continue;
+    const rawTrimmed = raw.trim();
+    if (!rawTrimmed) continue;
+    const trimmed = /^[a-zA-Z0-9._-]+$/.test(rawTrimmed)
+      ? `${prefix}${rawTrimmed}`
+      : rawTrimmed;
+    if (!trimmed.startsWith(prefix) || !keyPattern.test(trimmed)) {
+      return {
+        keys: [],
+        error: '收據圖檔路徑無效或不屬於本行程',
+        status: 400,
+      };
+    }
+    if (!deduped.includes(trimmed)) {
+      deduped.push(trimmed);
+    }
+    if (deduped.length >= 6) break;
+  }
+
+  for (const r2Key of deduped) {
+    if (existingSet.has(r2Key)) continue;
+    const receiptId = r2Key.slice(prefix.length);
+    const privConflict = await params.db
+      .prepare(
+        `SELECT id, created_by, receipt_r2_keys_json
+         FROM expenses
+         WHERE trip_id = ? AND visibility = 'private' AND created_by != ?
+           AND receipt_r2_keys_json LIKE ?`
+      )
+      .bind(params.tripId, params.userId, `%${receiptId}%`)
+      .all<{ id: string; created_by: string; receipt_r2_keys_json: string }>();
+    const hasConflict = (privConflict.results ?? []).some((row) => {
+      if (params.currentExpenseId && row.id === params.currentExpenseId) {
+        return false;
+      }
+      const rowKeys = parseJsonSafe<string[]>(row.receipt_r2_keys_json, []);
+      return rowKeys.includes(r2Key) || rowKeys.includes(receiptId);
+    });
+    if (hasConflict) {
+      return {
+        keys: [],
+        error: '無權綁定其他成員的私帳收據',
+        status: 403,
+      };
+    }
+
+    if (params.bucket) {
+      const metaObj =
+        typeof params.bucket.head === 'function'
+          ? await params.bucket.head(r2Key)
+          : await params.bucket.get(r2Key);
+      const uploadedBy = metaObj?.customMetadata?.uploadedBy;
+      if (uploadedBy && uploadedBy !== params.userId) {
+        const sharedRows = await params.db
+          .prepare(
+            `SELECT receipt_r2_keys_json
+             FROM expenses
+             WHERE trip_id = ? AND visibility = 'trip' AND deleted_at IS NULL
+               AND receipt_r2_keys_json LIKE ?`
+          )
+          .bind(params.tripId, `%${receiptId}%`)
+          .all<{ receipt_r2_keys_json: string }>();
+        const isPublicInTrip = (sharedRows.results ?? []).some((r) =>
+          parseJsonSafe<string[]>(r.receipt_r2_keys_json, []).includes(r2Key)
+        );
+        if (!isPublicInTrip) {
+          return {
+            keys: [],
+            error: '無權綁定其他成員尚未公開的收據原圖',
+            status: 403,
+          };
+        }
+      }
+    }
+  }
+
+  return { keys: deduped };
 }
 
 async function decryptExpenseRow(
@@ -477,15 +582,21 @@ async function persistExpenseItems(
 
 function tryComputeBreakdown(input: ExpenseInput): ExpenseBreakdown | null {
   if (input.status === 'pending_split') {
-    const grossForeign = Math.max(
-      0,
+    const grossForeignRaw =
       input.subtotalMinor +
-        (input.taxMinor ?? 0) +
-        (input.tipMinor ?? 0) -
-        (input.discountMinor ?? 0)
-    );
+      (input.taxMinor ?? 0) +
+      (input.tipMinor ?? 0) -
+      (input.discountMinor ?? 0);
+    if (grossForeignRaw < 0) {
+      throw new Error('折扣金額不可超過小計與稅金總和');
+    }
     const taxRefundForeign = Math.max(0, input.taxRefundMinor ?? 0);
-    const netForeign = Math.max(0, grossForeign - taxRefundForeign);
+    const netForeignRaw = grossForeignRaw - taxRefundForeign;
+    if (netForeignRaw < 0) {
+      throw new Error('退稅金額不可超過消費總額');
+    }
+    const grossForeign = grossForeignRaw;
+    const netForeign = netForeignRaw;
     const hasActualBase =
       input.actualBaseBeforeFeeMinor !== undefined &&
       input.actualBaseBeforeFeeMinor !== null;
@@ -494,7 +605,7 @@ function tryComputeBreakdown(input: ExpenseInput): ExpenseBreakdown | null {
       : Math.round(netForeign * input.fxRate);
     const effectiveFxRate =
       grossForeign > 0 && hasActualBase
-        ? Number((baseBeforeFee / grossForeign).toFixed(4))
+        ? Number((baseBeforeFee / grossForeign).toFixed(6))
         : input.fxRate;
     const foreignTaxRefundBaseMinor =
       hasActualBase && grossForeign > 0 && taxRefundForeign > 0
@@ -554,8 +665,12 @@ async function ensureExpenseExtraColumns(db: D1Database): Promise<void> {
        note TEXT NOT NULL DEFAULT '',
        paid_at TEXT NOT NULL,
        created_by TEXT NOT NULL,
-       created_at TEXT NOT NULL
+       created_at TEXT NOT NULL,
+       idempotency_key TEXT
      )`,
+    `ALTER TABLE trip_prepayments ADD COLUMN idempotency_key TEXT`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_trip_prepayments_idem
+       ON trip_prepayments(idempotency_key) WHERE idempotency_key IS NOT NULL`,
   ]) {
     try {
       await db.prepare(sql).run();
@@ -1003,13 +1118,31 @@ export function registerExpenseAndSettlementRoutes(
       idempotencyKey?: string;
     }>();
 
-    if (body.idempotencyKey) {
-      const existing = await c.env.DB.prepare(
+    const rawIdempotencyKey =
+      typeof body.idempotencyKey === 'string'
+        ? body.idempotencyKey.trim().slice(0, 128)
+        : '';
+    const scopedIdempotencyKey = rawIdempotencyKey
+      ? `${tripId}:${user.id}:${rawIdempotencyKey}`
+      : null;
+
+    const findExistingByIdempotency = async (): Promise<ExpenseDbRow | null> => {
+      if (!scopedIdempotencyKey) return null;
+      const found = await c.env.DB.prepare(
         `SELECT * FROM expenses
-         WHERE idempotency_key = ? AND trip_id = ? AND created_by = ?`
+         WHERE idempotency_key IN (?, ?)
+           AND trip_id = ?
+           AND created_by = ?
+           AND deleted_at IS NULL
+         LIMIT 1`
       )
-        .bind(body.idempotencyKey, tripId, user.id)
+        .bind(scopedIdempotencyKey, rawIdempotencyKey, tripId, user.id)
         .first<ExpenseDbRow>();
+      return found ?? null;
+    };
+
+    if (scopedIdempotencyKey) {
+      const existing = await findExistingByIdempotency();
       if (existing) {
         const decryptedExisting = await decryptExpenseRow(
           existing,
@@ -1089,12 +1222,31 @@ export function registerExpenseAndSettlementRoutes(
     } catch {
       // fallback if is_proxy column not yet migrated
     }
-    const defaultParticipantIds =
-      status === 'personal'
-        ? [user.id]
-        : body.participantIds && body.participantIds.length > 0
-          ? body.participantIds
-          : regularMemberIds;
+    const isPersonalOrPrivate =
+      status === 'personal' || visibility === 'private';
+    const resolvedPaidBy = isPersonalOrPrivate
+      ? user.id
+      : body.paidBy === undefined
+        ? user.id
+        : body.paidBy || null;
+
+    if (status === 'settled_split' && !resolvedPaidBy) {
+      return c.json(
+        { error: '已分帳消費必須指定付款人，或先存為待分帳' },
+        400
+      );
+    }
+
+    const allMemberIds = new Set(members.map((m) => m.id));
+    if (resolvedPaidBy && !allMemberIds.has(resolvedPaidBy)) {
+      return c.json({ error: '指定的付款人並非本行程有效成員' }, 400);
+    }
+
+    const defaultParticipantIds = isPersonalOrPrivate
+      ? [user.id]
+      : body.participantIds && body.participantIds.length > 0
+        ? body.participantIds
+        : regularMemberIds;
 
     const items: ExpenseLineItem[] = (body.items ?? []).map((item) => ({
       id: item.id || crypto.randomUUID(),
@@ -1103,25 +1255,43 @@ export function registerExpenseAndSettlementRoutes(
         ? String(item.translatedLabel).trim().slice(0, 80)
         : null,
       amountMinor: Math.max(0, Math.round(item.amountMinor ?? 0)),
-      participantIds: item.participantIds ?? [],
+      participantIds: isPersonalOrPrivate
+        ? [user.id]
+        : (item.participantIds ?? []),
     }));
+
+    const receiptKeysCheck = await validateAndNormalizeReceiptR2Keys({
+      db: c.env.DB,
+      bucket: c.env.RECEIPTS_BUCKET,
+      tripId,
+      userId: user.id,
+      incomingKeys: body.receiptR2Keys,
+    });
+    if (receiptKeysCheck.error) {
+      return c.json(
+        { error: receiptKeysCheck.error },
+        receiptKeysCheck.status ?? 400
+      );
+    }
 
     const nowIso = deps.now().toISOString();
     const expenseId = crypto.randomUUID();
-    const splitConfig: SplitConfig = {
-      participantIds: defaultParticipantIds,
-      shares: body.shares,
-      exactForeignAmounts: body.exactForeignAmounts,
-    };
+    const splitConfig: SplitConfig = isPersonalOrPrivate
+      ? { participantIds: [user.id] }
+      : {
+          participantIds: defaultParticipantIds,
+          shares: body.shares,
+          exactForeignAmounts: body.exactForeignAmounts,
+        };
 
     const row: ExpenseDbRow = {
       id: expenseId,
       trip_id: tripId,
       created_by: user.id,
-      paid_by: body.paidBy === undefined ? user.id : body.paidBy,
+      paid_by: resolvedPaidBy,
       status,
       visibility,
-      split_mode: splitMode,
+      split_mode: isPersonalOrPrivate && splitMode !== 'itemized' ? 'equal' : splitMode,
       title,
       merchant: body.merchant ?? null,
       category: (body.category || '餐飲').trim().slice(0, 32),
@@ -1201,9 +1371,7 @@ export function registerExpenseAndSettlementRoutes(
           ? Math.max(0, Math.round(body.overrideBaseTotalMinor))
           : null,
       split_config_json: JSON.stringify(splitConfig),
-      receipt_r2_keys_json: JSON.stringify(
-        (body.receiptR2Keys ?? []).slice(0, 6)
-      ),
+      receipt_r2_keys_json: JSON.stringify(receiptKeysCheck.keys),
       is_pinned: 0,
       created_at: nowIso,
       updated_at: nowIso,
@@ -1221,58 +1389,94 @@ export function registerExpenseAndSettlementRoutes(
 
     const encFields = await encryptExpenseFields(row, c.env, c.req.url);
 
-    await c.env.DB.prepare(
-      `INSERT INTO expenses (
-         id, trip_id, created_by, paid_by, status, visibility, split_mode,
-         title, merchant, category, note, spent_at, spent_timezone, is_pre_trip, currency, subtotal_minor,
-         tax_minor, included_tax_minor, tip_minor, discount_minor, tax_refund_minor, tax_refund_base_minor, tax_refund_mode,
-         fx_rate, fx_source, fx_fee_bps, cashback_bps, cashback_fixed_base,
-         cashback_shared, actual_base_before_fee_minor, actual_fx_fee_base_minor,
-         override_base_total_minor, split_config_json,
-         receipt_r2_keys_json, idempotency_key, created_at, updated_at
-       )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-      .bind(
-        row.id,
-        row.trip_id,
-        row.created_by,
-        row.paid_by,
-        row.status,
-        row.visibility,
-        row.split_mode,
-        encFields.title,
-        encFields.merchant,
-        row.category,
-        encFields.note,
-        row.spent_at,
-        row.spent_timezone ?? null,
-        row.is_pre_trip ?? 0,
-        row.currency,
-        row.subtotal_minor,
-        row.tax_minor,
-        row.included_tax_minor ?? 0,
-        row.tip_minor,
-        row.discount_minor,
-        row.tax_refund_minor,
-        row.tax_refund_base_minor ?? 0,
-        row.tax_refund_mode,
-        row.fx_rate,
-        row.fx_source,
-        row.fx_fee_bps,
-        row.cashback_bps,
-        row.cashback_fixed_base,
-        row.cashback_shared,
-        row.actual_base_before_fee_minor,
-        row.actual_fx_fee_base_minor,
-        row.override_base_total_minor,
-        row.split_config_json,
-        row.receipt_r2_keys_json,
-        body.idempotencyKey ?? null,
-        row.created_at,
-        row.updated_at
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO expenses (
+           id, trip_id, created_by, paid_by, status, visibility, split_mode,
+           title, merchant, category, note, spent_at, spent_timezone, is_pre_trip, currency, subtotal_minor,
+           tax_minor, included_tax_minor, tip_minor, discount_minor, tax_refund_minor, tax_refund_base_minor, tax_refund_mode,
+           fx_rate, fx_source, fx_fee_bps, cashback_bps, cashback_fixed_base,
+           cashback_shared, actual_base_before_fee_minor, actual_fx_fee_base_minor,
+           override_base_total_minor, split_config_json,
+           receipt_r2_keys_json, idempotency_key, created_at, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run();
+        .bind(
+          row.id,
+          row.trip_id,
+          row.created_by,
+          row.paid_by,
+          row.status,
+          row.visibility,
+          row.split_mode,
+          encFields.title,
+          encFields.merchant,
+          row.category,
+          encFields.note,
+          row.spent_at,
+          row.spent_timezone ?? null,
+          row.is_pre_trip ?? 0,
+          row.currency,
+          row.subtotal_minor,
+          row.tax_minor,
+          row.included_tax_minor ?? 0,
+          row.tip_minor,
+          row.discount_minor,
+          row.tax_refund_minor,
+          row.tax_refund_base_minor ?? 0,
+          row.tax_refund_mode,
+          row.fx_rate,
+          row.fx_source,
+          row.fx_fee_bps,
+          row.cashback_bps,
+          row.cashback_fixed_base,
+          row.cashback_shared,
+          row.actual_base_before_fee_minor,
+          row.actual_fx_fee_base_minor,
+          row.override_base_total_minor,
+          row.split_config_json,
+          row.receipt_r2_keys_json,
+          scopedIdempotencyKey,
+          row.created_at,
+          row.updated_at
+        )
+        .run();
+    } catch (insertErr) {
+      if (scopedIdempotencyKey && /unique/i.test(String(insertErr))) {
+        const winner = await findExistingByIdempotency();
+        if (winner) {
+          const decryptedWinner = await decryptExpenseRow(
+            winner,
+            c.env,
+            c.req.url
+          );
+          const itemsMap = await loadItemsByExpenseIds(
+            c.env.DB,
+            tripId,
+            [decryptedWinner.id],
+            c.env,
+            c.req.url
+          );
+          const winnerItems = itemsMap.get(decryptedWinner.id) ?? [];
+          const winnerBreakdown = tryComputeBreakdown(
+            rowToExpenseInput(decryptedWinner, winnerItems)
+          );
+          return c.json(
+            {
+              expense: serializeExpenseWithBreakdown(
+                decryptedWinner,
+                winnerItems,
+                winnerBreakdown
+              ),
+              deduplicated: true,
+            },
+            200
+          );
+        }
+      }
+      throw insertErr;
+    }
 
     await persistExpenseItems(
       c.env.DB,
@@ -1283,32 +1487,33 @@ export function registerExpenseAndSettlementRoutes(
       c.req.url
     );
 
-    // Auto-append new category to trip custom_categories_json if not already present
-    try {
-      const cat = row.category.trim().slice(0, 20);
-      if (cat) {
-        const tripCatRow = await c.env.DB.prepare(
-          `SELECT custom_categories_json FROM trips WHERE id = ?`
-        )
-          .bind(tripId)
-          .first<{ custom_categories_json: string }>();
-        const existingCats = parseJsonSafe<string[]>(
-          tripCatRow?.custom_categories_json ?? '[]',
-          []
-        )
-          .map((s) => String(s).trim())
-          .filter(Boolean);
-        if (!existingCats.includes(cat) && existingCats.length < 20) {
-          existingCats.push(cat);
-          await c.env.DB.prepare(
-            `UPDATE trips SET custom_categories_json = ? WHERE id = ?`
+    if (row.visibility !== 'private') {
+      try {
+        const cat = row.category.trim().slice(0, 20);
+        if (cat) {
+          const tripCatRow = await c.env.DB.prepare(
+            `SELECT custom_categories_json FROM trips WHERE id = ?`
           )
-            .bind(JSON.stringify(existingCats), tripId)
-            .run();
+            .bind(tripId)
+            .first<{ custom_categories_json: string }>();
+          const existingCats = parseJsonSafe<string[]>(
+            tripCatRow?.custom_categories_json ?? '[]',
+            []
+          )
+            .map((s) => String(s).trim())
+            .filter(Boolean);
+          if (!existingCats.includes(cat) && existingCats.length < 20) {
+            existingCats.push(cat);
+            await c.env.DB.prepare(
+              `UPDATE trips SET custom_categories_json = ? WHERE id = ?`
+            )
+              .bind(JSON.stringify(existingCats), tripId)
+              .run();
+          }
         }
+      } catch {
+        // Non-critical: expense is already saved
       }
-    } catch {
-      // Non-critical: expense is already saved
     }
 
     if (row.visibility !== 'private') {
@@ -1320,6 +1525,7 @@ export function registerExpenseAndSettlementRoutes(
         targetId: row.id,
         summary: `新增消費「${row.title}」· ${row.currency} ${row.subtotal_minor}`,
         nowIso,
+        env: c.env,
       });
     }
 
@@ -1504,7 +1710,22 @@ export function registerExpenseAndSettlementRoutes(
       items?: ExpenseLineItem[];
       receiptR2Keys?: string[];
       isPinned?: boolean;
+      expectedUpdatedAt?: string;
     }>();
+
+    const expectedUpdatedAt =
+      typeof body.expectedUpdatedAt === 'string' && body.expectedUpdatedAt.trim()
+        ? body.expectedUpdatedAt.trim()
+        : null;
+    if (expectedUpdatedAt && rawCurrent.updated_at !== expectedUpdatedAt) {
+      return c.json(
+        {
+          error: '此筆帳目剛被其他成員更新，請重新開啟後再修改',
+          code: 'CONFLICT_UPDATED',
+        },
+        409
+      );
+    }
 
     const existingItemsMap = await loadItemsByExpenseIds(
       c.env.DB,
@@ -1520,7 +1741,41 @@ export function registerExpenseAndSettlementRoutes(
 
     const currentItems = existingItemsMap.get(current.id) ?? [];
 
-    const nextItems: ExpenseLineItem[] =
+    const nextStatus = body.status ?? current.status;
+    const nextVisibility =
+      body.visibility ??
+      (nextStatus === 'personal' && current.visibility === 'private'
+        ? 'private'
+        : current.visibility);
+    const nextIsPersonalOrPrivate =
+      nextStatus === 'personal' || nextVisibility === 'private';
+
+    if (nextVisibility === 'private' && current.created_by !== user.id) {
+      return c.json({ error: '僅建立者本人可將帳目設為個人私帳' }, 403);
+    }
+
+    let normalizedReceiptJson = current.receipt_r2_keys_json;
+    if (body.receiptR2Keys !== undefined) {
+      const existingReceiptKeys = parseJsonSafe<string[]>(
+        current.receipt_r2_keys_json,
+        []
+      );
+      const check = await validateAndNormalizeReceiptR2Keys({
+        db: c.env.DB,
+        bucket: c.env.RECEIPTS_BUCKET,
+        tripId,
+        userId: user.id,
+        incomingKeys: body.receiptR2Keys,
+        existingKeys: existingReceiptKeys,
+        currentExpenseId: current.id,
+      });
+      if (check.error) {
+        return c.json({ error: check.error }, check.status ?? 400);
+      }
+      normalizedReceiptJson = JSON.stringify(check.keys);
+    }
+
+    const rawNextItems: ExpenseLineItem[] =
       body.items !== undefined
         ? body.items.map((item) => ({
             id: item.id || crypto.randomUUID(),
@@ -1532,19 +1787,43 @@ export function registerExpenseAndSettlementRoutes(
             participantIds: item.participantIds ?? [],
           }))
         : currentItems;
+    const nextItems: ExpenseLineItem[] = nextIsPersonalOrPrivate
+      ? rawNextItems.map((it) => ({ ...it, participantIds: [current.created_by] }))
+      : rawNextItems;
 
-    const nextSplitConfig: SplitConfig = {
-      participantIds:
-        body.participantIds !== undefined
-          ? body.participantIds
-          : existingSplitConfig.participantIds,
-      shares:
-        body.shares !== undefined ? body.shares : existingSplitConfig.shares,
-      exactForeignAmounts:
-        body.exactForeignAmounts !== undefined
-          ? body.exactForeignAmounts
-          : existingSplitConfig.exactForeignAmounts,
-    };
+    const nextSplitConfig: SplitConfig = nextIsPersonalOrPrivate
+      ? { participantIds: [current.created_by] }
+      : {
+          participantIds:
+            body.participantIds !== undefined
+              ? body.participantIds
+              : existingSplitConfig.participantIds,
+          shares:
+            body.shares !== undefined ? body.shares : existingSplitConfig.shares,
+          exactForeignAmounts:
+            body.exactForeignAmounts !== undefined
+              ? body.exactForeignAmounts
+              : existingSplitConfig.exactForeignAmounts,
+        };
+
+    const nextPaidBy = nextIsPersonalOrPrivate
+      ? current.created_by
+      : body.paidBy !== undefined
+        ? body.paidBy || null
+        : current.paid_by;
+
+    if (nextStatus === 'settled_split' && !nextPaidBy) {
+      return c.json(
+        { error: '已分帳消費必須指定付款人，或先存為待分帳' },
+        400
+      );
+    }
+    if (nextPaidBy && nextPaidBy !== current.paid_by) {
+      const membersAll = await loadTripMembers(c.env.DB, tripId, true);
+      if (!membersAll.some((m) => m.id === nextPaidBy)) {
+        return c.json({ error: '指定的付款人並非本行程成員' }, 400);
+      }
+    }
 
     const nowIso = deps.now().toISOString();
     const updated: ExpenseDbRow = {
@@ -1571,10 +1850,13 @@ export function registerExpenseAndSettlementRoutes(
             ? 1
             : 0
           : (current.is_pre_trip ?? 0),
-      paid_by: body.paidBy !== undefined ? body.paidBy : current.paid_by,
-      status: body.status ?? current.status,
-      visibility: body.visibility ?? current.visibility,
-      split_mode: body.splitMode ?? current.split_mode,
+      paid_by: nextPaidBy,
+      status: nextStatus,
+      visibility: nextVisibility,
+      split_mode:
+        nextIsPersonalOrPrivate && (body.splitMode ?? current.split_mode) !== 'itemized'
+          ? 'equal'
+          : (body.splitMode ?? current.split_mode),
       currency:
         body.currency !== undefined
           ? body.currency.toUpperCase().slice(0, 8)
@@ -1650,10 +1932,7 @@ export function registerExpenseAndSettlementRoutes(
             : Math.max(0, Math.round(body.overrideBaseTotalMinor))
           : current.override_base_total_minor,
       split_config_json: JSON.stringify(nextSplitConfig),
-      receipt_r2_keys_json:
-        body.receiptR2Keys !== undefined
-          ? JSON.stringify(body.receiptR2Keys.slice(0, 6))
-          : current.receipt_r2_keys_json,
+      receipt_r2_keys_json: normalizedReceiptJson,
       is_pinned:
         body.isPinned !== undefined
           ? body.isPinned
@@ -1703,55 +1982,76 @@ export function registerExpenseAndSettlementRoutes(
 
     const encFields = await encryptExpenseFields(updated, c.env, c.req.url);
 
-    await c.env.DB.prepare(
-      `UPDATE expenses
-       SET title = ?, category = ?, note = ?, spent_at = ?, spent_timezone = ?, is_pre_trip = ?, paid_by = ?,
-           status = ?, visibility = ?, split_mode = ?, currency = ?,
-           subtotal_minor = ?, tax_minor = ?, included_tax_minor = ?, tip_minor = ?, discount_minor = ?,
-           tax_refund_minor = ?, tax_refund_base_minor = ?, tax_refund_mode = ?, fx_rate = ?, fx_source = ?,
-           fx_fee_bps = ?, cashback_bps = ?, cashback_fixed_base = ?,
-           cashback_shared = ?, actual_base_before_fee_minor = ?,
-           actual_fx_fee_base_minor = ?, override_base_total_minor = ?,
-           split_config_json = ?, receipt_r2_keys_json = ?, is_pinned = ?, updated_at = ?
-       WHERE id = ? AND trip_id = ?`
-    )
-      .bind(
-        encFields.title,
-        updated.category,
-        encFields.note,
-        updated.spent_at,
-        updated.spent_timezone ?? null,
-        updated.is_pre_trip ?? 0,
-        updated.paid_by,
-        updated.status,
-        updated.visibility,
-        updated.split_mode,
-        updated.currency,
-        updated.subtotal_minor,
-        updated.tax_minor,
-        updated.included_tax_minor ?? 0,
-        updated.tip_minor,
-        updated.discount_minor,
-        updated.tax_refund_minor,
-        updated.tax_refund_base_minor ?? 0,
-        updated.tax_refund_mode,
-        updated.fx_rate,
-        updated.fx_source,
-        updated.fx_fee_bps,
-        updated.cashback_bps,
-        updated.cashback_fixed_base,
-        updated.cashback_shared,
-        updated.actual_base_before_fee_minor,
-        updated.actual_fx_fee_base_minor,
-        updated.override_base_total_minor,
-        updated.split_config_json,
-        updated.receipt_r2_keys_json,
-        updated.is_pinned ?? 0,
-        updated.updated_at,
-        expenseId,
-        tripId
-      )
+    const updateSql = expectedUpdatedAt
+      ? `UPDATE expenses
+         SET title = ?, category = ?, note = ?, spent_at = ?, spent_timezone = ?, is_pre_trip = ?, paid_by = ?,
+             status = ?, visibility = ?, split_mode = ?, currency = ?,
+             subtotal_minor = ?, tax_minor = ?, included_tax_minor = ?, tip_minor = ?, discount_minor = ?,
+             tax_refund_minor = ?, tax_refund_base_minor = ?, tax_refund_mode = ?, fx_rate = ?, fx_source = ?,
+             fx_fee_bps = ?, cashback_bps = ?, cashback_fixed_base = ?,
+             cashback_shared = ?, actual_base_before_fee_minor = ?,
+             actual_fx_fee_base_minor = ?, override_base_total_minor = ?,
+             split_config_json = ?, receipt_r2_keys_json = ?, is_pinned = ?, updated_at = ?
+         WHERE id = ? AND trip_id = ? AND deleted_at IS NULL AND updated_at = ?`
+      : `UPDATE expenses
+         SET title = ?, category = ?, note = ?, spent_at = ?, spent_timezone = ?, is_pre_trip = ?, paid_by = ?,
+             status = ?, visibility = ?, split_mode = ?, currency = ?,
+             subtotal_minor = ?, tax_minor = ?, included_tax_minor = ?, tip_minor = ?, discount_minor = ?,
+             tax_refund_minor = ?, tax_refund_base_minor = ?, tax_refund_mode = ?, fx_rate = ?, fx_source = ?,
+             fx_fee_bps = ?, cashback_bps = ?, cashback_fixed_base = ?,
+             cashback_shared = ?, actual_base_before_fee_minor = ?,
+             actual_fx_fee_base_minor = ?, override_base_total_minor = ?,
+             split_config_json = ?, receipt_r2_keys_json = ?, is_pinned = ?, updated_at = ?
+         WHERE id = ? AND trip_id = ? AND deleted_at IS NULL`;
+
+    const baseBinds = [
+      encFields.title,
+      updated.category,
+      encFields.note,
+      updated.spent_at,
+      updated.spent_timezone ?? null,
+      updated.is_pre_trip ?? 0,
+      updated.paid_by,
+      updated.status,
+      updated.visibility,
+      updated.split_mode,
+      updated.currency,
+      updated.subtotal_minor,
+      updated.tax_minor,
+      updated.included_tax_minor ?? 0,
+      updated.tip_minor,
+      updated.discount_minor,
+      updated.tax_refund_minor,
+      updated.tax_refund_base_minor ?? 0,
+      updated.tax_refund_mode,
+      updated.fx_rate,
+      updated.fx_source,
+      updated.fx_fee_bps,
+      updated.cashback_bps,
+      updated.cashback_fixed_base,
+      updated.cashback_shared,
+      updated.actual_base_before_fee_minor,
+      updated.actual_fx_fee_base_minor,
+      updated.override_base_total_minor,
+      updated.split_config_json,
+      updated.receipt_r2_keys_json,
+      updated.is_pinned ?? 0,
+      updated.updated_at,
+      expenseId,
+      tripId,
+    ];
+    const updRes = await c.env.DB.prepare(updateSql)
+      .bind(...(expectedUpdatedAt ? [...baseBinds, expectedUpdatedAt] : baseBinds))
       .run();
+    if (expectedUpdatedAt && (updRes.meta.changes ?? 0) === 0) {
+      return c.json(
+        {
+          error: '此筆帳目剛被其他成員更新，請重新開啟後再修改',
+          code: 'CONFLICT_UPDATED',
+        },
+        409
+      );
+    }
 
     await persistExpenseItems(
       c.env.DB,
@@ -1771,6 +2071,7 @@ export function registerExpenseAndSettlementRoutes(
         targetId: expenseId,
         summary: `修改消費「${updated.title}」`,
         nowIso,
+        env: c.env,
       });
     }
 
@@ -1789,7 +2090,9 @@ export function registerExpenseAndSettlementRoutes(
     if (!role) return c.json({ error: '無權存取此行程' }, 403);
 
     const current = await c.env.DB.prepare(
-      `SELECT id, created_by, paid_by, visibility FROM expenses WHERE id = ? AND trip_id = ? AND deleted_at IS NULL`
+      `SELECT id, created_by, paid_by, visibility, receipt_r2_keys_json
+       FROM expenses
+       WHERE id = ? AND trip_id = ? AND deleted_at IS NULL`
     )
       .bind(expenseId, tripId)
       .first<{
@@ -1797,6 +2100,7 @@ export function registerExpenseAndSettlementRoutes(
         created_by: string;
         paid_by: string | null;
         visibility: 'trip' | 'private';
+        receipt_r2_keys_json: string;
       }>();
     if (!current) return c.json({ error: '找不到此筆帳目' }, 404);
     if (
@@ -1816,10 +2120,17 @@ export function registerExpenseAndSettlementRoutes(
 
     const delIso = deps.now().toISOString();
     await c.env.DB.prepare(
-      `UPDATE expenses SET deleted_at = ?, updated_at = ? WHERE id = ?`
+      `UPDATE expenses SET deleted_at = ?, idempotency_key = NULL, updated_at = ? WHERE id = ?`
     )
       .bind(delIso, delIso, expenseId)
       .run();
+
+    if (current.visibility === 'private' && c.env.RECEIPTS_BUCKET) {
+      const privKeys = parseJsonSafe<string[]>(current.receipt_r2_keys_json, []);
+      if (privKeys.length > 0) {
+        await c.env.RECEIPTS_BUCKET.delete(privKeys).catch(() => null);
+      }
+    }
 
     if (current.visibility !== 'private') {
       await recordAuditLog(c.env.DB, {
@@ -1830,6 +2141,7 @@ export function registerExpenseAndSettlementRoutes(
         targetId: expenseId,
         summary: '刪除一筆帳本消費',
         nowIso: delIso,
+        env: c.env,
       });
     }
 
@@ -1872,7 +2184,10 @@ export function registerExpenseAndSettlementRoutes(
       ensureExpenseExtraColumns(c.env.DB),
       ensureSettlementMarkStatusColumn(c.env.DB),
     ]);
-    const members = await loadTripMembers(c.env.DB, tripId);
+    const members = await loadTripMembers(c.env.DB, tripId, true);
+    const activeMembers = await loadTripMembers(c.env.DB, tripId, false);
+    const validHubIds = new Set(members.map((m) => m.id));
+    const resolvedHubUserId = validHubIds.has(hubUserId) ? hubUserId : user.id;
     const expenseRows = await c.env.DB.prepare(
       `SELECT * FROM expenses
        WHERE trip_id = ?
@@ -1933,9 +2248,26 @@ export function registerExpenseAndSettlementRoutes(
       paidAt: p.paid_at,
     }));
 
-    const settlement = calculateTripSettlement(inputs, members, {
+    const activeMemberSet = new Set(activeMembers.map((m) => m.id));
+    const referencedUsers = new Set<string>(activeMemberSet);
+    for (const inp of inputs) {
+      if (inp.paidBy) referencedUsers.add(inp.paidBy);
+      for (const pid of inp.participantIds ?? []) referencedUsers.add(pid);
+      for (const pid of Object.keys(inp.shares ?? {})) referencedUsers.add(pid);
+      for (const pid of Object.keys(inp.exactForeignAmounts ?? {})) referencedUsers.add(pid);
+      for (const it of inp.items ?? []) {
+        for (const pid of it.participantIds) referencedUsers.add(pid);
+      }
+    }
+    for (const p of prepaymentsForCalc) {
+      referencedUsers.add(p.fromUserId);
+      referencedUsers.add(p.toUserId);
+    }
+    const settlementMembers = members.filter((m) => referencedUsers.has(m.id));
+
+    const settlement = calculateTripSettlement(inputs, settlementMembers, {
       mode,
-      hubUserId,
+      hubUserId: resolvedHubUserId,
       prepayments: prepaymentsForCalc,
     });
 
@@ -1972,7 +2304,7 @@ export function registerExpenseAndSettlementRoutes(
 
     return c.json({
       mode,
-      hubUserId: mode === 'single_hub' ? hubUserId : null,
+      hubUserId: mode === 'single_hub' ? resolvedHubUserId : null,
       ...settlement,
       marks: decryptedMarks,
       prepayments,
@@ -1998,6 +2330,7 @@ export function registerExpenseAndSettlementRoutes(
     if (
       !body.fromUserId ||
       !body.toUserId ||
+      body.fromUserId === body.toUserId ||
       !Number.isInteger(body.amountBaseMinor) ||
       (body.amountBaseMinor ?? 0) <= 0
     ) {
@@ -2011,15 +2344,14 @@ export function registerExpenseAndSettlementRoutes(
       );
     }
 
+    const markMembers = await loadTripMembers(c.env.DB, tripId, true);
+    if (!markMembers.some((m) => m.id === body.fromUserId)) {
+      return c.json({ error: '付款對象並非本行程成員' }, 400);
+    }
+
     const markStatus: 'paid' | 'owed' =
       body.status === 'owed' ? 'owed' : 'paid';
     await ensureSettlementMarkStatusColumn(c.env.DB);
-    await c.env.DB.prepare(
-      `DELETE FROM settlement_marks
-       WHERE trip_id = ? AND from_user_id = ? AND to_user_id = ? AND amount_base_minor = ?`
-    )
-      .bind(tripId, body.fromUserId, body.toUserId, body.amountBaseMinor)
-      .run();
 
     const markId = crypto.randomUUID();
     const nowIso = deps.now().toISOString();
@@ -2029,11 +2361,15 @@ export function registerExpenseAndSettlementRoutes(
       c.env,
       c.req.url
     );
-    await c.env.DB.prepare(
-      `INSERT INTO settlement_marks (id, trip_id, from_user_id, to_user_id, amount_base_minor, status, note, marked_by, marked_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-      .bind(
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `DELETE FROM settlement_marks
+         WHERE trip_id = ? AND from_user_id = ? AND to_user_id = ?`
+      ).bind(tripId, body.fromUserId, body.toUserId),
+      c.env.DB.prepare(
+        `INSERT INTO settlement_marks (id, trip_id, from_user_id, to_user_id, amount_base_minor, status, note, marked_by, marked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
         markId,
         tripId,
         body.fromUserId,
@@ -2043,8 +2379,8 @@ export function registerExpenseAndSettlementRoutes(
         encryptedNote,
         user.id,
         nowIso
-      )
-      .run();
+      ),
+    ]);
 
     return c.json({ id: markId, status: markStatus, markedAt: nowIso }, 201);
   });
@@ -2104,7 +2440,36 @@ export function registerExpenseAndSettlementRoutes(
       amountBaseMinor?: number;
       note?: string;
       paidAt?: string;
+      idempotencyKey?: string;
     }>();
+
+    const rawPrepayIdem =
+      typeof body.idempotencyKey === 'string'
+        ? body.idempotencyKey.trim().slice(0, 128)
+        : '';
+    const scopedPrepayIdem = rawPrepayIdem
+      ? `${tripId}:${user.id}:${rawPrepayIdem}`
+      : null;
+
+    if (scopedPrepayIdem) {
+      const existingPrepay = await c.env.DB.prepare(
+        `SELECT id, paid_at, created_at FROM trip_prepayments
+         WHERE idempotency_key = ? AND trip_id = ?`
+      )
+        .bind(scopedPrepayIdem, tripId)
+        .first<{ id: string; paid_at: string; created_at: string }>();
+      if (existingPrepay) {
+        return c.json(
+          {
+            id: existingPrepay.id,
+            paidAt: existingPrepay.paid_at,
+            createdAt: existingPrepay.created_at,
+            deduplicated: true,
+          },
+          200
+        );
+      }
+    }
 
     const amount = Math.round(body.amountBaseMinor ?? 0);
     if (
@@ -2134,22 +2499,46 @@ export function registerExpenseAndSettlementRoutes(
       c.req.url
     );
 
-    await c.env.DB.prepare(
-      `INSERT INTO trip_prepayments (id, trip_id, from_user_id, to_user_id, amount_base_minor, note, paid_at, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-      .bind(
-        prepayId,
-        tripId,
-        body.fromUserId,
-        body.toUserId,
-        amount,
-        encNote,
-        paidAt,
-        user.id,
-        nowIso
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO trip_prepayments (id, trip_id, from_user_id, to_user_id, amount_base_minor, note, paid_at, created_by, created_at, idempotency_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run();
+        .bind(
+          prepayId,
+          tripId,
+          body.fromUserId,
+          body.toUserId,
+          amount,
+          encNote,
+          paidAt,
+          user.id,
+          nowIso,
+          scopedPrepayIdem
+        )
+        .run();
+    } catch (insertErr) {
+      if (scopedPrepayIdem && /unique/i.test(String(insertErr))) {
+        const winner = await c.env.DB.prepare(
+          `SELECT id, paid_at, created_at FROM trip_prepayments
+           WHERE idempotency_key = ? AND trip_id = ?`
+        )
+          .bind(scopedPrepayIdem, tripId)
+          .first<{ id: string; paid_at: string; created_at: string }>();
+        if (winner) {
+          return c.json(
+            {
+              id: winner.id,
+              paidAt: winner.paid_at,
+              createdAt: winner.created_at,
+              deduplicated: true,
+            },
+            200
+          );
+        }
+      }
+      throw insertErr;
+    }
 
     return c.json({ id: prepayId, paidAt, createdAt: nowIso }, 201);
   });
@@ -2210,12 +2599,33 @@ export function registerExpenseAndSettlementRoutes(
     const role = await getTripRole(c.env.DB, tripId, user.id);
     if (!role) return c.json({ error: '無權存取此行程' }, 403);
 
+    const now = deps.now();
+    if (!isStepUpActive(c.get('authSession'), now)) {
+      return c.json(
+        {
+          error: '匯出完整帳本前請先驗證 Passkey（Face ID / Touch ID）',
+          code: 'STEP_UP_REQUIRED',
+        },
+        403
+      );
+    }
+    const exportLimit = await checkRateLimit(
+      c.env.DB,
+      `trip_export:${user.id}`,
+      15,
+      60,
+      now
+    );
+    if (!exportLimit.allowed) {
+      return c.json({ error: '匯出請求過於頻繁，請稍候再試' }, 429);
+    }
+
     const trip = await c.env.DB.prepare(`SELECT id, name FROM trips WHERE id = ?`)
       .bind(tripId)
       .first<{ id: string; name: string }>();
     if (!trip) return c.json({ error: '找不到行程' }, 404);
 
-    const members = await loadTripMembers(c.env.DB, tripId);
+    const members = await loadTripMembers(c.env.DB, tripId, true);
     const expenseRows = await c.env.DB.prepare(
       `SELECT * FROM expenses
        WHERE trip_id = ?
@@ -2265,10 +2675,14 @@ export function registerExpenseAndSettlementRoutes(
       c.env,
       c.req.url
     );
+    const rawHubId = c.req.query('hubUserId') || user.id;
+    const validExportHubId = members.some((m) => m.id === rawHubId)
+      ? rawHubId
+      : user.id;
     const payload = exportToTripExportV1({
       batchId: `trip_${trip.id.slice(0, 8)}`,
       tripName: trip.name,
-      settlementDate: deps.now().toISOString().slice(0, 10),
+      settlementDate: now.toISOString().slice(0, 10),
       targetUserId: user.id,
       members,
       expenses: inputs,
@@ -2281,7 +2695,7 @@ export function registerExpenseAndSettlementRoutes(
         paidAt: p.paid_at,
       })),
       settlementMode: mode,
-      hubUserId: c.req.query('hubUserId') || user.id,
+      hubUserId: validExportHubId,
     });
     return c.json(payload);
   });

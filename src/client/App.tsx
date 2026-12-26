@@ -90,6 +90,8 @@ import {
   detectDetailedDeviceLabel,
 } from './lib/env-detect';
 import {
+  MAX_AUTO_SAVE_RETRIES,
+  PENDING_EXPENSE_SAVES_STORAGE_KEY,
   createQueuedExpenseSaveJob,
   executeExpenseSaveJob,
   loadPendingExpenseSaves,
@@ -2025,6 +2027,17 @@ export default function App() {
   useEffect(() => {
     savePendingExpenseSaves(saveJobs);
   }, [saveJobs]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === PENDING_EXPENSE_SAVES_STORAGE_KEY) {
+        setSaveJobs(loadPendingExpenseSaves());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
   const [quickTextOpen, setQuickTextOpen] = useState(false);
   const [quickDefaultCurrency, setQuickDefaultCurrency] = useState<string>('JPY');
   const [quickTextInput, setQuickTextInput] = useState('');
@@ -2054,6 +2067,21 @@ export default function App() {
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const authUserId = authStatus?.user?.id ?? null;
   const isUserAuthenticated = Boolean(authStatus?.authenticated && authUserId);
+  const prevAuthUserIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prevId = prevAuthUserIdRef.current;
+    prevAuthUserIdRef.current = authUserId;
+    if (prevId && prevId !== authUserId) {
+      void loadPersonalSettingsModal()
+        .then((m) => m.invalidatePersonalDeviceCache(prevId))
+        .catch(() => {});
+    }
+    if (authUserId && prevId !== authUserId) {
+      void loadPersonalSettingsModal()
+        .then((m) => m.invalidatePersonalDeviceCache(authUserId))
+        .catch(() => {});
+    }
+  }, [authUserId]);
   useEffect(() => {
     if (!ENABLE_ONE_TIME_DEVICE_LABEL_REFRESH) {
       clearDeviceLabelRefreshStorage();
@@ -2318,7 +2346,9 @@ export default function App() {
     });
   }
 
-  const refreshAuthAndTrips = useCallback(async () => {
+  const tripRefreshSeqRef = useRef(0);
+
+  const refreshAuthAndTrips = useCallback(async (): Promise<AuthStatus | null> => {
     try {
       setAuthLoadError(null);
       const res = await fetch('/api/auth/status');
@@ -2330,47 +2360,61 @@ export default function App() {
       if (data.authenticated) {
         markDeviceKnownUser();
         const tripRes = await fetch('/api/trips');
-        if (tripRes.ok) {
-          const tripData = (await tripRes.json()) as { trips: TripDetail[] };
-          setTrips(tripData.trips);
-          setActiveTripId((prev) =>
-            prev && tripData.trips.some((t) => t.id === prev)
-              ? prev
-              : (tripData.trips[0]?.id ?? null)
-          );
-          setTripsLoaded(true);
+        if (!tripRes.ok) {
+          throw new Error(`載入帳本列表失敗 · ${tripRes.status}`);
         }
+        const tripData = (await tripRes.json()) as { trips: TripDetail[] };
+        setTrips(tripData.trips);
+        setActiveTripId((prev) =>
+          prev && tripData.trips.some((t) => t.id === prev)
+            ? prev
+            : (tripData.trips[0]?.id ?? null)
+        );
+        setTripsLoaded(true);
       } else {
         setTrips([]);
         setActiveTripId(null);
         setTripsLoaded(false);
       }
+      return data;
     } catch (err) {
       setAuthLoadError(
         err instanceof Error ? err.message : '無法連線至伺服器，請稍後再試'
       );
+      return null;
     }
   }, [markDeviceKnownUser]);
 
   const refreshTripData = useCallback(async (tripId: string) => {
+    const seq = ++tripRefreshSeqRef.current;
     const [memRes, expRes, setRes] = await Promise.all([
       fetch(`/api/trips/${tripId}/members`),
       fetch(`/api/trips/${tripId}/expenses`),
       fetch(`/api/trips/${tripId}/settlement?mode=minimal`),
     ]);
+    if (seq !== tripRefreshSeqRef.current) return;
+    if (memRes.status === 403 || expRes.status === 403) {
+      await refreshAuthAndTrips();
+      return;
+    }
     if (memRes.ok) {
       const d = (await memRes.json()) as { members: TripMember[] };
-      setMembers(d.members);
+      if (seq === tripRefreshSeqRef.current) setMembers(d.members);
     }
     if (expRes.ok) {
       const d = (await expRes.json()) as { expenses: ExpenseRecord[] };
-      setExpenses(d.expenses);
+      if (seq === tripRefreshSeqRef.current) {
+        setExpenses(d.expenses);
+        setDetailExpense((prev) =>
+          prev ? (d.expenses.find((e) => e.id === prev.id) ?? null) : null
+        );
+      }
     }
     if (setRes.ok) {
       const d = (await setRes.json()) as SettlementResponse;
-      setSettlement(d);
+      if (seq === tripRefreshSeqRef.current) setSettlement(d);
     }
-  }, []);
+  }, [refreshAuthAndTrips]);
 
   useEffect(() => {
     void refreshAuthAndTrips();
@@ -2481,11 +2525,27 @@ export default function App() {
     pendingMemberCount: number;
     markCount: number;
     latestMarkAt: string;
+    joinChannelPaused?: boolean;
+    deviceBindPaused?: boolean;
+    maintenanceMode?: boolean;
+    loginPaused?: boolean;
+    tripJoinPaused?: boolean;
   }
   const syncSnapshotRef = useRef<SyncSnapshot | null>(null);
   const muteNextSyncNoticeRef = useRef<number>(0);
   const syncNeedsBaselineRef = useRef<boolean>(false);
   const selfMutationSeqRef = useRef<number>(0);
+  // Short-lived, progressive-backoff watch window armed ONLY right after generating a trip join QR code
+  // (catches joins within 2.5s–6s even after closing the QR modal, using <= 6 lightweight requests total, then stops completely)
+  const inviteWatchRef = useRef<{
+    tripId: string;
+    watchUntilMs: number;
+    remainingSlots: number;
+  } | null>(null);
+  const [inviteWatchEpoch, setInviteWatchEpoch] = useState(0);
+  const triggerImmediateSyncRef = useRef<((force?: boolean) => void) | null>(
+    null
+  );
 
   const markSelfMutation = useCallback(() => {
     selfMutationSeqRef.current += 1;
@@ -2514,11 +2574,17 @@ export default function App() {
                   status: 'failed',
                   error: result.error,
                   retryCount: item.retryCount + 1,
+                  nonRetryable: Boolean(result.nonRetryable),
+                  httpStatus: result.status,
                 }
               : item
           )
         );
-        setNotice(`「${job.title}」上傳失敗，已暫存待重試`);
+        setNotice(
+          result.nonRetryable
+            ? `「${job.title}」無法儲存：${result.error}`
+            : `「${job.title}」上傳失敗，已暫存待重試`
+        );
       }
     },
     [markSelfMutation, refreshTripData]
@@ -2579,14 +2645,30 @@ export default function App() {
 
   useEffect(() => {
     const onOnline = () => {
-      const failed = saveJobsRef.current.filter((j) => j.status === 'failed');
-      if (failed.length === 0) return;
-      setNotice(`網路已恢復，正在自動重傳 ${failed.length} 筆暫存消費…`);
-      retryAllFailedSaves();
+      const retryable = saveJobsRef.current.filter(
+        (j) =>
+          j.status === 'failed' &&
+          !j.nonRetryable &&
+          j.retryCount < MAX_AUTO_SAVE_RETRIES
+      );
+      if (retryable.length === 0) return;
+      setNotice(`網路已恢復，正在自動重傳 ${retryable.length} 筆暫存消費…`);
+      setSaveJobs((prev) =>
+        prev.map((item) =>
+          item.status === 'failed' &&
+          !item.nonRetryable &&
+          item.retryCount < MAX_AUTO_SAVE_RETRIES
+            ? { ...item, status: 'saving', error: undefined }
+            : item
+        )
+      );
+      for (const job of retryable) {
+        void runSaveJob({ ...job, status: 'saving', error: undefined });
+      }
     };
     window.addEventListener('online', onOnline);
     return () => window.removeEventListener('online', onOnline);
-  }, [retryAllFailedSaves]);
+  }, [runSaveJob]);
 
   useEffect(() => {
     if (authStatus?.authenticated && activeTripId) {
@@ -2596,21 +2678,98 @@ export default function App() {
     }
   }, [authStatus?.authenticated, activeTripId, refreshTripData]);
 
-  // Background auto-sync polling + immediate refresh on tab focus (configurable in Settings!)
+  // Deep-link ?tab=family from OS Web Push notification tap & live Service Worker push bridge
   useEffect(() => {
-    if (!authStatus?.authenticated || !activeTripId || !syncPrefs.enabled) {
+    if (!authStatus?.authenticated || typeof window === 'undefined') return;
+    try {
+      const url = new URL(window.location.href);
+      const requestedTab = url.searchParams.get('tab');
+      if (
+        requestedTab === 'expenses' ||
+        requestedTab === 'ai' ||
+        requestedTab === 'settle' ||
+        requestedTab === 'family'
+      ) {
+        handleTabSelect(requestedTab);
+        url.searchParams.delete('tab');
+        window.history.replaceState(
+          null,
+          '',
+          url.pathname + url.search + url.hash
+        );
+      }
+    } catch {
+      // ignore URL parse errors
+    }
+  }, [authStatus?.authenticated, handleTabSelect]);
+
+  useEffect(() => {
+    if (
+      !authStatus?.authenticated ||
+      typeof navigator === 'undefined' ||
+      !('serviceWorker' in navigator)
+    ) {
+      return;
+    }
+    const onSwMessage = (event: MessageEvent) => {
+      const msg = event.data as
+        | { type?: string; url?: string; tag?: string }
+        | undefined;
+      if (!msg?.type) return;
+      if (msg.type === 'KAIROS_PUSH_EVENT') {
+        // Zero-polling instant wakeup whenever a Web Push arrives while the app is open
+        triggerImmediateSyncRef.current?.(true);
+      } else if (msg.type === 'KAIROS_NOTIFICATION_CLICK') {
+        if (
+          msg.url?.includes('tab=family') ||
+          msg.tag?.startsWith('member-join-')
+        ) {
+          handleTabSelect('family');
+        }
+        triggerImmediateSyncRef.current?.(true);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () =>
+      navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, [authStatus?.authenticated, handleTabSelect]);
+
+  // Background auto-sync polling + progressive-backoff post-QR watch + immediate refresh on tab focus
+  useEffect(() => {
+    const activeWatch =
+      inviteWatchRef.current &&
+      inviteWatchRef.current.tripId === activeTripId &&
+      inviteWatchRef.current.watchUntilMs > Date.now()
+        ? inviteWatchRef.current
+        : null;
+    if (
+      !authStatus?.authenticated ||
+      !activeTripId ||
+      (!syncPrefs.enabled && !activeWatch)
+    ) {
+      triggerImmediateSyncRef.current = null;
       return;
     }
     let cancelled = false;
     let inFlight = false;
     let lastPolledAt = 0;
-    async function pollSyncState() {
+    let watchTimer: number | null = null;
+
+    const clearWatchTimer = () => {
+      if (watchTimer !== null) {
+        window.clearTimeout(watchTimer);
+        watchTimer = null;
+      }
+    };
+
+    async function pollSyncState(force = false) {
       const now = Date.now();
+      const minGapMs = force ? 400 : 2000;
       if (
         cancelled ||
         inFlight ||
-        now - lastPolledAt < 2000 ||
-        document.visibilityState !== 'visible' ||
+        now - lastPolledAt < minGapMs ||
+        (!force && document.visibilityState !== 'visible') ||
         !activeTripId
       ) {
         return;
@@ -2621,10 +2780,74 @@ export default function App() {
       lastPolledAt = now;
       try {
         const res = await fetch(`/api/trips/${activeTripId}/sync-state`);
-        if (!res.ok || cancelled) return;
+        if (cancelled) return;
+        if (res.status === 401) {
+          const latestAuth = await refreshAuthAndTrips();
+          if (latestAuth && !latestAuth.authenticated) {
+            setNotice('此裝置登入已失效或已被遠端登出，請重新登入');
+          }
+          return;
+        }
+        if (res.status === 403) {
+          await refreshAuthAndTrips();
+          setNotice('此帳本存取權限已變更，已為你同步最新帳本列表');
+          return;
+        }
+        if (res.status === 503) {
+          await refreshAuthAndTrips();
+          return;
+        }
+        if (!res.ok) return;
         const data = (await res.json()) as Omit<SyncSnapshot, 'tripId'>;
         const next: SyncSnapshot = { tripId: activeTripId, ...data };
         const prev = syncSnapshotRef.current;
+
+        if (
+          typeof data.joinChannelPaused === 'boolean' ||
+          typeof data.deviceBindPaused === 'boolean' ||
+          typeof data.maintenanceMode === 'boolean' ||
+          typeof data.loginPaused === 'boolean'
+        ) {
+          setAuthStatus((curr) => {
+            if (!curr) return curr;
+            const nextJoin = data.joinChannelPaused ?? curr.joinChannelPaused;
+            const nextBind = data.deviceBindPaused ?? curr.deviceBindPaused;
+            const nextMaint = data.maintenanceMode ?? curr.maintenanceMode;
+            const nextLogin = data.loginPaused ?? curr.loginPaused;
+            if (
+              nextJoin === curr.joinChannelPaused &&
+              nextBind === curr.deviceBindPaused &&
+              nextMaint === curr.maintenanceMode &&
+              nextLogin === curr.loginPaused
+            ) {
+              return curr;
+            }
+            return {
+              ...curr,
+              joinChannelPaused: nextJoin,
+              deviceBindPaused: nextBind,
+              maintenanceMode: nextMaint,
+              loginPaused: nextLogin,
+            };
+          });
+        }
+        if (typeof data.tripJoinPaused === 'boolean') {
+          if (data.tripJoinPaused && inviteWatchRef.current?.tripId === activeTripId) {
+            inviteWatchRef.current = null;
+            clearWatchTimer();
+          }
+          setTrips((curr) => {
+            const target = curr.find((t) => t.id === activeTripId);
+            if (!target || Boolean(target.joinPaused) === data.tripJoinPaused) {
+              return curr;
+            }
+            return curr.map((t) =>
+              t.id === activeTripId
+                ? { ...t, joinPaused: data.tripJoinPaused }
+                : t
+            );
+          });
+        }
 
         if (selfMutationSeqRef.current !== mutationSeqAtStart) {
           syncSnapshotRef.current = next;
@@ -2642,9 +2865,15 @@ export default function App() {
           return;
         }
 
-        const newMemberJoined =
-          next.pendingMemberCount > prev.pendingMemberCount ||
-          next.activeMemberCount > prev.activeMemberCount;
+        const pendingDelta = Math.max(
+          0,
+          next.pendingMemberCount - prev.pendingMemberCount
+        );
+        const activeDelta = Math.max(
+          0,
+          next.activeMemberCount - prev.activeMemberCount
+        );
+        const newMemberJoined = pendingDelta > 0 || activeDelta > 0;
         const newExpenseAdded =
           next.expenseCount > prev.expenseCount ||
           (next.latestExpenseCreatedAt > prev.latestExpenseCreatedAt &&
@@ -2659,17 +2888,27 @@ export default function App() {
           newMemberJoined || newExpenseAdded || expenseOrSettlementUpdated;
         syncSnapshotRef.current = next;
 
+        // Early-stop the post-QR watch window as soon as the expected invite slot(s) arrive
+        if (
+          newMemberJoined &&
+          inviteWatchRef.current &&
+          inviteWatchRef.current.tripId === activeTripId
+        ) {
+          inviteWatchRef.current.remainingSlots -= pendingDelta + activeDelta;
+          if (inviteWatchRef.current.remainingSlots <= 0) {
+            inviteWatchRef.current = null;
+            clearWatchTimer();
+          }
+        }
+
         if (!changed) return;
 
         await refreshTripData(activeTripId);
         if (Date.now() < muteNextSyncNoticeRef.current) return;
 
-        if (next.pendingMemberCount > prev.pendingMemberCount && syncPrefs.notifyNewMember) {
-          setNotice('有新成員申請加入，可前往「帳本設定」核准');
-        } else if (
-          next.activeMemberCount > prev.activeMemberCount &&
-          syncPrefs.notifyNewMember
-        ) {
+        if (pendingDelta > 0 && syncPrefs.notifyNewMember) {
+          setNotice('有新成員申請加入，點此前往「設定」核准');
+        } else if (activeDelta > 0 && syncPrefs.notifyNewMember) {
           setNotice('行程成員已更新');
         } else if (newExpenseAdded && syncPrefs.notifyNewExpense) {
           setNotice('帳本有新消費紀錄，已自動同步');
@@ -2683,24 +2922,90 @@ export default function App() {
       }
     }
 
+    triggerImmediateSyncRef.current = (force = false) => {
+      void pollSyncState(force);
+    };
+
+    // Progressive-backoff post-QR watch schedule (2.5s -> 3.5s -> 5s -> 7s -> 9s -> 12s, <= 6 lightweight checks total)
+    const WATCH_BACKOFF_MS = [2500, 3500, 5000, 7000, 9000, 12000];
+    let watchStep = 0;
+    const scheduleNextWatchStep = () => {
+      clearWatchTimer();
+      const watch = inviteWatchRef.current;
+      if (
+        cancelled ||
+        !watch ||
+        watch.tripId !== activeTripId ||
+        Date.now() >= watch.watchUntilMs
+      ) {
+        if (watch && Date.now() >= watch.watchUntilMs) {
+          inviteWatchRef.current = null;
+        }
+        return;
+      }
+      const delay =
+        WATCH_BACKOFF_MS[Math.min(watchStep, WATCH_BACKOFF_MS.length - 1)]!;
+      watchStep += 1;
+      watchTimer = window.setTimeout(() => {
+        watchTimer = null;
+        if (cancelled) return;
+        const latestWatch = inviteWatchRef.current;
+        if (
+          !latestWatch ||
+          latestWatch.tripId !== activeTripId ||
+          Date.now() >= latestWatch.watchUntilMs
+        ) {
+          if (latestWatch && Date.now() >= latestWatch.watchUntilMs) {
+            inviteWatchRef.current = null;
+          }
+          return;
+        }
+        if (document.visibilityState === 'visible') {
+          void pollSyncState(false);
+        }
+        scheduleNextWatchStep();
+      }, delay);
+    };
+
     // Prime baseline snapshot immediately
-    void pollSyncState();
-    const timer = window.setInterval(
-      () => void pollSyncState(),
-      syncPrefs.intervalSec * 1000
-    );
+    void pollSyncState(false);
+    if (activeWatch) {
+      scheduleNextWatchStep();
+    }
+    const timer = syncPrefs.enabled
+      ? window.setInterval(
+          () => void pollSyncState(false),
+          syncPrefs.intervalSec * 1000
+        )
+      : null;
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void pollSyncState();
+      if (document.visibilityState === 'visible') {
+        const hasLiveWatch = Boolean(
+          inviteWatchRef.current &&
+            inviteWatchRef.current.tripId === activeTripId &&
+            inviteWatchRef.current.watchUntilMs > Date.now()
+        );
+        void pollSyncState(hasLiveWatch);
+      }
     };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      triggerImmediateSyncRef.current = null;
+      clearWatchTimer();
+      if (timer !== null) window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('focus', onVisible);
     };
-  }, [authStatus?.authenticated, activeTripId, syncPrefs, refreshTripData]);
+  }, [
+    authStatus?.authenticated,
+    activeTripId,
+    syncPrefs,
+    inviteWatchEpoch,
+    refreshTripData,
+    refreshAuthAndTrips,
+  ]);
 
   const activeTrip = trips.find((t) => t.id === activeTripId) ?? null;
 
@@ -2713,9 +3018,55 @@ export default function App() {
     [members]
   );
 
-  // forceFresh = true: always prompt Passkey again, even inside the 5-minute step-up window
+  // Client-side Step-Up TTL tracking (mirrors server 3-min STEP_UP_TTL_MS with 5s safety margin)
+  const stepUpExpiresAtMsRef = useRef<number>(0);
+  useEffect(() => {
+    if (!authStatus?.authenticated || !authStatus.stepUpActive) {
+      stepUpExpiresAtMsRef.current = 0;
+      return;
+    }
+    const parsedMs = authStatus.stepUpExpiresAt
+      ? Date.parse(authStatus.stepUpExpiresAt)
+      : NaN;
+    const expiresMs = Number.isFinite(parsedMs)
+      ? parsedMs
+      : Date.now() + 175_000;
+    stepUpExpiresAtMsRef.current = expiresMs;
+    const remainingMs = expiresMs - Date.now();
+    if (remainingMs <= 0) {
+      stepUpExpiresAtMsRef.current = 0;
+      setAuthStatus((prev) =>
+        prev && prev.stepUpActive
+          ? { ...prev, stepUpActive: false, stepUpExpiresAt: null }
+          : prev
+      );
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      stepUpExpiresAtMsRef.current = 0;
+      setAuthStatus((prev) =>
+        prev && prev.stepUpActive
+          ? { ...prev, stepUpActive: false, stepUpExpiresAt: null }
+          : prev
+      );
+    }, remainingMs);
+    return () => window.clearTimeout(timer);
+  }, [
+    authStatus?.authenticated,
+    authStatus?.stepUpActive,
+    authStatus?.stepUpExpiresAt,
+  ]);
+
+  function isClientStepUpFresh(): boolean {
+    return Boolean(
+      authStatus?.stepUpActive &&
+        stepUpExpiresAtMsRef.current > Date.now() + 5000
+    );
+  }
+
+  // forceFresh = true: always prompt Passkey again, even inside the 3-minute step-up window
   async function ensureStepUp(forceFresh = false): Promise<boolean> {
-    if (!forceFresh && authStatus?.stepUpActive) return true;
+    if (!forceFresh && isClientStepUpFresh()) return true;
     const optRes = await fetch('/api/auth/step-up/options', { method: 'POST' });
     const optData = (await optRes.json()) as {
       challengeId?: string;
@@ -2736,12 +3087,53 @@ export default function App() {
         response: assertion,
       }),
     });
+    const verData = (await verRes.json().catch(() => ({}))) as {
+      verified?: boolean;
+      stepUpExpiresAt?: string;
+      error?: string;
+    };
     if (!verRes.ok) {
-      const err = (await verRes.json()) as { error?: string };
-      throw new Error(err.error || 'Passkey 確認失敗，請再試一次生物辨識驗證');
+      throw new Error(
+        verData.error || 'Passkey 確認失敗，請再試一次生物辨識驗證'
+      );
     }
+    const nextExpiresIso =
+      verData.stepUpExpiresAt || new Date(Date.now() + 180_000).toISOString();
+    stepUpExpiresAtMsRef.current = Date.parse(nextExpiresIso);
+    setAuthStatus((prev) =>
+      prev
+        ? { ...prev, stepUpActive: true, stepUpExpiresAt: nextExpiresIso }
+        : prev
+    );
     await refreshAuthAndTrips();
     return true;
+  }
+
+  async function fetchWithStepUp(
+    input: string,
+    init: RequestInit,
+    opts?: { forceFresh?: boolean; skipInitialPrompt?: boolean }
+  ): Promise<Response> {
+    if (!opts?.skipInitialPrompt) {
+      await ensureStepUp(Boolean(opts?.forceFresh));
+    }
+    const firstRes = await fetch(input, init);
+    if (firstRes.status !== 403 || opts?.skipInitialPrompt) {
+      return firstRes;
+    }
+    const errPayload = (await firstRes
+      .clone()
+      .json()
+      .catch(() => ({}))) as { code?: string };
+    if (errPayload.code !== 'STEP_UP_REQUIRED') {
+      return firstRes;
+    }
+    stepUpExpiresAtMsRef.current = 0;
+    setAuthStatus((prev) =>
+      prev ? { ...prev, stepUpActive: false, stepUpExpiresAt: null } : prev
+    );
+    await ensureStepUp(true);
+    return fetch(input, init);
   }
 
   async function handleOwnerInit() {
@@ -3084,26 +3476,29 @@ export default function App() {
   ): Promise<boolean> {
     if (!activeTripId) return false;
     const silent = Boolean(opts?.silent);
-    if (silent && !authStatus?.stepUpActive) return false;
+    if (silent && !isClientStepUpFresh()) return false;
     if (!silent) {
       setBusy(true);
       setNotice(null);
     }
     try {
-      if (!silent) await ensureStepUp();
       const maxUses =
         purpose === 'rebind_passkey' ? 1 : (opts?.maxUses ?? 1);
-      const res = await fetch(`/api/trips/${activeTripId}/invites`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          purpose,
-          targetUserId,
-          expiresInSeconds,
-          maxUses,
-          requiresApproval: purpose === 'join_trip',
-        }),
-      });
+      const res = await fetchWithStepUp(
+        `/api/trips/${activeTripId}/invites`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            purpose,
+            targetUserId,
+            expiresInSeconds,
+            maxUses,
+            requiresApproval: purpose === 'join_trip',
+          }),
+        },
+        { skipInitialPrompt: silent }
+      );
       const data = (await res.json()) as {
         inviteId?: string;
         inviteUrl?: string;
@@ -3115,16 +3510,30 @@ export default function App() {
       if (!res.ok || !data.inviteUrl) {
         throw new Error(data.error || '建立邀請失敗');
       }
+      const resolvedExpiresAt =
+        data.expiresAt ??
+        new Date(Date.now() + expiresInSeconds * 1000).toISOString();
+      const resolvedMaxUses = data.maxUses ?? maxUses;
       setLatestInvite({
         id: data.inviteId,
         url: data.inviteUrl,
-        expiresAt:
-          data.expiresAt ??
-          new Date(Date.now() + expiresInSeconds * 1000).toISOString(),
+        expiresAt: resolvedExpiresAt,
         purpose,
-        maxUses: data.maxUses ?? maxUses,
+        maxUses: resolvedMaxUses,
         expiresInSeconds: data.expiresInSeconds ?? expiresInSeconds,
       });
+      if (purpose === 'join_trip') {
+        const expMs = Date.parse(resolvedExpiresAt);
+        const baseMs = Number.isFinite(expMs)
+          ? expMs
+          : Date.now() + expiresInSeconds * 1000;
+        inviteWatchRef.current = {
+          tripId: activeTripId,
+          watchUntilMs: baseMs + 20_000,
+          remainingSlots: resolvedMaxUses,
+        };
+        setInviteWatchEpoch((n) => n + 1);
+      }
       if (!silent) {
         const durLabel =
           expiresInSeconds < 60
@@ -3151,8 +3560,7 @@ export default function App() {
     setBusy(true);
     setNotice(null);
     try {
-      await ensureStepUp();
-      const res = await fetch('/api/system/join-channel', {
+      const res = await fetchWithStepUp('/api/system/join-channel', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ paused }),
@@ -3165,6 +3573,9 @@ export default function App() {
       if (!res.ok || !data.ok) {
         throw new Error(data.error || '更新註冊狀態失敗');
       }
+      setAuthStatus((prev) =>
+        prev ? { ...prev, joinChannelPaused: paused } : prev
+      );
       await refreshAuthAndTrips();
       setNotice(paused ? '已暫停新帳號註冊' : '已重新開啟新帳號註冊');
     } catch (err) {
@@ -3179,12 +3590,14 @@ export default function App() {
     setBusy(true);
     setNotice(null);
     try {
-      await ensureStepUp();
-      const res = await fetch(`/api/trips/${activeTripId}/join-paused`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paused }),
-      });
+      const res = await fetchWithStepUp(
+        `/api/trips/${activeTripId}/join-paused`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paused }),
+        }
+      );
       const data = (await res.json()) as {
         ok?: boolean;
         joinPaused?: boolean;
@@ -3194,10 +3607,16 @@ export default function App() {
         throw new Error(data.error || '更新帳本加人設定失敗');
       }
       if (paused) {
+        inviteWatchRef.current = null;
         setLatestInvite((prev) =>
           prev?.purpose === 'join_trip' ? null : prev
         );
       }
+      setTrips((prev) =>
+        prev.map((t) =>
+          t.id === activeTripId ? { ...t, joinPaused: paused } : t
+        )
+      );
       await refreshAuthAndTrips();
       setNotice(
         paused
@@ -3215,8 +3634,7 @@ export default function App() {
     setBusy(true);
     setNotice(null);
     try {
-      await ensureStepUp();
-      const res = await fetch('/api/system/device-bind', {
+      const res = await fetchWithStepUp('/api/system/device-bind', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ paused }),
@@ -3234,6 +3652,9 @@ export default function App() {
           prev?.purpose === 'rebind_passkey' ? null : prev
         );
       }
+      setAuthStatus((prev) =>
+        prev ? { ...prev, deviceBindPaused: paused } : prev
+      );
       await refreshAuthAndTrips();
       setNotice(paused ? '已暫停新增裝置綁定' : '已重新開放新增裝置綁定');
     } catch (err) {
@@ -3247,8 +3668,7 @@ export default function App() {
     setBusy(true);
     setNotice(null);
     try {
-      await ensureStepUp();
-      const res = await fetch('/api/system/maintenance', {
+      const res = await fetchWithStepUp('/api/system/maintenance', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ paused }),
@@ -3261,6 +3681,9 @@ export default function App() {
       if (!res.ok || !data.ok) {
         throw new Error(data.error || '更新維修模式失敗');
       }
+      setAuthStatus((prev) =>
+        prev ? { ...prev, maintenanceMode: paused } : prev
+      );
       await refreshAuthAndTrips();
       setNotice(
         paused ? '已開啟維修模式，一般成員暫停使用' : '已恢復正常營運'
@@ -3276,8 +3699,7 @@ export default function App() {
     setBusy(true);
     setNotice(null);
     try {
-      await ensureStepUp();
-      const res = await fetch('/api/system/login-channel', {
+      const res = await fetchWithStepUp('/api/system/login-channel', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ paused }),
@@ -3290,6 +3712,9 @@ export default function App() {
       if (!res.ok || !data.ok) {
         throw new Error(data.error || '更新登入權限失敗');
       }
+      setAuthStatus((prev) =>
+        prev ? { ...prev, loginPaused: paused } : prev
+      );
       await refreshAuthAndTrips();
       setNotice(
         paused
@@ -3375,17 +3800,18 @@ export default function App() {
     setBusy(true);
     setNotice(null);
     try {
+      const isGlobalOwner = Boolean(authStatus?.user?.isOwner);
       // Approving a new member always requires a fresh Passkey confirmation
-      await ensureStepUp(action === 'approve');
-      const res = await fetch(
+      const res = await fetchWithStepUp(
         `/api/trips/${activeTripId}/members/${userId}/${action}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(
-            action === 'revoke' ? { revokePasskeys: true } : {}
+            action === 'revoke' && isGlobalOwner ? { revokePasskeys: true } : {}
           ),
-        }
+        },
+        { forceFresh: action === 'approve' }
       );
       const data = (await res.json()) as { ok?: boolean; error?: string };
       if (!res.ok || !data.ok) {
@@ -3398,7 +3824,9 @@ export default function App() {
       setNotice(
         action === 'approve'
           ? '已核准成員加入行程'
-          : '已即時撤銷該成員權限與裝置'
+          : isGlobalOwner
+            ? '已即時撤銷該成員權限與裝置'
+            : '已移除該成員的本帳本權限'
       );
       await refreshTripData(activeTripId);
     } catch (err) {
@@ -3413,8 +3841,7 @@ export default function App() {
     setBusy(true);
     setNotice(null);
     try {
-      await ensureStepUp();
-      const res = await fetch(`/api/trips/${activeTripId}/receipts`, {
+      const res = await fetchWithStepUp(`/api/trips/${activeTripId}/receipts`, {
         method: 'DELETE',
       });
       const data = (await res.json()) as {
@@ -3679,6 +4106,20 @@ export default function App() {
 
   async function handleLogout() {
     await fetch('/api/auth/logout', { method: 'POST' });
+    try {
+      const toRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const key = window.localStorage.key(i);
+        if (key && key.startsWith('ft_ai_chat_v1_')) {
+          toRemove.push(key);
+        }
+      }
+      for (const k of toRemove) {
+        window.localStorage.removeItem(k);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
     setTrips([]);
     setMembers([]);
     setExpenses([]);
@@ -3950,32 +4391,112 @@ export default function App() {
     return () => clearLedgerSearchScrollTimers();
   }, [ledgerSearchOpen, clearLedgerSearchScrollTimers]);
 
-  const scrollLedgerSearchIntoView = useCallback(() => {
+  const scrollLedgerSearchIntoView = useCallback((instant = false) => {
     const box = ledgerSearchBoxRef.current;
     if (!box || typeof window === 'undefined') return;
-    const behavior: ScrollBehavior = prefersReducedMotion() ? 'auto' : 'smooth';
+    const behavior: ScrollBehavior =
+      instant || prefersReducedMotion() ? 'auto' : 'smooth';
+    const headerEl = document.querySelector('header.apple-topbar');
+    const headerBottom = headerEl
+      ? Math.ceil(headerEl.getBoundingClientRect().bottom)
+      : 64;
+    const safeTop = headerBottom + 10;
+
+    const vv = window.visualViewport;
+    const viewportBottom = vv
+      ? vv.offsetTop + vv.height
+      : window.innerHeight;
+    const isVvKeyboardActive = Boolean(
+      vv && window.innerHeight - vv.height > 110
+    );
+
+    const boxRect = box.getBoundingClientRect();
+    const fullBoxHeight = Math.max(
+      boxRect.height,
+      box.offsetHeight,
+      box.scrollHeight
+    );
+    const effectiveBottom = boxRect.top + fullBoxHeight;
+    const toggleHeaderEl = box.parentElement?.previousElementSibling as
+      | HTMLElement
+      | null;
+    const anchorTop = toggleHeaderEl
+      ? Math.min(boxRect.top, toggleHeaderEl.getBoundingClientRect().top)
+      : boxRect.top;
+    const isSingleColumnStack = window.innerWidth < 1024;
+
     if (isCompactNavViewportRef.current) {
       const scroller = panelScrollRefs.current.expenses;
       if (!scroller) return;
-      const headerEl = document.querySelector('header.apple-topbar');
-      const headerHeight = headerEl
-        ? Math.ceil(headerEl.getBoundingClientRect().height)
-        : 64;
-      const boxRect = box.getBoundingClientRect();
       const scrollerRect = scroller.getBoundingClientRect();
-      const topClearance =
-        scrollerRect.top < headerHeight
-          ? headerHeight - scrollerRect.top + 10
-          : 10;
-      const desiredTop =
-        scroller.scrollTop + (boxRect.top - scrollerRect.top) - topClearance;
-      scroller.scrollTo({ top: Math.max(0, desiredTop), behavior });
+      const bottomBarReserve = isVvKeyboardActive ? 12 : 98;
+      const safeBottom = Math.min(scrollerRect.bottom, viewportBottom) - bottomBarReserve;
+      const totalBlockHeight = effectiveBottom - anchorTop;
+
+      if (isSingleColumnStack) {
+        let deltaY = anchorTop - safeTop;
+        if (totalBlockHeight > safeBottom - safeTop) {
+          // If screen + keyboard is unusually short, prioritize keeping both input & bottom chips visible
+          deltaY = Math.max(
+            boxRect.top - safeTop,
+            effectiveBottom - safeBottom + 8
+          );
+        }
+        if (Math.abs(deltaY) > 2) {
+          scroller.scrollTo({
+            top: Math.max(0, scroller.scrollTop + deltaY),
+            behavior,
+          });
+        }
+        return;
+      }
+
+      // 2-column tablet landscape: only scroll if top is clipped under topbar or bottom chips extend below safeBottom
+      let deltaY = 0;
+      if (anchorTop < safeTop) {
+        deltaY = anchorTop - safeTop;
+      } else if (effectiveBottom > safeBottom) {
+        deltaY = Math.min(
+          anchorTop - safeTop,
+          effectiveBottom - safeBottom + 14
+        );
+        if (deltaY < 0) deltaY = effectiveBottom - safeBottom + 14;
+      }
+      if (Math.abs(deltaY) > 2) {
+        scroller.scrollTo({
+          top: Math.max(0, scroller.scrollTop + deltaY),
+          behavior,
+        });
+      }
       return;
     }
-    const boxRect = box.getBoundingClientRect();
-    if (boxRect.top < 76 || boxRect.bottom > window.innerHeight - 24) {
-      const desiredY = Math.max(0, window.scrollY + boxRect.top - 84);
-      window.scrollTo({ top: desiredY, behavior });
+
+    const safeBottom = viewportBottom - 20;
+    if (isSingleColumnStack) {
+      const deltaY = anchorTop - safeTop;
+      if (Math.abs(deltaY) > 2) {
+        window.scrollTo({
+          top: Math.max(0, window.scrollY + deltaY),
+          behavior,
+        });
+      }
+      return;
+    }
+
+    let deltaY = 0;
+    if (anchorTop < safeTop) {
+      deltaY = anchorTop - safeTop;
+    } else if (effectiveBottom > safeBottom) {
+      deltaY = effectiveBottom - safeBottom + 16;
+      if (anchorTop - deltaY < safeTop) {
+        deltaY = anchorTop - safeTop;
+      }
+    }
+    if (Math.abs(deltaY) > 2) {
+      window.scrollTo({
+        top: Math.max(0, window.scrollY + deltaY),
+        behavior,
+      });
     }
   }, []);
 
@@ -3983,13 +4504,40 @@ export default function App() {
     clearLedgerSearchScrollTimers();
     ledgerSearchScrollRafRef.current = window.requestAnimationFrame(() => {
       ledgerSearchScrollRafRef.current = null;
-      scrollLedgerSearchIntoView();
+      scrollLedgerSearchIntoView(false);
       ledgerSearchScrollTimerRef.current = window.setTimeout(() => {
         ledgerSearchScrollTimerRef.current = null;
-        scrollLedgerSearchIntoView();
-      }, 210);
+        scrollLedgerSearchIntoView(false);
+      }, 220);
     });
   }, [clearLedgerSearchScrollTimers, scrollLedgerSearchIntoView]);
+
+  // Keep the entire search card (including bottom clickable suggestion chips) in view
+  // whenever the card expands/grows or the mobile virtual keyboard finishes sliding up.
+  useEffect(() => {
+    if (!ledgerSearchOpen || typeof window === 'undefined') return;
+    let rafId: number | null = null;
+    const queueCheck = () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        scrollLedgerSearchIntoView(false);
+      });
+    };
+    const box = ledgerSearchBoxRef.current;
+    let ro: ResizeObserver | null = null;
+    if (box && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => queueCheck());
+      ro.observe(box);
+    }
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', queueCheck);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      vv?.removeEventListener('resize', queueCheck);
+    };
+  }, [ledgerSearchOpen, scrollLedgerSearchIntoView]);
 
   const addLedgerSearchTag = useCallback((tag: LedgerSearchTag) => {
     setLedgerSearchTags((prev) =>
@@ -4573,8 +5121,8 @@ export default function App() {
             }`}
           >
             <div
-              className={`mx-auto flex max-w-6xl items-center justify-between gap-2.5 px-4 sm:px-6 md:px-8 ${
-                isCompactNavViewport ? 'h-14' : 'h-[58px]'
+              className={`kairos-shell-container mx-auto flex items-center justify-between gap-2.5 px-4 sm:px-6 md:px-8 2xl:px-10 min-[2400px]:px-12 ${
+                isCompactNavViewport ? 'h-14' : 'h-[58px] min-[2400px]:h-[64px]'
               }`}
             >
               {/* Left: Geometric Gold & Silver Kairos Logo + Dual-Row Brand & Trip Switcher */}
@@ -4636,7 +5184,7 @@ export default function App() {
 
               {/* Center (Desktop >= 1024px fine pointer): Unified Liquid Glass Tab Bar with 120Hz Draggable Oval Lens */}
               {!isCompactNavViewport && (
-                <div className="w-[360px] lg:w-[396px] shrink-0">
+                <div className="w-[360px] lg:w-[396px] 2xl:w-[436px] min-[2400px]:w-[476px] shrink-0">
                   <LiquidGlassTabBar
                     variant="inline"
                     items={desktopTabItems}
@@ -4975,22 +5523,22 @@ export default function App() {
         <div
           className={`flex-1 min-h-0 min-w-0 flex flex-col ${
             isAuthedShell
-              ? `mx-auto w-full max-w-6xl ${
+              ? `kairos-shell-container mx-auto ${
                   !isCompactNavViewport
                     ? isDesktopAiViewportLocked
                       ? 'pb-4'
-                      : 'pb-6'
+                      : 'pb-6 2xl:pb-8'
                     : ''
                 }`
               : 'mx-auto w-full max-w-lg justify-center py-6 md:py-10'
           }`}
         >
           <div
-            className={`px-4 sm:px-6 md:px-8 ${
+            className={`px-4 sm:px-6 md:px-8 2xl:px-10 min-[2400px]:px-12 ${
               !isCompactNavViewport
                 ? isDesktopAiViewportLocked
                   ? 'pt-3.5 lg:pt-5'
-                  : 'pt-5'
+                  : 'pt-5 2xl:pt-6'
                 : ''
             } flex flex-col ${
               isAuthedShell
@@ -6073,6 +6621,17 @@ export default function App() {
                       ease: APPLE_EASE,
                     }}
                   >
+                    {authStatus?.loginPaused && (
+                      <div
+                        className="mb-3 rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed"
+                        style={{
+                          background: 'var(--warn-soft)',
+                          color: 'var(--warn)',
+                        }}
+                      >
+                        目前系統暫停一般帳號新裝置登入，僅限系統擁有者可驗證登入。
+                      </div>
+                    )}
                     <button
                       type="button"
                       disabled={busy || !clientEnv.supportsWebAuthn}
@@ -6399,10 +6958,10 @@ export default function App() {
             if (isCompactNavViewport) {
               const topPadClass = hasTopAuthedBanner
                 ? 'pt-3'
-                : 'pt-[calc(env(safe-area-inset-top)+4.15rem)]';
+                : 'pt-[calc(env(safe-area-inset-top)+4.375rem)]';
               const baseScrollClass = isAiPanel
-                ? `h-full min-h-0 w-full min-w-0 shrink-0 flex flex-col px-4 sm:px-6 md:px-8 ${topPadClass}`
-                : `h-full min-h-0 w-full min-w-0 shrink-0 overflow-y-auto overscroll-y-contain px-4 sm:px-6 md:px-8 ${topPadClass} safe-main-pad`;
+                ? `h-full min-h-0 w-full min-w-0 shrink-0 flex flex-col px-4 sm:px-6 md:px-8 2xl:px-10 min-[2400px]:px-12 ${topPadClass}`
+                : `h-full min-h-0 w-full min-w-0 shrink-0 overflow-y-auto overscroll-y-contain px-4 sm:px-6 md:px-8 2xl:px-10 min-[2400px]:px-12 ${topPadClass} safe-main-pad`;
               return {
                 visible: true,
                 outerClass:
@@ -6450,7 +7009,7 @@ export default function App() {
               if (isOutgoing) {
                 return {
                   visible: true,
-                  outerClass: `w-full min-w-0 shrink-0 px-4 sm:px-6 md:px-8 overflow-hidden ${
+                  outerClass: `w-full min-w-0 shrink-0 px-4 sm:px-6 md:px-8 2xl:px-10 min-[2400px]:px-12 overflow-hidden ${
                     isAiPanel ? aiStageHeightClass : 'max-h-[100dvh]'
                   }`,
                   outerStyle:
@@ -6468,7 +7027,7 @@ export default function App() {
               }
               return {
                 visible: true,
-                outerClass: `w-full min-w-0 shrink-0 px-4 sm:px-6 md:px-8 ${
+                outerClass: `w-full min-w-0 shrink-0 px-4 sm:px-6 md:px-8 2xl:px-10 min-[2400px]:px-12 ${
                   isAiPanel ? aiStageHeightClass : ''
                 }`,
                 outerStyle: undefined as React.CSSProperties | undefined,
@@ -6482,7 +7041,7 @@ export default function App() {
             if (isAnchor) {
               return {
                 visible: true,
-                outerClass: `w-full min-w-0 shrink-0 px-4 sm:px-6 md:px-8 ${
+                outerClass: `w-full min-w-0 shrink-0 px-4 sm:px-6 md:px-8 2xl:px-10 min-[2400px]:px-12 ${
                   isAiPanel ? aiStageHeightClass : ''
                 }`,
                 outerStyle: undefined as React.CSSProperties | undefined,
@@ -6494,7 +7053,7 @@ export default function App() {
             const savedScrollY = tabScrollPositionsRef.current[panelId] ?? 0;
             return {
               visible: true,
-              outerClass: `w-full min-w-0 shrink-0 px-4 sm:px-6 md:px-8 overflow-hidden ${
+              outerClass: `w-full min-w-0 shrink-0 px-4 sm:px-6 md:px-8 2xl:px-10 min-[2400px]:px-12 overflow-hidden ${
                 isAiPanel ? aiStageHeightClass : 'max-h-[calc(100dvh-7.5rem)]'
               }`,
               outerStyle:
@@ -6520,7 +7079,7 @@ export default function App() {
           <div
             className={`flex-1 min-h-0 flex flex-col ${
               isCompactNavViewport || isSlidingStage
-                ? '-mx-4 w-[calc(100%+2rem)] sm:-mx-6 sm:w-[calc(100%+3rem)] md:-mx-8 md:w-[calc(100%+4rem)] overflow-hidden'
+                ? '-mx-4 w-[calc(100%+2rem)] sm:-mx-6 sm:w-[calc(100%+3rem)] md:-mx-8 md:w-[calc(100%+4rem)] 2xl:-mx-10 2xl:w-[calc(100%+5rem)] min-[2400px]:-mx-12 min-[2400px]:w-[calc(100%+6rem)] overflow-hidden'
                 : ''
             }`}
           >
@@ -6548,9 +7107,9 @@ export default function App() {
                 className={expensesPanel.innerClass}
                 style={expensesPanel.innerStyle}
               >
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:gap-6 xl:gap-8 lg:items-start">
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:gap-6 xl:gap-8 2xl:gap-10 min-[2400px]:gap-12 lg:items-start">
                 {/* Left Column on iPad/Mac/Desktop: Calm Hero + Streamlined Actions + Pending */}
-                <div className="space-y-3 lg:col-span-5 xl:col-span-4 lg:sticky lg:top-20">
+                <div className="space-y-3 2xl:space-y-4 lg:col-span-5 xl:col-span-4 lg:sticky lg:top-20 min-[2400px]:top-24">
                   {/* Polite First-Run 6-Step Guide Prompt (Non-Blocking, Dismissible) */}
                   {!tourPromptDismissed && !tourOpen && !recoveryCodesOnce && (
                     <div
@@ -6594,7 +7153,7 @@ export default function App() {
                   {/* Calm, Focused Hero Balance Card */}
                   <section
                     data-tour="hero-card"
-                    className="colored-hero-card colored-hero-glossy rounded-[26px] p-4 sm:p-5 text-white space-y-3.5"
+                    className="colored-hero-card colored-hero-glossy rounded-[26px] p-4 sm:p-5 2xl:p-6 text-white space-y-3.5"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white/95">
                       <span className="font-medium tracking-wide">
@@ -6790,7 +7349,11 @@ export default function App() {
                 </div>
 
                 {/* Right Column on iPad/Mac/Desktop: All Expenses vs My Paid View */}
-                <section className="lg:col-span-7 xl:col-span-8">
+                <section
+                  className={`lg:col-span-7 xl:col-span-8 ${
+                    ledgerSearchOpen ? 'min-h-[62dvh] lg:min-h-0' : ''
+                  }`}
+                >
                   <div
                     data-tour="expense-list"
                     className="mb-3 flex items-center justify-between gap-2"
@@ -7658,7 +8221,9 @@ export default function App() {
                   memberCount={activeRegularMemberCount}
                   initialSubMode={AI_INITIAL_SUB_MODE}
                   onSubModeChange={setAiSubMode}
-                  onTripUpdated={refreshAuthAndTrips}
+                  onTripUpdated={async () => {
+                    await refreshAuthAndTrips();
+                  }}
                   onOpenDrafts={(drafts, label) =>
                     openParsedDrafts(drafts, label)
                   }
@@ -7712,6 +8277,7 @@ export default function App() {
                   onNotify={setNotice}
                   onGoToExpenses={() => handleTabSelect('expenses')}
                   onSelectExpense={(exp) => setDetailExpense(exp)}
+                  onEnsureStepUp={() => ensureStepUp(true)}
                 />
               </Suspense>
               </div>
@@ -7746,6 +8312,7 @@ export default function App() {
                   trips={trips}
                   members={members}
                   currentUserId={authStatus.user.id}
+                  isGlobalOwner={Boolean(authStatus.user.isOwner)}
                   personalFxFeeBps={authStatus.user.personalFxFeeBps ?? null}
                   personalCashbackBps={authStatus.user.personalCashbackBps ?? null}
                   stepUpActive={Boolean(authStatus.stepUpActive)}
@@ -7814,7 +8381,14 @@ export default function App() {
                 <button
                   type="button"
                   aria-label="關閉通知"
-                  onClick={() => setNotice(null)}
+                  onClick={() => {
+                    const isPendingMemberNotice =
+                      notice.includes('新成員申請加入');
+                    setNotice(null);
+                    if (isPendingMemberNotice && isAuthedShell) {
+                      handleTabSelect('family');
+                    }
+                  }}
                   className="apple-glass pointer-events-auto flex min-h-[44px] max-w-md items-center gap-2.5 rounded-2xl px-4 py-2.5 text-left text-sm font-medium transition hover:opacity-95 cursor-pointer"
                   style={{
                     color: 'var(--ink)',

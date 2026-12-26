@@ -145,9 +145,13 @@ function SwipeableTransferRow({
     } catch {
       // Ignore synthetic pointer capture errors
     }
-    setOffsetX((cur) =>
-      cur <= -TRANSFER_SNAP_THRESHOLD ? -TRANSFER_ACTION_WIDTH : 0
-    );
+    const startedOpen = startOffsetRef.current < -10;
+    setOffsetX((cur) => {
+      const keepOpen = startedOpen
+        ? cur <= startOffsetRef.current + 26
+        : cur <= -TRANSFER_SNAP_THRESHOLD;
+      return keepOpen ? -TRANSFER_ACTION_WIDTH : 0;
+    });
   }
 
   function handleForegroundClick(e: React.MouseEvent<HTMLDivElement>) {
@@ -323,9 +327,13 @@ function SwipeablePrepayRow({
     } catch {
       // Ignore synthetic pointer capture errors
     }
-    setOffsetX((cur) =>
-      cur <= -PREPAY_SNAP_THRESHOLD ? -PREPAY_DELETE_WIDTH : 0
-    );
+    const startedOpen = startOffsetRef.current < -10;
+    setOffsetX((cur) => {
+      const keepOpen = startedOpen
+        ? cur <= startOffsetRef.current + 22
+        : cur <= -PREPAY_SNAP_THRESHOLD;
+      return keepOpen ? -PREPAY_DELETE_WIDTH : 0;
+    });
   }
 
   function handleRowToggle() {
@@ -962,6 +970,7 @@ interface Props {
   onNotify: (msg: string) => void;
   onGoToExpenses: () => void;
   onSelectExpense: (exp: ExpenseRecord) => void;
+  onEnsureStepUp?: () => Promise<boolean>;
 }
 
 export function SettleTab({
@@ -976,6 +985,7 @@ export function SettleTab({
   onNotify,
   onGoToExpenses,
   onSelectExpense,
+  onEnsureStepUp,
 }: Props) {
   const uid = useId();
   const reducedMotion = useReducedMotion();
@@ -1017,6 +1027,7 @@ export function SettleTab({
   const [prepayAmount, setPrepayAmount] = useState('');
   const [prepayNote, setPrepayNote] = useState('');
   const [prepayBusy, setPrepayBusy] = useState(false);
+  const prepayIdemRef = useRef<{ sig: string; key: string } | null>(null);
   const [confirmDeletePrepay, setConfirmDeletePrepay] =
     useState<TripPrepaymentRecord | null>(null);
 
@@ -1064,6 +1075,18 @@ export function SettleTab({
     }
     setPrepayBusy(true);
     try {
+      const trimmedNote = prepayNote.trim();
+      const sig = `${fromId}:${toId}:${amount}:${trimmedNote}`;
+      if (!prepayIdemRef.current || prepayIdemRef.current.sig !== sig) {
+        prepayIdemRef.current = {
+          sig,
+          key:
+            typeof crypto !== 'undefined' &&
+            typeof crypto.randomUUID === 'function'
+              ? crypto.randomUUID()
+              : `prepay-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        };
+      }
       const res = await fetch(`/api/trips/${trip.id}/prepayments`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1071,13 +1094,15 @@ export function SettleTab({
           fromUserId: fromId,
           toUserId: toId,
           amountBaseMinor: amount,
-          note: prepayNote.trim(),
+          note: trimmedNote,
+          idempotencyKey: prepayIdemRef.current.key,
         }),
       });
       if (!res.ok) {
         const err = (await res.json()) as { error?: string };
         throw new Error(err.error || '新增預付紀錄失敗');
       }
+      prepayIdemRef.current = null;
       setPrepayAmount('');
       setPrepayNote('');
       setShowPrepayForm(false);
@@ -1308,11 +1333,27 @@ export function SettleTab({
 
   async function handleExport(format: 'trip_export_v1' | 'csv') {
     const mode = settlement?.mode ?? 'minimal';
-    const res = await fetch(
-      `/api/trips/${trip.id}/export?format=${format}&mode=${mode}`
-    );
+    const exportUrl = `/api/trips/${trip.id}/export?format=${format}&mode=${mode}`;
+    let res = await fetch(exportUrl);
+    if (res.status === 403 && onEnsureStepUp) {
+      const errData = (await res
+        .clone()
+        .json()
+        .catch(() => ({}))) as { code?: string };
+      if (errData.code === 'STEP_UP_REQUIRED') {
+        try {
+          const verified = await onEnsureStepUp();
+          if (!verified) return;
+          res = await fetch(exportUrl);
+        } catch (err) {
+          onNotify(err instanceof Error ? err.message : '生物辨識驗證取消');
+          return;
+        }
+      }
+    }
     if (!res.ok) {
-      onNotify('匯出失敗，請稍後再試');
+      const errData = (await res.json().catch(() => ({}))) as { error?: string };
+      onNotify(errData.error || '匯出失敗，請稍後再試');
       return;
     }
     const blob = await res.blob();
@@ -1767,10 +1808,10 @@ export function SettleTab({
             duration: reducedMotion ? 0.01 : 0.14,
             ease: APPLE_EASE,
           }}
-          className="grid grid-cols-1 gap-3.5 sm:gap-5 lg:grid-cols-12 xl:gap-7 lg:items-start"
+          className="grid grid-cols-1 gap-3.5 sm:gap-5 lg:grid-cols-12 xl:gap-7 2xl:gap-10 min-[2400px]:gap-12 lg:items-start"
         >
             {/* Left Column: Pending Warning + Hero Summary Card */}
-            <div className="space-y-3 lg:col-span-5 xl:col-span-4 lg:sticky lg:top-20">
+            <div className="space-y-3 lg:col-span-5 xl:col-span-4 lg:sticky lg:top-20 min-[2400px]:top-24">
               {settlement && settlement.pendingSplitCount > 0 && (
                 <button
                   type="button"

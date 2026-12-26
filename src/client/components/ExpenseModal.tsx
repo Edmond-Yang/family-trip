@@ -548,15 +548,17 @@ export function ExpenseModal({
 
   const [fxRate, setFxRate] = useState(
     editingExpense?.fxRate ??
-      (useInitialCashFx
-        ? personalCashFxRate!
-        : initialCurrency === 'TWD'
-          ? 1
-          : initialCurrency === 'KRW' && trip.defaultForeignCurrency !== 'KRW'
-            ? 0.0235
-            : initialCurrency === 'JPY' && trip.defaultForeignCurrency !== 'JPY'
-              ? 0.215
-              : initialPayerDefaults.fxRate)
+      (prefillDraft?.fxRate && prefillDraft.fxRate > 0
+        ? prefillDraft.fxRate
+        : useInitialCashFx
+          ? personalCashFxRate!
+          : initialCurrency === 'TWD'
+            ? 1
+            : initialCurrency === 'KRW' && trip.defaultForeignCurrency !== 'KRW'
+              ? 0.0235
+              : initialCurrency === 'JPY' && trip.defaultForeignCurrency !== 'JPY'
+                ? 0.215
+                : initialPayerDefaults.fxRate)
   );
   const [fxSource, setFxSource] = useState<'auto' | 'cash_avg' | 'manual'>(
     editingExpense?.fxSource ?? (useInitialCashFx ? 'cash_avg' : 'auto')
@@ -703,6 +705,7 @@ export function ExpenseModal({
   });
   const [fetchingFx, setFetchingFx] = useState(false);
   const [fxLiveDate, setFxLiveDate] = useState<string | null>(null);
+  const [fxOfflineFallback, setFxOfflineFallback] = useState(false);
   const [receiptR2Keys] = useState<string[]>(
     editingExpense?.receiptR2Keys ?? prefillDraft?.receiptR2Keys ?? []
   );
@@ -741,6 +744,7 @@ export function ExpenseModal({
       setFxRate(1);
       setFxSource('auto');
       setFxLiveDate(null);
+      setFxOfflineFallback(false);
       return;
     }
     setFetchingFx(true);
@@ -749,12 +753,27 @@ export function ExpenseModal({
       setFxRate(quote.rate);
       setFxSource('auto');
       setFxLiveDate(quote.date);
+      setFxOfflineFallback(false);
     } catch {
-      // Keep fallback rate silently if offline
+      setFxOfflineFallback(true);
     } finally {
       setFetchingFx(false);
     }
   }
+
+  // Automatically fetch live FX rate when opening a new draft in a foreign currency different from the trip's default currency
+  useEffect(() => {
+    if (
+      !editingExpense &&
+      !(prefillDraft?.fxRate && prefillDraft.fxRate > 0) &&
+      !useInitialCashFx &&
+      initialCurrency !== 'TWD' &&
+      initialCurrency !== trip.defaultForeignCurrency
+    ) {
+      void handleFetchLiveFx(initialCurrency);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   function handlePaymentMethodSwitch(next: 'card' | 'cash') {
     setPaymentMethod(next);
@@ -793,29 +812,31 @@ export function ExpenseModal({
   function handleCurrencySwitch(nextCur: string) {
     setCurrency(nextCur);
     setFxLiveDate(null);
+    setFxOfflineFallback(false);
     if (nextCur === 'TWD') {
       setFxRate(1);
       setFxSource('auto');
       setFxFeePct(0);
       setActualBillTwd('');
       setActualFeeTwd('');
+      setTaxRefundMinor(0);
+      setTaxRefundCurrency('twd');
     } else if (paymentMethod === 'cash' && canUsePersonalCashFx(nextCur)) {
       setFxRate(personalCashFxRate!);
       setFxSource('cash_avg');
-    } else if (nextCur === 'JPY') {
-      setFxRate(
-        trip.defaultForeignCurrency === 'JPY' ? trip.defaultFxRate : 0.215
-      );
+    } else {
+      const fallbackRate =
+        nextCur === trip.defaultForeignCurrency
+          ? trip.defaultFxRate
+          : nextCur === 'KRW'
+            ? 0.0235
+            : nextCur === 'JPY'
+              ? 0.215
+              : fxRate;
+      setFxRate(fallbackRate);
       setFxSource('auto');
       if (paymentMethod === 'card') setFxFeePct(myDefaultFeePct);
-      void handleFetchLiveFx('JPY');
-    } else if (nextCur === 'KRW') {
-      setFxRate(
-        trip.defaultForeignCurrency === 'KRW' ? trip.defaultFxRate : 0.0235
-      );
-      setFxSource('auto');
-      if (paymentMethod === 'card') setFxFeePct(myDefaultFeePct);
-      void handleFetchLiveFx('KRW');
+      void handleFetchLiveFx(nextCur);
     }
   }
 
@@ -1713,6 +1734,33 @@ export function ExpenseModal({
         ? Math.max(0, Math.round(Number(actualCashbackTwd)))
         : 0;
 
+      const nextFxFeeBps = Math.max(0, Math.round((fxFeePct || 0) * 100));
+      const nextCashbackBps = hasActualCashbackTwd
+        ? 0
+        : Math.max(0, Math.round((cashbackPct || 0) * 100));
+      const resolvedFxRate =
+        livePreview?.effectiveFxRate && livePreview.effectiveFxRate > 0
+          ? livePreview.effectiveFxRate
+          : fxRate;
+      const preserveOverrideBaseTotal =
+        editingExpense &&
+        editingExpense.overrideBaseTotalMinor !== null &&
+        editingExpense.overrideBaseTotalMinor !== undefined &&
+        editingExpense.currency === currency &&
+        editingExpense.subtotalMinor === effectiveSubtotal &&
+        editingExpense.taxMinor === Math.max(0, Math.round(taxMinor || 0)) &&
+        editingExpense.discountMinor === Math.max(0, Math.round(discountMinor || 0)) &&
+        editingExpense.taxRefundMinor === Math.max(0, Math.round(taxRefundMinor || 0)) &&
+        (editingExpense.taxRefundBaseMinor ?? 0) ===
+          Math.max(0, Math.round(taxRefundBaseMinor || 0)) &&
+        Math.abs(editingExpense.fxRate - resolvedFxRate) < 1e-6 &&
+        editingExpense.fxFeeBps === nextFxFeeBps &&
+        editingExpense.cashbackBps === nextCashbackBps &&
+        editingExpense.cashbackFixedBase === parsedCashbackFixed &&
+        editingExpense.cashbackShared === cashbackShared &&
+        (editingExpense.actualBaseBeforeFeeMinor ?? null) === parsedActualBase &&
+        (editingExpense.actualFxFeeBaseMinor ?? null) === parsedActualFee;
+
       const payload = {
         title: resolvedTitle,
         spentAt,
@@ -1731,20 +1779,17 @@ export function ExpenseModal({
         discountMinor: Math.max(0, Math.round(discountMinor || 0)),
         taxRefundMinor: Math.max(0, Math.round(taxRefundMinor || 0)),
         taxRefundBaseMinor: Math.max(0, Math.round(taxRefundBaseMinor || 0)),
-        fxRate:
-          livePreview?.effectiveFxRate && livePreview.effectiveFxRate > 0
-            ? livePreview.effectiveFxRate
-            : fxRate,
+        fxRate: resolvedFxRate,
         fxSource: hasActualBillTwd ? 'manual' : fxSource,
-        fxFeeBps: Math.max(0, Math.round((fxFeePct || 0) * 100)),
-        cashbackBps: hasActualCashbackTwd
-          ? 0
-          : Math.max(0, Math.round((cashbackPct || 0) * 100)),
+        fxFeeBps: nextFxFeeBps,
+        cashbackBps: nextCashbackBps,
         cashbackFixedBase: parsedCashbackFixed,
         cashbackShared,
         actualBaseBeforeFeeMinor: parsedActualBase,
         actualFxFeeBaseMinor: parsedActualFee,
-        overrideBaseTotalMinor: null,
+        overrideBaseTotalMinor: preserveOverrideBaseTotal
+          ? editingExpense!.overrideBaseTotalMinor
+          : null,
         participantIds: isPrivate ? [currentUserId] : participantIds,
         shares:
           splitMode === 'shares' && !isPrivate
@@ -1769,6 +1814,7 @@ export function ExpenseModal({
         items: nonBlankItems,
         receiptR2Keys,
         idempotencyKey: editingExpense ? undefined : crypto.randomUUID(),
+        expectedUpdatedAt: editingExpense?.updatedAt || undefined,
       };
 
       const url = editingExpense
@@ -1968,11 +2014,13 @@ export function ExpenseModal({
     return list;
   }, [trip.defaultForeignCurrency, currency]);
 
+  const fxLabelPrefix =
+    fxOfflineFallback && fxSource === 'auto' ? '離線預設匯' : '匯';
   const summaryPill = hasActualBillTwd
     ? `實刷 NT$${actualBillTwd} · 匯 ${livePreview ? livePreview.effectiveFxRate : fxRate}`
     : paymentMethod === 'cash'
-      ? `${fxSource === 'cash_avg' ? '換匯' : '匯'} ${fxRate} · 現金免手續費`
-      : `匯 ${fxRate} · 費 ${hasActualFeeTwd ? `NT$${actualFeeTwd}` : `${fxFeePct}%`}`;
+      ? `${fxSource === 'cash_avg' ? '換匯' : fxLabelPrefix} ${fxRate} · 現金免手續費`
+      : `${fxLabelPrefix} ${fxRate} · 費 ${hasActualFeeTwd ? `NT$${actualFeeTwd}` : `${fxFeePct}%`}`;
 
   const detailBadgeParts: string[] = [];
   if (nonBlankItems.length > 0)
@@ -2148,10 +2196,16 @@ export function ExpenseModal({
               <input
                 id={amountInputId}
                 type="number"
-                inputMode="decimal"
+                inputMode="numeric"
                 min={0}
+                step={1}
                 value={effectiveSubtotal || ''}
-                onChange={(e) => setSubtotalMinor(Number(e.target.value))}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setSubtotalMinor(
+                    raw === '' ? 0 : Math.max(0, Math.round(Number(raw) || 0))
+                  );
+                }}
                 placeholder="0"
                 className="min-w-0 w-full max-w-[240px] bg-transparent text-center text-4xl font-bold tracking-tight tabular-nums focus:outline-none"
                 style={{ color: 'var(--ink)' }}
@@ -2167,12 +2221,44 @@ export function ExpenseModal({
               約{' '}
               {formatTwd(
                 livePreview?.finalBaseTotalMinor ??
-                  (hasActualBillTwd
-                    ? Math.max(0, Math.round(Number(actualBillTwd)))
-                    : Math.round(
-                        foreignAfterTaxDiscount *
-                          (fxRate > 0 ? fxRate : 0.215)
-                      ))
+                  (() => {
+                    const effRate = fxRate > 0 ? fxRate : 0.215;
+                    const baseBeforeFee = hasActualBillTwd
+                      ? Math.max(0, Math.round(Number(actualBillTwd)))
+                      : Math.round(netForeignTarget * effRate);
+                    const foreignRefundBase =
+                      hasActualBillTwd &&
+                      foreignAfterTaxDiscount > 0 &&
+                      taxRefundMinor > 0
+                        ? Math.round(
+                            (baseBeforeFee *
+                              Math.max(0, Math.round(taxRefundMinor))) /
+                              foreignAfterTaxDiscount
+                          )
+                        : 0;
+                    const feeBase = hasActualFeeTwd
+                      ? Math.max(0, Math.round(Number(actualFeeTwd)))
+                      : Math.round(
+                          (baseBeforeFee *
+                            Math.max(0, Math.round((fxFeePct || 0) * 100))) /
+                            10000
+                        );
+                    const cashbackBase = hasActualCashbackTwd
+                      ? Math.max(0, Math.round(Number(actualCashbackTwd)))
+                      : Math.round(
+                          (baseBeforeFee *
+                            Math.max(0, Math.round((cashbackPct || 0) * 100))) /
+                            10000
+                        );
+                    return Math.max(
+                      0,
+                      baseBeforeFee +
+                        feeBase -
+                        (cashbackShared ? cashbackBase : 0) -
+                        foreignRefundBase -
+                        Math.max(0, Math.round(taxRefundBaseMinor || 0))
+                    );
+                  })()
               )}
             </p>
           )}
@@ -3848,7 +3934,7 @@ export function ExpenseModal({
                                   [m.user_id]: Math.max(0, Number(e.target.value)),
                                 }))
                               }
-                              className="h-7 w-12 rounded-lg px-1.5 text-center text-xs font-bold tabular-nums focus:outline-none"
+                              className="h-7 w-14 min-w-[3.5rem] rounded-lg px-1.5 text-center text-xs font-bold tabular-nums focus:outline-none"
                               style={{
                                 background: 'var(--card)',
                                 color: 'var(--ink)',

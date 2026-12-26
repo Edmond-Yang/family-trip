@@ -25,6 +25,11 @@ export async function ensureSessionCredentialColumn(db: D1Database): Promise<voi
   } catch {
     // already exists
   }
+  try {
+    await db.prepare(`ALTER TABLE sessions ADD COLUMN rotated_replaced_at TEXT`).run();
+  } catch {
+    // already exists
+  }
   checkedSessionCredDbs.add(db);
 }
 
@@ -153,6 +158,18 @@ export function isStepUpActive(
   return now.getTime() - verifiedMs <= STEP_UP_TTL_MS;
 }
 
+export function getStepUpExpiresAt(
+  session: AuthSession | null,
+  now: Date
+): string | null {
+  if (!session?.stepUpVerifiedAt) return null;
+  const verifiedMs = Date.parse(session.stepUpVerifiedAt);
+  if (!Number.isFinite(verifiedMs)) return null;
+  const expiresMs = verifiedMs + STEP_UP_TTL_MS;
+  if (expiresMs <= now.getTime()) return null;
+  return new Date(expiresMs).toISOString();
+}
+
 export async function loadAuthSession(
   c: Context<{ Bindings: Env; Variables: AppVariables }>,
   now: Date
@@ -180,6 +197,7 @@ export async function loadAuthSession(
        s.expires_at,
        s.created_at,
        s.revoked_at,
+       s.rotated_replaced_at,
        u.display_name,
        u.is_owner,
        u.status AS user_status
@@ -198,6 +216,7 @@ export async function loadAuthSession(
       expires_at: string;
       created_at: string;
       revoked_at: string | null;
+      rotated_replaced_at: string | null;
       display_name: string;
       is_owner: number;
       user_status: AuthUser['status'];
@@ -215,9 +234,11 @@ export async function loadAuthSession(
     exceededAbsoluteMax ||
     row.user_status !== 'active'
   ) {
-    c.header('Set-Cookie', buildClearSessionCookieHeader(reqUrl), {
-      append: true,
-    });
+    if (!row || row.rotated_replaced_at === null) {
+      c.header('Set-Cookie', buildClearSessionCookieHeader(reqUrl), {
+        append: true,
+      });
+    }
     return;
   }
 
@@ -244,11 +265,15 @@ export async function loadAuthSession(
     Number.isFinite(rotatedMs) &&
     now.getTime() - rotatedMs >= SESSION_ROTATE_INTERVAL_MS
   ) {
-    await c.env.DB.prepare(
-      `UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`
+    const rotClaim = await c.env.DB.prepare(
+      `UPDATE sessions SET revoked_at = ?, rotated_replaced_at = ? WHERE id = ? AND revoked_at IS NULL`
     )
-      .bind(nowIso, row.session_id)
+      .bind(nowIso, nowIso, row.session_id)
       .run();
+
+    if ((rotClaim.meta.changes ?? 0) !== 1) {
+      return;
+    }
 
     const rotated = await createSession(c.env.DB, c.env, reqUrl, {
       userId: row.user_id,
@@ -259,6 +284,13 @@ export async function loadAuthSession(
       preserveStepUpAt: row.step_up_verified_at,
       preserveCreatedAt: row.created_at,
     });
+
+    await c.env.DB.prepare(
+      `UPDATE push_subscriptions SET session_id = ? WHERE user_id = ? AND session_id = ?`
+    )
+      .bind(rotated.sessionId, row.user_id, row.session_id)
+      .run()
+      .catch(() => null);
 
     session = rotated.session;
     c.header(

@@ -1,3 +1,6 @@
+import { encryptField } from './crypto';
+import type { Env } from './types';
+
 let auditTableReady = false;
 
 export async function ensureAuditLogsTable(db: D1Database): Promise<void> {
@@ -35,23 +38,34 @@ export async function recordAuditLog(
     targetId?: string | null;
     summary: string;
     nowIso: string;
+    env?: Env;
   }
 ): Promise<void> {
   try {
     await ensureAuditLogsTable(db);
+    const id = crypto.randomUUID();
+    const rawSummary = params.summary.slice(0, 200);
+    const storedSummary =
+      params.env?.DATA_ENCRYPTION_KEY && params.tripId
+        ? await encryptField(
+            rawSummary,
+            `audit:${params.tripId}:${id}:summary`,
+            params.env
+          )
+        : rawSummary;
     await db
       .prepare(
         `INSERT INTO audit_logs (id, trip_id, actor_user_id, actor_name, action, target_id, summary, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
-        crypto.randomUUID(),
+        id,
         params.tripId ?? null,
         params.actorUserId,
         params.actorName.slice(0, 64),
         params.action.slice(0, 48),
         params.targetId ?? null,
-        params.summary.slice(0, 200),
+        storedSummary,
         params.nowIso
       )
       .run();

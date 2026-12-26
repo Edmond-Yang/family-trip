@@ -104,6 +104,47 @@ function clampMaxToolRounds(raw?: number): number {
   return Math.max(0, Math.min(8, Math.round(raw)));
 }
 
+const AI_FETCH_TIMEOUT_MS = 45_000;
+
+async function fetchWithAiTimeout(
+  url: string,
+  init: RequestInit
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), AI_FETCH_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('AI 服務回應逾時，請稍後再試');
+    }
+    throw new Error('AI 服務連線失敗，請檢查網路或稍後再試');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sanitizeAiProviderError(
+  providerLabel: string,
+  status: number,
+  rawMsg?: string
+): string {
+  const msg = (rawMsg || '').trim();
+  if (status === 401 || status === 403 || /api.?key|permission|unauthorized|invalid_api_key|authentication/i.test(msg)) {
+    return `${providerLabel} API Key 無效或權限不足，請至「個人設定 → 個人 AI 金鑰」檢查`;
+  }
+  if (status === 429 || /quota|rate.?limit|resource_exhausted|overloaded/i.test(msg)) {
+    return `${providerLabel} API 額度或速率已達上限，請稍候再試`;
+  }
+  if (status === 404 || /not found|does not exist/i.test(msg)) {
+    return `找不到指定的 ${providerLabel} 模型，請於行程設定切換其他模型`;
+  }
+  if (status === 400) {
+    return `${providerLabel} 請求格式或媒體內容無法處理 (400)，請重試或更換模型`;
+  }
+  return `${providerLabel} 服務暫時無法回應 (${status})，請稍後再試`;
+}
+
 async function invokeToolSafely(
   handler: AiToolHandler,
   name: string,
@@ -232,7 +273,7 @@ async function generateWithGemini(
         : {}),
     };
 
-    const res = await fetch(endpoint, {
+    const res = await fetchWithAiTimeout(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -339,7 +380,7 @@ async function generateWithGemini(
 
     if (!attempt.ok) {
       throw new Error(
-        attempt.data.error?.message || `Gemini API 錯誤 (${attempt.status})`
+        sanitizeAiProviderError('Gemini', attempt.status, attempt.data.error?.message)
       );
     }
 
@@ -521,7 +562,7 @@ async function generateWithOpenAi(
         : {}),
     };
 
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    const res = await fetchWithAiTimeout('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -568,7 +609,7 @@ async function generateWithOpenAi(
 
     if (!attempt.ok) {
       throw new Error(
-        attempt.data.error?.message || `OpenAI API 錯誤 (${attempt.status})`
+        sanitizeAiProviderError('OpenAI', attempt.status, attempt.data.error?.message)
       );
     }
 
@@ -708,7 +749,7 @@ async function generateWithAnthropic(
         : {}),
     };
 
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
+    const res = await fetchWithAiTimeout('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -756,7 +797,7 @@ async function generateWithAnthropic(
 
     if (!attempt.ok) {
       throw new Error(
-        attempt.data.error?.message || `Anthropic API 錯誤 (${attempt.status})`
+        sanitizeAiProviderError('Anthropic', attempt.status, attempt.data.error?.message)
       );
     }
 

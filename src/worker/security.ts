@@ -192,6 +192,17 @@ export function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+export async function constantTimeSecretEqual(
+  a: string,
+  b: string
+): Promise<boolean> {
+  const [ha, hb] = await Promise.all([
+    sha256Base64Url(`ct-secret-v1:${a}`),
+    sha256Base64Url(`ct-secret-v1:${b}`),
+  ]);
+  return constantTimeEqual(ha, hb);
+}
+
 export function buildGateCookieHeader(reqUrl: string, token: string): string {
   const name = getGateCookieName(reqUrl);
   const secureAttr = isHttpsUrl(reqUrl) ? '; Secure' : '';
@@ -273,5 +284,12 @@ export async function checkRateLimit(
     .first<{ count: number }>();
 
   const count = row?.count ?? 1;
+  if ((count === 1 && bucketKey.charCodeAt(0) % 16 === 0) || count === limit + 1) {
+    await db
+      .prepare(`DELETE FROM rate_limits WHERE expires_at <= ?`)
+      .bind(nowIso)
+      .run()
+      .catch(() => null);
+  }
   return { allowed: count <= limit, count };
 }

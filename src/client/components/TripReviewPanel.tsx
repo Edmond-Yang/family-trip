@@ -521,6 +521,8 @@ export function TripReviewPanel({
     privateTotalBase,
     days,
     totalBase,
+    pendingGroupCount,
+    pendingGroupBase,
     tripForeignTotals,
     avgPerDay,
     avgPerMember,
@@ -532,6 +534,12 @@ export function TripReviewPanel({
     const groupExps = expenses.filter((e) => e.visibility !== 'private');
     const privExps = expenses.filter((e) => e.visibility === 'private');
     const privTotal = privExps.reduce(
+      (sum, e) => sum + (e.breakdown?.finalBaseTotalMinor ?? 0),
+      0
+    );
+    const pendingExps = groupExps.filter((e) => e.status !== 'settled_split');
+    const pendingCountTotal = pendingExps.length;
+    const pendingBaseTotal = pendingExps.reduce(
       (sum, e) => sum + (e.breakdown?.finalBaseTotalMinor ?? 0),
       0
     );
@@ -763,6 +771,8 @@ export function TripReviewPanel({
       privateTotalBase: privTotal,
       days: dayBuckets,
       totalBase: grandTotal,
+      pendingGroupCount: pendingCountTotal,
+      pendingGroupBase: pendingBaseTotal,
       tripForeignTotals: Array.from(grandForeignMap.entries()).map(
         ([currency, amount]) => ({ currency, amount })
       ),
@@ -1888,6 +1898,11 @@ export function TripReviewPanel({
                     >
                       {formatTwd(totalBase)}
                     </p>
+                    {pendingGroupCount > 0 && (
+                      <p className="text-xs font-semibold text-white/85 tabular-nums">
+                        含 {pendingGroupCount} 筆待分帳或未歸入結算（{formatTwd(pendingGroupBase)}）
+                      </p>
+                    )}
                   </div>
 
                   {tripForeignTotals.length > 0 && (
@@ -1947,10 +1962,10 @@ export function TripReviewPanel({
                 </div>
               </section>
 
-              <div className="grid grid-cols-1 gap-3.5 sm:gap-5 lg:grid-cols-12 xl:gap-7 lg:items-start">
+              <div className="grid grid-cols-1 gap-3.5 sm:gap-5 lg:grid-cols-12 xl:gap-7 2xl:gap-9 min-[2400px]:gap-12 lg:items-start">
                 {/* Left: Interactive Daily Spending Bars (Tap any day to view & open expenses!) */}
                 <section
-                  className="rounded-3xl p-4 sm:p-5 space-y-3 lg:col-span-7 shadow-xs"
+                  className="rounded-3xl p-4 sm:p-5 2xl:p-6 space-y-3 lg:col-span-7 min-[2200px]:col-span-5 shadow-xs"
                   style={{
                     background: 'var(--card)',
                     border: '1px solid var(--border)',
@@ -2203,8 +2218,8 @@ export function TripReviewPanel({
                   </div>
                 </section>
 
-                {/* Right: Member Spend Ranking + Category Breakdown */}
-                <div className="space-y-3.5 sm:space-y-4 lg:col-span-5">
+                {/* Right: Member Spend Ranking + Category Breakdown (side-by-side 2-col on 27"–32" displays) */}
+                <div className="space-y-3.5 sm:space-y-4 lg:col-span-5 min-[2200px]:col-span-7 min-[2200px]:grid min-[2200px]:grid-cols-2 min-[2200px]:gap-7 min-[2400px]:gap-10 min-[2200px]:space-y-0 min-[2200px]:items-start">
                   <section
                     className="rounded-3xl p-4 sm:p-5 space-y-3 shadow-xs"
                     style={{

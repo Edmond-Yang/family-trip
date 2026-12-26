@@ -46,6 +46,7 @@ export interface AuthStatus {
     personalCashFxRate?: number | null;
   };
   stepUpActive?: boolean;
+  stepUpExpiresAt?: string | null;
   joinChannelPaused?: boolean;
   deviceBindPaused?: boolean;
   maintenanceMode?: boolean;
@@ -192,6 +193,8 @@ export interface ExpenseRecord {
   receiptR2Keys: string[];
   isPinned: boolean;
   breakdown: ExpenseBreakdown | null;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface ReceiptMathCheckMeta {
@@ -207,6 +210,7 @@ export interface ExpenseDraftPrefill {
   merchant?: string;
   category?: string;
   currency?: string;
+  fxRate?: number;
   spentAt?: string;
   spentTimezone?: string | null;
   isPreTrip?: boolean;

@@ -40,7 +40,7 @@ function isTableStart(lines: string[], idx: number): boolean {
 function renderInline(line: string, keyPrefix: string): ReactNode[] {
   const tokens: ReactNode[] = [];
   const pattern =
-    /(`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+    /(`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|\[([^\]]+)\]\((https:\/\/[^\s)]+)\))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let partIdx = 0;

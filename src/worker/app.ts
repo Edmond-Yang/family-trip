@@ -14,6 +14,7 @@ import {
   checkRateLimit,
   computeGateToken,
   constantTimeEqual,
+  constantTimeSecretEqual,
   generateRecoveryCodes,
   getClientIpHash,
   getExternalRequestUrl,
@@ -29,8 +30,10 @@ import {
 import {
   CHALLENGE_TTL_MS,
   SESSION_TTL_SECONDS,
+  STEP_UP_TTL_MS,
   createSession,
   ensureSessionCredentialColumn,
+  getStepUpExpiresAt,
   isStepUpActive,
   loadAuthSession,
   resolvePrimaryDeviceContext,
@@ -45,6 +48,7 @@ import {
   ensurePushSubscriptionsTable,
   registerPushRoutes,
 } from './push-routes';
+import { isWebPushConfigured, notifyUsersPush } from './web-push';
 import { registerReceiptRoutes } from './receipts-routes';
 import {
   DEVICE_LABEL_REFRESH_DB_PREFIX,
@@ -589,6 +593,7 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
     c.header('X-Frame-Options', 'DENY');
     c.header('Referrer-Policy', 'no-referrer');
     c.header('Cross-Origin-Opener-Policy', 'same-origin');
+    c.header('Cross-Origin-Resource-Policy', 'same-origin');
     c.header('Permissions-Policy', 'geolocation=(), payment=(), usb=()');
     c.header(
       'Content-Security-Policy',
@@ -627,6 +632,7 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
 
   // 1c. Optional Secret Access Gate (set ACCESS_GATE_KEY secret to return 404 to strangers)
   const PUBLIC_PWA_ASSET_PATHS = new Set([
+    '/theme-init.js',
     '/manifest.webmanifest',
     '/apple-touch-icon.png',
     '/apple-touch-icon-dark.png',
@@ -665,9 +671,27 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       c.req.method.toUpperCase() === 'POST' &&
       c.req.path === '/api/gate/unlock'
     ) {
+      if (!isCsrfValid(c)) {
+        return c.json(
+          { error: '跨站或無效來源請求已被攔截', code: 'CSRF_REJECTED' },
+          403
+        );
+      }
+      const ipHash = await getClientIpHash(c);
+      const rl = await checkRateLimit(
+        c.env.DB,
+        `gate_unlock:${ipHash}`,
+        10,
+        300,
+        deps.now()
+      );
+      if (!rl.allowed) {
+        c.header('Cache-Control', 'no-store');
+        return c.text('Not Found', 404);
+      }
       const body = (await c.req.json().catch(() => ({}))) as { gate?: string };
       const providedGate = typeof body.gate === 'string' ? body.gate.trim() : '';
-      if (providedGate && constantTimeEqual(providedGate, gateKey)) {
+      if (providedGate && (await constantTimeSecretEqual(providedGate, gateKey))) {
         c.header('Set-Cookie', buildGateCookieHeader(extUrl, expectedToken));
         c.header('Cache-Control', 'no-store');
         return c.json({ ok: true });
@@ -678,11 +702,25 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
     if (c.req.method.toUpperCase() === 'GET') {
       const urlObj = new URL(extUrl);
       const providedGate = urlObj.searchParams.get('gate')?.trim();
-      if (providedGate && constantTimeEqual(providedGate, gateKey)) {
-        urlObj.searchParams.delete('gate');
-        c.header('Set-Cookie', buildGateCookieHeader(extUrl, expectedToken));
-        c.header('Cache-Control', 'no-store');
-        return c.redirect(urlObj.pathname + urlObj.search, 302);
+      if (providedGate) {
+        const ipHash = await getClientIpHash(c);
+        const rl = await checkRateLimit(
+          c.env.DB,
+          `gate_unlock:${ipHash}`,
+          10,
+          300,
+          deps.now()
+        );
+        if (
+          rl.allowed &&
+          (await constantTimeSecretEqual(providedGate, gateKey))
+        ) {
+          urlObj.searchParams.delete('gate');
+          const cleanPath = `/${urlObj.pathname.replace(/^\/+/, '')}`;
+          c.header('Set-Cookie', buildGateCookieHeader(extUrl, expectedToken));
+          c.header('Cache-Control', 'no-store');
+          return c.redirect(cleanPath + urlObj.search, 302);
+        }
       }
     }
     c.header('Cache-Control', 'no-store');
@@ -730,6 +768,51 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
 
   function requireStepUp(c: AppContext): boolean {
     return isStepUpActive(c.get('authSession'), deps.now());
+  }
+
+  async function dispatchMemberJoinPushNotification(
+    c: AppContext,
+    params: {
+      tripId: string;
+      actorUserId: string;
+      actorName: string;
+      memberStatus: 'pending_approval' | 'active';
+      tripName?: string;
+    }
+  ): Promise<void> {
+    if (!isWebPushConfigured(c.env)) return;
+    const pushTask = (async () => {
+      const [adminsRes, tripRow] = await Promise.all([
+        c.env.DB.prepare(
+          `SELECT user_id FROM trip_members
+           WHERE trip_id = ? AND status = 'active' AND role IN ('owner', 'admin') AND user_id != ?`
+        )
+          .bind(params.tripId, params.actorUserId)
+          .all<{ user_id: string }>(),
+        params.tripName
+          ? Promise.resolve({ name: params.tripName })
+          : c.env.DB.prepare(`SELECT name FROM trips WHERE id = ?`)
+              .bind(params.tripId)
+              .first<{ name: string }>(),
+      ]);
+      const targetIds = (adminsRes.results ?? []).map((r) => r.user_id);
+      if (targetIds.length === 0) return;
+      const tripTitle = (tripRow?.name || '行程帳本').trim();
+      const isPending = params.memberStatus === 'pending_approval';
+      await notifyUsersPush(c.env.DB, c.env, targetIds, {
+        title: isPending ? '新成員申請加入帳本' : '新成員已加入帳本',
+        body: isPending
+          ? `${params.actorName} 申請加入「${tripTitle}」，點擊前往核准`
+          : `${params.actorName} 已加入「${tripTitle}」`,
+        url: '/?tab=family',
+        tag: `member-join-${params.tripId}`,
+      });
+    })();
+    try {
+      c.executionCtx.waitUntil(pushTask);
+    } catch {
+      await pushTask.catch(() => undefined);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -875,6 +958,7 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
         personalCashFxRate: profileRow?.personal_cash_fx_rate ?? null,
       },
       stepUpActive: isStepUpActive(auth.session, deps.now()),
+      stepUpExpiresAt: getStepUpExpiresAt(auth.session, deps.now()),
     });
   });
 
@@ -1824,31 +1908,6 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       return c.json({ error: '憑證無效或已被撤銷' }, 401);
     }
 
-    if (credRow.is_owner !== 1 && (await isLoginPaused(c.env.DB))) {
-      return c.json(
-        {
-          error:
-            '系統管理員目前已暫停其他帳號登入；既已登入裝置不受影響，登出後需等管理員重新開放才能登入',
-          code: 'LOGIN_PAUSED',
-        },
-        403
-      );
-    }
-
-    if (credRow.user_status === 'pending_approval') {
-      return c.json(
-        {
-          error: '帳號等待管理員核准中，請通知行程建立者按核准',
-          code: 'PENDING_APPROVAL',
-        },
-        403
-      );
-    }
-
-    if (credRow.user_status !== 'active') {
-      return c.json({ error: '帳號已被停用' }, 403);
-    }
-
     const { rpID, origin } = resolveRpConfig(getExternalRequestUrl(c), c.env);
     let verification;
     try {
@@ -1880,6 +1939,31 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
     )
       .bind(verification.newCounter ?? credRow.counter, credRow.id)
       .run();
+
+    if (credRow.is_owner !== 1 && (await isLoginPaused(c.env.DB))) {
+      return c.json(
+        {
+          error:
+            '系統管理員目前已暫停其他帳號登入；既已登入裝置不受影響，登出後需等管理員重新開放才能登入',
+          code: 'LOGIN_PAUSED',
+        },
+        403
+      );
+    }
+
+    if (credRow.user_status === 'pending_approval') {
+      return c.json(
+        {
+          error: '帳號等待管理員核准中，請通知行程建立者按核准',
+          code: 'PENDING_APPROVAL',
+        },
+        403
+      );
+    }
+
+    if (credRow.user_status !== 'active') {
+      return c.json({ error: '帳號已被停用' }, 403);
+    }
 
     const createdSession = await createSession(c.env.DB, c.env, c.req.url, {
       userId: credRow.user_id,
@@ -2028,7 +2112,11 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       .bind(nowIso, auth.session.id)
       .run();
 
-    return c.json({ verified: true, stepUpVerifiedAt: nowIso });
+    return c.json({
+      verified: true,
+      stepUpVerifiedAt: nowIso,
+      stepUpExpiresAt: new Date(now.getTime() + STEP_UP_TTL_MS).toISOString(),
+    });
   });
 
   app.post('/api/auth/logout', async (c) => {
@@ -2736,6 +2824,31 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       return c.json({ error: '找不到指定的有效憑證' }, 404);
     }
 
+    await ensureSessionCredentialColumn(c.env.DB);
+    const otherSessions = await c.env.DB.prepare(
+      `SELECT id FROM sessions
+       WHERE user_id = ? AND credential_id = ? AND id != ? AND revoked_at IS NULL`
+    )
+      .bind(auth.user.id, credentialId, auth.session.id)
+      .all<{ id: string }>();
+    const revokedSessionIds = (otherSessions.results ?? []).map((s) => s.id);
+    if (revokedSessionIds.length > 0) {
+      await c.env.DB.prepare(
+        `UPDATE sessions SET revoked_at = ?
+         WHERE user_id = ? AND credential_id = ? AND id != ? AND revoked_at IS NULL`
+      )
+        .bind(nowIso, auth.user.id, credentialId, auth.session.id)
+        .run();
+      for (const sid of revokedSessionIds) {
+        await c.env.DB.prepare(
+          `DELETE FROM push_subscriptions WHERE user_id = ? AND session_id = ?`
+        )
+          .bind(auth.user.id, sid)
+          .run()
+          .catch(() => null);
+      }
+    }
+
     return c.json({ ok: true });
   });
 
@@ -2909,7 +3022,18 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
         created_at: string;
       }>();
 
-    return c.json({ logs: rows.results ?? [] });
+    const logs = await Promise.all(
+      (rows.results ?? []).map(async (r) => ({
+        ...r,
+        summary: await decryptField(
+          r.summary,
+          `audit:${tripId}:${r.id}:summary`,
+          c.env
+        ).catch(() => r.summary),
+      }))
+    );
+
+    return c.json({ logs });
   });
 
   // -------------------------------------------------------------------------
@@ -2978,16 +3102,31 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       purpose === 'rebind_passkey' ? 0 : body.requiresApproval === false ? 0 : 1;
 
     if (purpose === 'rebind_passkey') {
+      if (!auth.user.isOwner) {
+        return c.json(
+          { error: '僅限系統初始管理員可簽發成員換機重綁連結', code: 'GLOBAL_OWNER_ONLY' },
+          403
+        );
+      }
       if (!body.targetUserId) {
         return c.json({ error: '重綁定邀請必須指定成員 targetUserId' }, 400);
       }
       const targetMember = await c.env.DB.prepare(
-        `SELECT user_id FROM trip_members WHERE trip_id = ? AND user_id = ?`
+        `SELECT tm.user_id, u.is_owner
+         FROM trip_members tm
+         JOIN users u ON u.id = tm.user_id
+         WHERE tm.trip_id = ? AND tm.user_id = ?`
       )
         .bind(tripId, body.targetUserId)
-        .first<{ user_id: string }>();
+        .first<{ user_id: string; is_owner: number }>();
       if (!targetMember) {
         return c.json({ error: '找不到該行程成員' }, 404);
+      }
+      if (targetMember.is_owner === 1) {
+        return c.json(
+          { error: '系統初始管理員請使用專屬復原碼或個人裝置綁定', code: 'OWNER_PROTECTED' },
+          403
+        );
       }
     }
 
@@ -3577,6 +3716,66 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       return c.json({ error: 'Passkey 驗證未通過' }, 400);
     }
 
+    const payload = parsedPayload;
+    const redeemBodyExtra = body as {
+      platformLabel?: string;
+      platform?: 'apple' | 'android' | 'windows' | 'other';
+    };
+    const deviceLabel =
+      stripDeviceBrowserSuffix(body.deviceLabel) || 'iPhone';
+    const platformLabel = resolvePasskeyPlatformLabel(
+      redeemBodyExtra.platformLabel,
+      redeemBodyExtra.platform,
+      body.deviceLabel || 'iPhone Safari'
+    );
+
+    // Pre-validate device limit / duplicate member name BEFORE consuming one-time invite quota ([L-02], [C-01])
+    if (invite.purpose === 'rebind_passkey') {
+      const targetUserId = invite.target_user_id!;
+      if (!isStandaloneDeviceLink) {
+        const targetOwnerRow = await c.env.DB.prepare(
+          `SELECT is_owner FROM users WHERE id = ?`
+        )
+          .bind(targetUserId)
+          .first<{ is_owner: number }>();
+        if (targetOwnerRow?.is_owner === 1) {
+          return c.json(
+            { error: '系統初始管理員無法透過帳本邀請重綁', code: 'OWNER_PROTECTED' },
+            403
+          );
+        }
+      }
+      const activeCountRow = await c.env.DB.prepare(
+        `SELECT COUNT(*) AS cnt FROM webauthn_credentials
+         WHERE user_id = ? AND revoked_at IS NULL`
+      )
+        .bind(targetUserId)
+        .first<{ cnt: number }>();
+      if ((activeCountRow?.cnt ?? 0) >= MAX_ACTIVE_DEVICES_PER_USER) {
+        return c.json(
+          {
+            error: `此帳號已達 ${MAX_ACTIVE_DEVICES_PER_USER} 個 Passkey 平台上限，請先撤銷舊平台後再新增`,
+            code: 'DEVICE_LIMIT_REACHED',
+          },
+          400
+        );
+      }
+    } else if (
+      await hasDuplicateTripMemberName(
+        c.env.DB,
+        invite.trip_id,
+        payload.displayName
+      )
+    ) {
+      return c.json(
+        {
+          error: `這個帳本裡已經有「${payload.displayName}」了，請換一個不重複的稱呼`,
+          code: 'DUPLICATE_MEMBER_NAME',
+        },
+        409
+      );
+    }
+
     // Atomic quota/expiry/revocation enforcement (prevents race condition)
     const consumeInvite = isStandaloneDeviceLink
       ? await c.env.DB.prepare(
@@ -3607,36 +3806,8 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       );
     }
 
-    const payload = parsedPayload;
-    const redeemBodyExtra = body as {
-      platformLabel?: string;
-      platform?: 'apple' | 'android' | 'windows' | 'other';
-    };
-    const deviceLabel =
-      stripDeviceBrowserSuffix(body.deviceLabel) || 'iPhone';
-    const platformLabel = resolvePasskeyPlatformLabel(
-      redeemBodyExtra.platformLabel,
-      redeemBodyExtra.platform,
-      body.deviceLabel || 'iPhone Safari'
-    );
-
     if (invite.purpose === 'rebind_passkey') {
       const targetUserId = invite.target_user_id!;
-      const activeCountRow = await c.env.DB.prepare(
-        `SELECT COUNT(*) AS cnt FROM webauthn_credentials
-         WHERE user_id = ? AND revoked_at IS NULL`
-      )
-        .bind(targetUserId)
-        .first<{ cnt: number }>();
-      if ((activeCountRow?.cnt ?? 0) >= MAX_ACTIVE_DEVICES_PER_USER) {
-        return c.json(
-          {
-            error: `此帳號已達 ${MAX_ACTIVE_DEVICES_PER_USER} 個 Passkey 平台上限，請先撤銷舊平台後再新增`,
-            code: 'DEVICE_LIMIT_REACHED',
-          },
-          400
-        );
-      }
       await c.env.DB.prepare(
         `INSERT INTO webauthn_credentials (id, user_id, public_key, counter, transports_json, device_label, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
@@ -3682,22 +3853,6 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       });
     }
 
-    if (
-      await hasDuplicateTripMemberName(
-        c.env.DB,
-        invite.trip_id,
-        payload.displayName
-      )
-    ) {
-      return c.json(
-        {
-          error: `這個帳本裡已經有「${payload.displayName}」了，請換一個不重複的稱呼`,
-          code: 'DUPLICATE_MEMBER_NAME',
-        },
-        409
-      );
-    }
-
     const memberStatus =
       invite.requires_approval === 1 ? 'pending_approval' : 'active';
     const userId = payload.pendingUserId;
@@ -3731,6 +3886,13 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
     )
       .bind(invite.trip_id, userId, invite.role, memberStatus, nowIso)
       .run();
+
+    await dispatchMemberJoinPushNotification(c, {
+      tripId: invite.trip_id,
+      actorUserId: userId,
+      actorName: payload.displayName,
+      memberStatus,
+    });
 
     let approvalPollToken: string | undefined;
     if (memberStatus === 'active') {
@@ -3767,7 +3929,11 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
           crypto.randomUUID(),
           pollHash,
           userId,
-          JSON.stringify({ kind: 'approval_wait', deviceLabel }),
+          JSON.stringify({
+            kind: 'approval_wait',
+            deviceLabel,
+            credentialId: verification.credential.id,
+          }),
           pollExpiresAt,
           nowIso
         )
@@ -3786,6 +3952,17 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
   app.post('/api/invites/approval-status', async (c) => {
     const now = deps.now();
     const nowIso = now.toISOString();
+    const ipHash = await getClientIpHash(c);
+    const rl = await checkRateLimit(
+      c.env.DB,
+      `approval_poll:${ipHash}`,
+      60,
+      60,
+      now
+    );
+    if (!rl.allowed) {
+      return c.json({ error: '查詢過於頻繁，請稍候再試' }, 429);
+    }
     const body = await c.req
       .json<{ approvalPollToken?: string }>()
       .catch(() => ({ approvalPollToken: undefined }));
@@ -3845,10 +4022,17 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
     }
 
     let deviceLabel = 'iPhone';
+    let credentialId: string | null = null;
     try {
-      const p = JSON.parse(row.payload_json || '{}') as { deviceLabel?: string };
+      const p = JSON.parse(row.payload_json || '{}') as {
+        deviceLabel?: string;
+        credentialId?: string;
+      };
       if (p.deviceLabel) {
         deviceLabel = stripDeviceBrowserSuffix(p.deviceLabel) || 'iPhone';
+      }
+      if (typeof p.credentialId === 'string' && p.credentialId) {
+        credentialId = p.credentialId;
       }
     } catch {
       // ignore
@@ -3857,6 +4041,7 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
     const createdSession = await createSession(c.env.DB, c.env, reqUrl, {
       userId: userRow.id,
       deviceLabel,
+      credentialId,
       now,
       withStepUp: true,
     });
@@ -4008,6 +4193,14 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
         .bind(invite.trip_id, auth.user.id, invite.role, memberStatus, nowIso)
         .run();
     }
+
+    await dispatchMemberJoinPushNotification(c, {
+      tripId: invite.trip_id,
+      actorUserId: auth.user.id,
+      actorName: auth.user.displayName,
+      memberStatus,
+      tripName: invite.trip_name,
+    });
 
     return c.json({
       ok: true,
@@ -4197,6 +4390,12 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
   app.patch('/api/trips/:tripId/join-paused', async (c) => {
     const auth = requireAuth(c);
     if (!auth) return c.json({ error: '請先登入' }, 401);
+    if (!requireStepUp(c)) {
+      return c.json(
+        { error: '切換帳本加人設定前請先驗證 Passkey', code: 'STEP_UP_REQUIRED' },
+        403
+      );
+    }
 
     const tripId = c.req.param('tripId');
     const role = await getTripRole(c.env.DB, tripId, auth.user.id);
@@ -4936,7 +5135,16 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
     if (!role) return c.json({ error: '無權存取此行程' }, 403);
 
     const isAdmin = role === 'owner' || role === 'admin';
-    const [expStats, memStats, markStats] = await Promise.all([
+    const [
+      expStats,
+      memStats,
+      markStats,
+      joinChannelPaused,
+      deviceBindPaused,
+      maintenanceMode,
+      loginPaused,
+      tripJoinPaused,
+    ] = await Promise.all([
       c.env.DB.prepare(
         `SELECT COUNT(*) AS cnt, MAX(updated_at) AS latest_updated_at, MAX(created_at) AS latest_created_at
          FROM expenses
@@ -4964,6 +5172,11 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       )
         .bind(tripId)
         .first<{ cnt: number; latest_marked_at: string | null }>(),
+      isJoinChannelPaused(c.env.DB),
+      isDeviceBindPaused(c.env.DB),
+      isMaintenanceMode(c.env.DB),
+      isLoginPaused(c.env.DB),
+      isTripJoinPaused(c.env.DB, tripId),
     ]);
 
     return c.json({
@@ -4974,6 +5187,11 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       pendingMemberCount: isAdmin ? (memStats?.pending_cnt ?? 0) : 0,
       markCount: markStats?.cnt ?? 0,
       latestMarkAt: markStats?.latest_marked_at ?? '',
+      joinChannelPaused,
+      deviceBindPaused,
+      maintenanceMode,
+      loginPaused,
+      tripJoinPaused,
     });
   });
 
@@ -5074,10 +5292,13 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
     }
 
     const target = await c.env.DB.prepare(
-      `SELECT role FROM trip_members WHERE trip_id = ? AND user_id = ?`
+      `SELECT tm.role, u.is_owner
+       FROM trip_members tm
+       JOIN users u ON u.id = tm.user_id
+       WHERE tm.trip_id = ? AND tm.user_id = ?`
     )
       .bind(tripId, targetUserId)
-      .first<{ role: string }>();
+      .first<{ role: string; is_owner: number }>();
     if (!target) {
       return c.json({ error: '找不到該成員' }, 404);
     }
@@ -5092,22 +5313,32 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       .bind(tripId, targetUserId)
       .run();
 
-    // Immediately invalidate all active sessions of the revoked user
-    await c.env.DB.prepare(
-      `UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`
-    )
-      .bind(nowIso, targetUserId)
-      .run();
-
     const body = await c.req
       .json<{ revokePasskeys?: boolean }>()
       .catch(() => ({ revokePasskeys: false }));
-    if (body.revokePasskeys) {
+
+    // Global session & Passkey lock is strictly permitted ONLY for the Global System Owner
+    // acting on a non-global-owner account ([C-01]); regular trip admins only remove trip access.
+    if (auth.user.isOwner && target.is_owner !== 1) {
       await c.env.DB.prepare(
-        `UPDATE webauthn_credentials SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`
+        `UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`
       )
         .bind(nowIso, targetUserId)
         .run();
+      await c.env.DB.prepare(
+        `DELETE FROM push_subscriptions WHERE user_id = ?`
+      )
+        .bind(targetUserId)
+        .run()
+        .catch(() => null);
+
+      if (body.revokePasskeys) {
+        await c.env.DB.prepare(
+          `UPDATE webauthn_credentials SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`
+        )
+          .bind(nowIso, targetUserId)
+          .run();
+      }
     }
 
     return c.json({ ok: true });

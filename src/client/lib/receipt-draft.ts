@@ -107,14 +107,18 @@ export async function uploadReceiptsToR2(
 ): Promise<string[]> {
   const results = await Promise.all(
     photos.map(async (p) => {
-      const upRes = await fetch(`/api/trips/${tripId}/receipts`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dataUrl: p.dataUrl }),
-      });
-      if (!upRes.ok) return null;
-      const upData = (await upRes.json()) as { r2Key?: string };
-      return upData.r2Key ?? null;
+      try {
+        const upRes = await fetch(`/api/trips/${tripId}/receipts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dataUrl: p.dataUrl }),
+        });
+        if (!upRes.ok) return null;
+        const upData = (await upRes.json()) as { r2Key?: string };
+        return upData.r2Key ?? null;
+      } catch {
+        return null;
+      }
     })
   );
   return results.filter((k): k is string => Boolean(k));

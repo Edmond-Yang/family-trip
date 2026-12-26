@@ -112,6 +112,19 @@ export function BatchDraftsModal({
   } | null>(null);
 
   const hasUnsaved = drafts.length > 0;
+  const draftIdemMapRef = useRef<WeakMap<ExpenseDraftPrefill, string>>(
+    new WeakMap()
+  );
+  function getDraftIdempotencyKey(draft: ExpenseDraftPrefill): string {
+    const existing = draftIdemMapRef.current.get(draft);
+    if (existing) return existing;
+    const next =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `batch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    draftIdemMapRef.current.set(draft, next);
+    return next;
+  }
   const hasUnsavedRef = useRef(hasUnsaved);
   hasUnsavedRef.current = hasUnsaved;
   const savingAllRef = useRef(savingAll);
@@ -388,6 +401,7 @@ export function BatchDraftsModal({
             participantIds,
             items,
             receiptR2Keys: draft.receiptR2Keys ?? [],
+            idempotencyKey: getDraftIdempotencyKey(draft),
           }),
         });
         if (!res.ok) {
@@ -807,7 +821,9 @@ export function BatchDraftsModal({
                       <button
                         type="button"
                         disabled={savingAll}
-                        onClick={() => onEditOne(d, idx)}
+                        onClick={() =>
+                          onEditOne({ ...d, fxRate }, idx)
+                        }
                         className="relative inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-semibold transition hover:opacity-80 active:scale-95 motion-reduce:transition-none disabled:opacity-45 cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1.5"
                         style={{ color: 'var(--brand-text, var(--brand))' }}
                       >

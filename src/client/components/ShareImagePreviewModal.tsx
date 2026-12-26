@@ -66,12 +66,59 @@ function ShareImagePreviewSheet({
   });
   const [activeIndex, setActiveIndex] = useState(0);
   const carouselRef = useRef<HTMLDivElement | null>(null);
+  const headerRef = useRef<HTMLDivElement | null>(null);
+  const thumbStripRef = useRef<HTMLDivElement | null>(null);
+  const captionRef = useRef<HTMLParagraphElement | null>(null);
+  const footerRef = useRef<HTMLDivElement | null>(null);
   const thumbRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const programmaticTargetRef = useRef<number | null>(null);
   const programmaticTimerRef = useRef<number | null>(null);
 
   const totalPages = pages.length;
   const isMulti = totalPages > 1;
+  const [maxImageHeightPx, setMaxImageHeightPx] = useState<number | null>(null);
+
+  const recomputeMaxImageHeight = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const vv = window.visualViewport;
+    const viewportH = vv ? vv.height : window.innerHeight;
+    const desktopLayout = window.matchMedia?.('(min-width: 640px)').matches;
+    const sheetBudgetH = Math.floor(viewportH * (desktopLayout ? 0.88 : 0.91));
+    const headerH = headerRef.current?.offsetHeight ?? 64;
+    const footerH = footerRef.current?.offsetHeight ?? 72;
+    const extraH = isMulti
+      ? (thumbStripRef.current?.offsetHeight ?? 100)
+      : (captionRef.current?.offsetHeight ?? 24);
+    const stagePaddingH = isMulti ? 16 : 20;
+    const available = Math.max(
+      160,
+      sheetBudgetH - headerH - footerH - extraH - stagePaddingH
+    );
+    setMaxImageHeightPx((prev) =>
+      prev !== null && Math.abs(prev - available) <= 1 ? prev : available
+    );
+  }, [isMulti]);
+
+  useEffect(() => {
+    recomputeMaxImageHeight();
+    if (typeof window === 'undefined') return;
+    const onResize = () => recomputeMaxImageHeight();
+    window.addEventListener('resize', onResize);
+    window.visualViewport?.addEventListener('resize', onResize);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => recomputeMaxImageHeight());
+      if (headerRef.current) ro.observe(headerRef.current);
+      if (thumbStripRef.current) ro.observe(thumbStripRef.current);
+      if (captionRef.current) ro.observe(captionRef.current);
+      if (footerRef.current) ro.observe(footerRef.current);
+    }
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.visualViewport?.removeEventListener('resize', onResize);
+      ro?.disconnect();
+    };
+  }, [recomputeMaxImageHeight]);
 
   const { sheetRef, backdropRef, dismiss, handleTouchProps } =
     useSheetSwipeDismiss({ onClose });
@@ -215,7 +262,7 @@ function ShareImagePreviewSheet({
       {/* Outer non-motion swipe-dismiss wrapper owned by useSheetSwipeDismiss */}
       <div
         ref={sheetRef}
-        className="relative z-10 flex w-full justify-center will-change-transform sm:max-w-md"
+        className="relative z-10 flex w-full justify-center will-change-transform sm:max-w-lg min-[1920px]:max-w-xl min-[2400px]:max-w-2xl"
       >
         <motion.div
           role="dialog"
@@ -241,11 +288,7 @@ function ShareImagePreviewSheet({
             ease: APPLE_EASE,
           }}
           onClick={(e) => e.stopPropagation()}
-          className={`apple-sheet-elevated apple-bottom-sheet flex w-full flex-col overflow-hidden rounded-t-[28px] border-t sm:rounded-[28px] sm:border ${
-            isMulti
-              ? 'h-[88dvh] max-h-[92dvh] sm:h-[84dvh] sm:max-h-[88dvh]'
-              : 'max-h-[92dvh] sm:max-h-[88dvh]'
-          }`}
+          className="apple-sheet-elevated apple-bottom-sheet flex max-h-[91dvh] w-full flex-col overflow-hidden rounded-t-[28px] border-t sm:max-h-[88dvh] sm:rounded-[28px] sm:border"
           style={{
             background: 'var(--sheet-surface, var(--card))',
             color: 'var(--ink)',
@@ -253,7 +296,11 @@ function ShareImagePreviewSheet({
           }}
         >
           {/* Swipe-down header */}
-          <div className="shrink-0 px-5 pt-2.5 pb-2.5 sm:pt-4" {...handleTouchProps}>
+          <div
+            ref={headerRef}
+            className="shrink-0 px-5 pt-2.5 pb-2 sm:pt-3.5"
+            {...handleTouchProps}
+          >
             <div className="apple-sheet-grabber mb-2.5 sm:hidden" aria-hidden="true" />
             <div className="flex items-start justify-between gap-2.5">
               <div className="min-w-0 flex-1 pt-0.5">
@@ -301,11 +348,11 @@ function ShareImagePreviewSheet({
             </div>
           </div>
 
-          {/* Main preview stage */}
+          {/* Main preview stage — strictly fits entire card in view with ZERO vertical scroll */}
           {!isMulti ? (
-            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-2">
+            <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden px-5 py-1.5">
               <div
-                className="overflow-hidden rounded-2xl border"
+                className="flex max-w-full items-center justify-center overflow-hidden rounded-2xl border shadow-xs"
                 style={{
                   background: 'var(--subtle)',
                   borderColor: 'var(--border)',
@@ -314,11 +361,18 @@ function ShareImagePreviewSheet({
                 <img
                   src={pages[0]!.dataUrl}
                   alt={title}
-                  className="mx-auto block w-full object-contain"
+                  className="block h-auto w-auto max-w-full object-contain"
+                  style={{
+                    maxHeight:
+                      maxImageHeightPx !== null
+                        ? `${maxImageHeightPx}px`
+                        : 'calc(90dvh - env(safe-area-inset-bottom) - 11.5rem)',
+                  }}
                 />
               </div>
               <p
-                className="mt-2.5 text-center text-xs leading-relaxed"
+                ref={captionRef}
+                className="mt-2 shrink-0 text-center text-xs leading-snug"
                 style={{ color: 'var(--muted)' }}
               >
                 可長按圖片儲存到相簿，或點下方按鈕分享
@@ -327,23 +381,23 @@ function ShareImagePreviewSheet({
           ) : (
             <div
               data-no-swipe="true"
-              className="relative flex min-h-0 flex-1 flex-col"
+              className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
             >
-              {/* Horizontal scroll-snap carousel for strictly horizontal page slides */}
-              <div className="relative flex min-h-0 flex-1 overflow-hidden">
+              {/* Horizontal scroll-snap carousel for strictly horizontal page slides (zero vertical scroll) */}
+              <div className="relative flex min-h-0 flex-1 items-center overflow-hidden">
                 <div
                   ref={carouselRef}
                   onScroll={handleCarouselScroll}
                   aria-label={`共 ${totalPages} 張預覽圖卡，可左右滑動切換`}
-                  className="flex min-h-0 flex-1 w-full overflow-x-auto snap-x snap-mandatory [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  className="flex w-full items-center overflow-x-auto overflow-y-hidden snap-x snap-mandatory [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                 >
                   {pages.map((page, idx) => (
                     <div
                       key={`${page.filename}-${idx}`}
-                      className="h-full w-full shrink-0 snap-center snap-always overflow-y-auto overscroll-contain px-5 py-1.5"
+                      className="flex w-full shrink-0 snap-center snap-always items-center justify-center overflow-hidden px-5 py-1.5"
                     >
                       <div
-                        className="overflow-hidden rounded-2xl border"
+                        className="flex max-w-full items-center justify-center overflow-hidden rounded-2xl border shadow-xs"
                         style={{
                           background: 'var(--subtle)',
                           borderColor: 'var(--border)',
@@ -352,7 +406,13 @@ function ShareImagePreviewSheet({
                         <img
                           src={page.dataUrl}
                           alt={`${title} 第 ${idx + 1} 張`}
-                          className="mx-auto block w-full object-contain"
+                          className="block h-auto w-auto max-w-full object-contain"
+                          style={{
+                            maxHeight:
+                              maxImageHeightPx !== null
+                                ? `${maxImageHeightPx}px`
+                                : 'calc(90dvh - env(safe-area-inset-bottom) - 17rem)',
+                          }}
                         />
                       </div>
                     </div>
@@ -386,14 +446,15 @@ function ShareImagePreviewSheet({
 
               {/* Horizontal Thumbnail Strip showing ALL generated pages */}
               <div
-                className="shrink-0 border-t px-4 pt-2.5 pb-2"
+                ref={thumbStripRef}
+                className="shrink-0 border-t px-4 pt-2 pb-1.5"
                 style={{ borderColor: 'var(--border)' }}
               >
                 <div className="flex items-center justify-center">
                   <div
                     role="tablist"
                     aria-label="預覽所有圖卡頁面"
-                    className="flex max-w-full items-center gap-2.5 overflow-x-auto px-1 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                    className="flex max-w-full items-center gap-2 overflow-x-auto px-1 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                   >
                     {pages.map((page, idx) => {
                       const isActive = idx === activeIndex;
@@ -413,7 +474,7 @@ function ShareImagePreviewSheet({
                           }`}
                         >
                           <div
-                            className="h-16 w-12 overflow-hidden rounded-lg border transition-all"
+                            className="h-13 w-10 overflow-hidden rounded-lg border transition-all"
                             style={{
                               background: 'var(--subtle)',
                               borderColor: isActive
@@ -458,7 +519,8 @@ function ShareImagePreviewSheet({
 
           {/* Bottom CTA footer with standardized safe-area padding */}
           <div
-            className="shrink-0 border-t px-5 pt-3 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] sm:pb-5"
+            ref={footerRef}
+            className="shrink-0 border-t px-5 pt-2.5 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] sm:pb-4"
             style={{ borderColor: 'var(--border)' }}
           >
             <div

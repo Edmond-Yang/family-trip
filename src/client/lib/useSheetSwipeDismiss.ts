@@ -223,7 +223,12 @@ export function useSheetSwipeDismiss({
       : Boolean(onBeforeDismissRef.current);
 
   const computeDetentBounds = useCallback(() => {
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
+    const vh =
+      typeof window !== 'undefined'
+        ? (window.visualViewport?.height && window.visualViewport.height > 320
+            ? Math.max(window.innerHeight, window.visualViewport.height)
+            : window.innerHeight)
+        : 844;
     const largePx = Math.max(320, Math.round(vh * largeRatio));
     const hasPreferred =
       typeof preferredHeightPx === 'number' &&
@@ -548,6 +553,7 @@ export function useSheetSwipeDismiss({
         ? window.matchMedia('(min-width: 640px)')
         : null;
     window.addEventListener('resize', onResize);
+    window.visualViewport?.addEventListener('resize', onResize);
     if (mql) {
       if (typeof mql.addEventListener === 'function') {
         mql.addEventListener('change', onResize);
@@ -560,6 +566,7 @@ export function useSheetSwipeDismiss({
         window.cancelAnimationFrame(readyRaf);
       }
       window.removeEventListener('resize', onResize);
+      window.visualViewport?.removeEventListener('resize', onResize);
       if (mql) {
         if (typeof mql.removeEventListener === 'function') {
           mql.removeEventListener('change', onResize);
@@ -618,7 +625,9 @@ export function useSheetSwipeDismiss({
 
       const sheetHeight = sheet ? sheet.getBoundingClientRect().height : 0;
       const viewportHeight =
-        typeof window !== 'undefined' ? window.innerHeight : 844;
+        typeof window !== 'undefined'
+          ? Math.max(window.innerHeight, window.visualViewport?.height ?? 0)
+          : 844;
       const exitY = Math.max(sheetHeight + 32, viewportHeight, 760);
 
       const remaining = Math.max(80, exitY - startY);

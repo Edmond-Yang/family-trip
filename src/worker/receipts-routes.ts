@@ -1,9 +1,27 @@
 import type { Hono } from 'hono';
 import { decryptBinary, encryptBinary } from './crypto';
+import { checkRateLimit } from './security';
 import { isStepUpActive } from './session';
 import type { AppDeps, AppVariables, Env } from './types';
 
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024; // 3 MB after client compression
+const SAFE_RECEIPT_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+]);
+
+function parseStoredR2Keys(rawJson: string | null | undefined): string[] {
+  if (!rawJson) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    return Array.isArray(parsed)
+      ? parsed.filter((k): k is string => typeof k === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
 
 function detectImageTypeFromMagicBytes(
   bytes: Uint8Array
@@ -80,6 +98,18 @@ export function registerReceiptRoutes(
       return c.json({ error: '尚未啟用 Cloudflare R2 儲存桶' }, 503);
     }
 
+    const now = deps.now();
+    const uploadLimit = await checkRateLimit(
+      c.env.DB,
+      `receipt_up:${user.id}`,
+      30,
+      60,
+      now
+    );
+    if (!uploadLimit.allowed) {
+      return c.json({ error: '上傳收據過於頻繁，請稍候再試' }, 429);
+    }
+
     const body = await c.req
       .json<{ dataUrl?: string }>()
       .catch(() => ({ dataUrl: undefined }));
@@ -152,42 +182,89 @@ export function registerReceiptRoutes(
       return c.json({ error: '尚未啟用 Cloudflare R2 儲存桶' }, 503);
     }
 
-    // Check if this receipt is attached to another user's private expense
-    const privateOwner = await c.env.DB.prepare(
-      `SELECT created_by FROM expenses
-       WHERE trip_id = ? AND visibility = 'private' AND deleted_at IS NULL
-         AND receipt_r2_keys_json LIKE ?`
-    )
-      .bind(tripId, `%${receiptId}%`)
-      .first<{ created_by: string }>();
-
-    if (privateOwner && privateOwner.created_by !== user.id) {
-      return c.json({ error: '無權查看其他成員的私帳收據' }, 403);
+    const now = deps.now();
+    const uploadLimit = await checkRateLimit(
+      c.env.DB,
+      `receipt_up:${user.id}`,
+      30,
+      60,
+      now
+    );
+    if (!uploadLimit.allowed) {
+      return c.json({ error: '上傳收據過於頻繁，請稍候再試' }, 429);
     }
 
     const r2Key = `trips/${tripId}/${receiptId}`;
+
+    // Check ALL expense references (including soft-deleted rows) so private/unattached receipts remain isolated
+    const refRows = await c.env.DB.prepare(
+      `SELECT created_by, visibility, deleted_at, receipt_r2_keys_json
+       FROM expenses
+       WHERE trip_id = ? AND receipt_r2_keys_json LIKE ?`
+    )
+      .bind(tripId, `%${receiptId}%`)
+      .all<{
+        created_by: string;
+        visibility: string;
+        deleted_at: string | null;
+        receipt_r2_keys_json: string;
+      }>();
+
+    const matchedExpenses = (refRows.results ?? []).filter((r) => {
+      const keys = parseStoredR2Keys(r.receipt_r2_keys_json);
+      return keys.includes(r2Key) || keys.includes(receiptId);
+    });
+
+    if (
+      matchedExpenses.some(
+        (r) => r.visibility === 'private' && r.created_by !== user.id
+      )
+    ) {
+      return c.json({ error: '無權查看其他成員的私帳收據' }, 403);
+    }
+
+    const hasActiveSharedExpense = matchedExpenses.some(
+      (r) => r.visibility !== 'private' && r.deleted_at === null
+    );
+
     const obj = await c.env.RECEIPTS_BUCKET.get(r2Key);
     if (!obj) {
       return c.json({ error: '找不到此張收據原圖' }, 404);
     }
 
-    const storedBytes = new Uint8Array(await obj.arrayBuffer());
-    const plainBytes = await decryptBinary(
-      storedBytes,
-      `r2:${r2Key}`,
-      c.env,
-      c.req.url
-    );
+    // If not attached to any active shared trip expense, only the original uploader may view it
+    const uploadedBy = obj.customMetadata?.uploadedBy;
+    if (!hasActiveSharedExpense && uploadedBy && uploadedBy !== user.id) {
+      return c.json({ error: '無權查看尚未公開或已移除的收據原圖' }, 403);
+    }
+
+    let plainBytes: Uint8Array;
+    try {
+      const storedBytes = new Uint8Array(await obj.arrayBuffer());
+      plainBytes = await decryptBinary(
+        storedBytes,
+        `r2:${r2Key}`,
+        c.env,
+        c.req.url
+      );
+    } catch {
+      return c.json({ error: '收據圖檔已損毀或無法解密' }, 422);
+    }
     const responseBody = new Uint8Array(new ArrayBuffer(plainBytes.byteLength));
     responseBody.set(plainBytes);
+
+    const candidateMime =
+      obj.customMetadata?.origContentType ||
+      obj.httpMetadata?.contentType ||
+      'image/jpeg';
+    const safeMime = SAFE_RECEIPT_MIME_TYPES.has(candidateMime)
+      ? candidateMime
+      : detectImageTypeFromMagicBytes(plainBytes)?.mimeType || 'image/jpeg';
 
     return new Response(responseBody, {
       status: 200,
       headers: {
-        'Content-Type':
-          obj.customMetadata?.origContentType ||
-          obj.httpMetadata?.contentType ||
-          'image/jpeg',
+        'Content-Type': safeMime,
         'Cache-Control': 'private, max-age=3600',
         'X-Content-Type-Options': 'nosniff',
       },
@@ -214,13 +291,20 @@ export function registerReceiptRoutes(
 
     let deletedCount = 0;
     if (c.env.RECEIPTS_BUCKET) {
-      const listed = await c.env.RECEIPTS_BUCKET.list({
-        prefix: `trips/${tripId}/`,
-      });
-      if (listed.objects.length > 0) {
-        const keys = listed.objects.map((o) => o.key);
-        await c.env.RECEIPTS_BUCKET.delete(keys);
-        deletedCount = keys.length;
+      let cursor: string | undefined;
+      for (let page = 0; page < 50; page += 1) {
+        const listed = await c.env.RECEIPTS_BUCKET.list({
+          prefix: `trips/${tripId}/`,
+          ...(cursor ? { cursor } : {}),
+        });
+        if (listed.objects.length > 0) {
+          const keys = listed.objects.map((o) => o.key);
+          await c.env.RECEIPTS_BUCKET.delete(keys);
+          deletedCount += keys.length;
+        }
+        if (!listed.truncated) break;
+        cursor = listed.cursor;
+        if (!cursor) break;
       }
     }
 
