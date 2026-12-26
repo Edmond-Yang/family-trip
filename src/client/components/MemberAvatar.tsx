@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   Camera,
   Cat,
@@ -158,7 +159,7 @@ interface Props {
   className?: string;
 }
 
-export function MemberAvatar({
+export const MemberAvatar = memo(function MemberAvatar({
   name,
   avatar,
   userId,
@@ -174,7 +175,8 @@ export function MemberAvatar({
       <img
         src={avatar}
         alt={name}
-        className={`${s.box} shrink-0 rounded-full object-cover ${ringCls} ${className}`}
+        draggable={false}
+        className={`${s.box} shrink-0 rounded-full object-cover select-none ${ringCls} ${className}`}
       />
     );
   }
@@ -200,4 +202,4 @@ export function MemberAvatar({
       )}
     </span>
   );
-}
+});

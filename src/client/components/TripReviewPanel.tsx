@@ -33,8 +33,8 @@ import {
   type AccentThemeId,
 } from '../lib/accent-theme';
 import { APPLE_EASE, RAIL_SPRING, prefersReducedMotion } from '../lib/motion';
-import { renderMyExpensesCardImages } from '../lib/my-expenses-share';
 import { renderReplaySlideImage } from '../lib/replay-share';
+import { useDesktopLayout } from '../lib/useDesktopLayout';
 import {
   downloadImagePages,
   shareImagePages,
@@ -227,14 +227,7 @@ export function TripReviewPanel({
     return () => observer.disconnect();
   }, []);
 
-  const [scope, setScope] = useState<'replay' | 'trip' | 'mine'>(() => {
-    const hasGroup = expenses.some((e) => e.visibility !== 'private');
-    const hasPersonal = expenses.some(
-      (e) => e.status === 'personal' && e.createdBy === currentUserId
-    );
-    if (!hasGroup && hasPersonal) return 'mine';
-    return 'replay';
-  });
+  const [scope, setScope] = useState<'replay' | 'trip'>('replay');
   const [replaySlide, setReplaySlide] = useState(0);
   const [replayDir, setReplayDir] = useState(1);
   const [replayAutoPlay, setReplayAutoPlay] = useState<boolean>(
@@ -273,16 +266,12 @@ export function TripReviewPanel({
   const replayElapsedRef = useRef(0);
   const [sharingSlide, setSharingSlide] = useState(false);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
-  const [sharingMyExpenses, setSharingMyExpenses] = useState(false);
   const [sharingPreview, setSharingPreview] = useState(false);
   const [imagePreview, setImagePreview] = useState<{
     pages: ShareImagePage[];
     title: string;
     subtitle?: string;
   } | null>(null);
-  const [expandedMyExpenseIds, setExpandedMyExpenseIds] = useState<Set<string>>(
-    () => new Set()
-  );
   const [expandedDayDates, setExpandedDayDates] = useState<Set<string>>(
     () => new Set()
   );
@@ -290,6 +279,7 @@ export function TripReviewPanel({
   const [accentTheme, setAccentTheme] = useState<AccentThemeId>(() =>
     getActiveAccentTheme()
   );
+  const isDesktopLayout = useDesktopLayout();
 
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
@@ -357,163 +347,6 @@ export function TripReviewPanel({
     () => members.filter((m) => m.status === 'active'),
     [members]
   );
-
-  const myAllExpenses = useMemo(() => {
-    const list: Array<{
-      exp: ExpenseRecord;
-      myOwedBase: number;
-      myOwedForeign: number;
-      isPersonal: boolean;
-      myItems: Array<{
-        id: string;
-        label: string;
-        myForeignMinor: number;
-        shareCount: number;
-      }>;
-    }> = [];
-
-    for (const exp of expenses) {
-      const isPersonal =
-        exp.status === 'personal' && exp.createdBy === currentUserId;
-      let myOwedBase = 0;
-      let myOwedForeign = 0;
-      let participantCount = 1;
-
-      if (isPersonal) {
-        myOwedBase =
-          exp.breakdown?.finalBaseTotalMinor ??
-          Math.round(exp.subtotalMinor * exp.fxRate);
-        myOwedForeign = exp.breakdown?.netForeignMinor ?? exp.subtotalMinor;
-      } else if (exp.status === 'settled_split' && exp.breakdown) {
-        const mySplit = exp.breakdown.splits.find(
-          (s) => s.userId === currentUserId
-        );
-        if (!mySplit || mySplit.owedBaseMinor <= 0) continue;
-        myOwedBase = mySplit.owedBaseMinor;
-        myOwedForeign = mySplit.owedForeignMinor;
-        participantCount = Math.max(1, exp.breakdown.splits.length);
-      } else {
-        continue;
-      }
-
-      if (myOwedBase <= 0) continue;
-
-      const myItems: Array<{
-        id: string;
-        label: string;
-        myForeignMinor: number;
-        shareCount: number;
-      }> = [];
-
-      if (exp.items && exp.items.length > 0) {
-        if (isPersonal) {
-          for (const it of exp.items) {
-            myItems.push({
-              id: it.id,
-              label: it.translatedLabel || it.label,
-              myForeignMinor: it.amountMinor,
-              shareCount: 1,
-            });
-          }
-        } else if (exp.splitMode === 'itemized') {
-          for (const it of exp.items) {
-            if (!it.participantIds.includes(currentUserId)) continue;
-            const sc = Math.max(1, it.participantIds.length);
-            myItems.push({
-              id: it.id,
-              label: it.translatedLabel || it.label,
-              myForeignMinor: Math.round(it.amountMinor / sc),
-              shareCount: sc,
-            });
-          }
-        } else if (exp.splitMode === 'equal') {
-          for (const it of exp.items) {
-            myItems.push({
-              id: it.id,
-              label: it.translatedLabel || it.label,
-              myForeignMinor: Math.round(it.amountMinor / participantCount),
-              shareCount: participantCount,
-            });
-          }
-        }
-      }
-
-      list.push({
-        exp,
-        myOwedBase,
-        myOwedForeign,
-        isPersonal,
-        myItems,
-      });
-    }
-
-    list.sort((a, b) =>
-      (b.exp.spentAt || '').localeCompare(a.exp.spentAt || '')
-    );
-    return list;
-  }, [expenses, currentUserId]);
-
-  const myAllTotalBase = useMemo(
-    () => myAllExpenses.reduce((sum, r) => sum + r.myOwedBase, 0),
-    [myAllExpenses]
-  );
-
-  const myExpenseGroups = useMemo(() => {
-    const now = new Date();
-    const pad2 = (n: number) => String(n).padStart(2, '0');
-    const todayKey = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
-    const yest = new Date(now.getTime() - 86400000);
-    const yestKey = `${yest.getFullYear()}-${pad2(yest.getMonth() + 1)}-${pad2(yest.getDate())}`;
-    const weekdays = ['日', '一', '二', '三', '四', '五', '六'];
-    const formatDateGroupLabel = (dateKey: string) => {
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return dateKey;
-      const [y, m, d] = dateKey.split('-').map(Number);
-      const dt = new Date(y!, (m ?? 1) - 1, d ?? 1);
-      const base = `${pad2(m!)}/${pad2(d!)} 週${weekdays[dt.getDay()]}`;
-      if (dateKey === todayKey) return `今天 · ${base}`;
-      if (dateKey === yestKey) return `昨天 · ${base}`;
-      return base;
-    };
-
-    const preTripRows: typeof myAllExpenses = [];
-    const dateMap = new Map<
-      string,
-      {
-        key: string;
-        label: string;
-        totalBase: number;
-        rows: typeof myAllExpenses;
-      }
-    >();
-    for (const row of myAllExpenses) {
-      if (isExpensePreTrip(row.exp, tripStartDate)) {
-        preTripRows.push(row);
-        continue;
-      }
-      const dateKey = (row.exp.spentAt || '').slice(0, 10) || '未標日期';
-      const entry = dateMap.get(dateKey) ?? {
-        key: dateKey,
-        label: formatDateGroupLabel(dateKey),
-        totalBase: 0,
-        rows: [],
-      };
-      entry.totalBase += row.myOwedBase;
-      entry.rows.push(row);
-      dateMap.set(dateKey, entry);
-    }
-    const result = Array.from(dateMap.values()).sort((a, b) =>
-      b.key.localeCompare(a.key)
-    );
-    if (preTripRows.length > 0) {
-      result.push({
-        key: 'pre-trip',
-        label: '行前準備',
-        totalBase: preTripRows.reduce((sum, r) => sum + r.myOwedBase, 0),
-        rows: preTripRows,
-      });
-    }
-    return result;
-  }, [myAllExpenses, tripStartDate]);
 
   const {
     groupExpenses,
@@ -1024,50 +857,6 @@ export function TripReviewPanel({
     }
   }
 
-  async function handleShareMyExpenses() {
-    if (sharingMyExpenses) return;
-    setSharingMyExpenses(true);
-    try {
-      const myName = memberNameMap.get(currentUserId) || '我';
-      const pages = await renderMyExpensesCardImages({
-        tripName: tripName?.trim() || '旅遊花費',
-        userName: myName,
-        totalBaseMinor: myAllTotalBase,
-        dark: isDark,
-        filenameBase: `${tripName?.trim() || 'kairos'}-我的消費.jpg`,
-        rows: myAllExpenses.map((row) => ({
-          title: row.exp.title,
-          dateLabel: isExpensePreTrip(row.exp, tripStartDate)
-            ? '行前'
-            : (row.exp.spentAt || '').slice(5, 10),
-          category: row.exp.category,
-          currency: row.exp.currency,
-          myBaseMinor: row.myOwedBase,
-          isPersonal: row.isPersonal,
-          items: row.myItems.map((it) => ({
-            label: it.label,
-            myForeignMinor: it.myForeignMinor,
-            shareCount: it.shareCount,
-          })),
-        })),
-      });
-      setImagePreview({
-        pages,
-        title: '我的消費明細',
-        subtitle:
-          pages.length > 1
-            ? `共 ${myAllExpenses.length} 筆 · 分為 ${pages.length} 張高畫質圖卡`
-            : undefined,
-      });
-    } catch (err) {
-      onNotify?.(
-        err instanceof Error ? err.message : '產生消費明細圖卡失敗，請稍後再試'
-      );
-    } finally {
-      setSharingMyExpenses(false);
-    }
-  }
-
   function renderGroupEmptyState(title: string, subtitle: string) {
     return (
       <div
@@ -1180,14 +969,13 @@ export function TripReviewPanel({
       <div
         role="tablist"
         aria-label="花費回顧視角"
-        className="grid grid-cols-3 border-b text-xs font-semibold md:flex md:items-center md:gap-7"
+        className="grid grid-cols-2 border-b text-xs font-semibold md:flex md:items-center md:gap-7"
         style={{ borderColor: 'var(--border)' }}
       >
         {(
           [
             { id: 'replay', label: 'Replay' },
             { id: 'trip', label: '整趟總覽' },
-            { id: 'mine', label: '我的消費' },
           ] as const
         ).map((tab) => {
           const active = scope === tab.id;
@@ -1233,7 +1021,7 @@ export function TripReviewPanel({
               renderGroupEmptyState(
                 '尚無團體消費可製作 Replay',
                 privateExpenses.length > 0
-                  ? '你已有個人私帳紀錄，可切至「我的消費」查看；開始記錄團體消費後會自動生成旅程 Replay。'
+                  ? '你已有個人私帳紀錄，可至首頁「帳目 → 我的消費」查看；開始記錄團體消費後會自動生成旅程 Replay。'
                   : '開始記帳後，這裡會自動生成旅程 Replay 與每日花費統計。'
               )
             ) : (
@@ -1313,7 +1101,7 @@ export function TripReviewPanel({
                   aria-label="旅程 Replay 回顧，可左右滑動或點按左右側切換卡片"
                   onClick={handleReplayStageClick}
                   onKeyDown={handleReplayStageKeyDown}
-                  className={`replay-stage ${isDark ? '' : 'replay-stage-light'} min-h-[clamp(355px,calc(100dvh-21.5rem-env(safe-area-inset-top)),475px)] sm:min-h-[480px] p-4 sm:p-6 text-white flex flex-col justify-between cursor-pointer select-none`}
+                  className={`replay-stage ${isDark ? '' : 'replay-stage-light'} min-h-[clamp(355px,calc(100dvh-21.5rem-env(safe-area-inset-top)),475px)] sm:min-h-[480px] lg:min-h-[clamp(348px,calc(100dvh-18.25rem),472px)] p-4 sm:p-6 [@media(max-height:780px)]:sm:p-5 text-white flex flex-col justify-between cursor-pointer select-none`}
                 >
                   {/* Crossfading rounded background & aurora layers (zero 1-frame snap) */}
                   <div
@@ -1374,12 +1162,12 @@ export function TripReviewPanel({
                       exit="exit"
                       transition={slideMotionTransition}
                       aria-hidden="true"
-                      className="replay-watermark pointer-events-none absolute inset-0 z-[1] flex flex-col justify-between overflow-hidden px-4 sm:px-5 pt-14 sm:pt-[4.5rem] pb-2.5 sm:pb-4"
+                      className="replay-watermark pointer-events-none absolute inset-0 z-[1] flex flex-col justify-between overflow-hidden px-4 sm:px-5 pt-14 sm:pt-[4.5rem] [@media(max-height:760px)]:sm:pt-12 pb-2.5 sm:pb-4 [@media(max-height:760px)]:sm:pb-3"
                     >
-                      <span className="-ml-1.5 sm:-ml-2 text-[3.25rem] sm:text-[5rem] font-black uppercase leading-[0.86] tracking-[-0.05em] whitespace-nowrap opacity-55">
+                      <span className="-ml-1.5 sm:-ml-2 text-[3.25rem] sm:text-[5rem] [@media(max-height:760px)]:sm:text-[3.75rem] font-black uppercase leading-[0.86] tracking-[-0.05em] whitespace-nowrap opacity-55">
                         {replayBgWords[0]}
                       </span>
-                      <span className="self-end -mr-1.5 sm:-mr-2 text-[3.5rem] sm:text-[5rem] font-black uppercase leading-[0.86] tracking-[-0.04em] whitespace-nowrap opacity-95">
+                      <span className="self-end -mr-1.5 sm:-mr-2 text-[3.5rem] sm:text-[5rem] [@media(max-height:760px)]:sm:text-[3.75rem] font-black uppercase leading-[0.86] tracking-[-0.04em] whitespace-nowrap opacity-95">
                         {replayBgWords[1]}
                       </span>
                     </motion.div>
@@ -1448,7 +1236,7 @@ export function TripReviewPanel({
                         <motion.div
                           key="replay-0"
                           {...replaySlideMotionProps}
-                          className="flex flex-1 w-full flex-col justify-center gap-5 sm:gap-6 pt-2 pb-13 sm:pb-18"
+                          className="flex flex-1 w-full flex-col justify-center gap-5 sm:gap-6 [@media(max-height:760px)]:sm:gap-4 pt-2 pb-13 sm:pb-18 [@media(max-height:760px)]:sm:pb-12"
                         >
                           <div className="space-y-2">
                             <p
@@ -1513,7 +1301,7 @@ export function TripReviewPanel({
                         <motion.div
                           key="replay-1"
                           {...replaySlideMotionProps}
-                          className="flex flex-1 w-full flex-col justify-center gap-4 sm:gap-5 pt-2 pb-13 sm:pb-18"
+                          className="flex flex-1 w-full flex-col justify-center gap-4 sm:gap-5 [@media(max-height:760px)]:sm:gap-3.5 pt-2 pb-13 sm:pb-18 [@media(max-height:760px)]:sm:pb-12"
                         >
                           <div className="space-y-1">
                             <p
@@ -1620,7 +1408,7 @@ export function TripReviewPanel({
                         <motion.div
                           key="replay-2"
                           {...replaySlideMotionProps}
-                          className="flex flex-1 w-full flex-col justify-center gap-4 sm:gap-5 pt-2 pb-13 sm:pb-18"
+                          className="flex flex-1 w-full flex-col justify-center gap-4 sm:gap-5 [@media(max-height:760px)]:sm:gap-3.5 pt-2 pb-13 sm:pb-18 [@media(max-height:760px)]:sm:pb-12"
                         >
                           <div className="space-y-2.5">
                             <p
@@ -1701,7 +1489,7 @@ export function TripReviewPanel({
                         <motion.div
                           key="replay-3"
                           {...replaySlideMotionProps}
-                          className="flex flex-1 w-full flex-col justify-center gap-4 sm:gap-5 pt-2 pb-13 sm:pb-18"
+                          className="flex flex-1 w-full flex-col justify-center gap-4 sm:gap-5 [@media(max-height:760px)]:sm:gap-3.5 pt-2 pb-13 sm:pb-18 [@media(max-height:760px)]:sm:pb-12"
                         >
                           <div className="space-y-1.5">
                             <p
@@ -1765,7 +1553,7 @@ export function TripReviewPanel({
                         <motion.div
                           key="replay-4"
                           {...replaySlideMotionProps}
-                          className="flex flex-1 w-full flex-col justify-center gap-3.5 sm:gap-4 pt-2 pb-13 sm:pb-18"
+                          className="flex flex-1 w-full flex-col justify-center gap-3.5 sm:gap-4 [@media(max-height:760px)]:sm:gap-3 pt-2 pb-13 sm:pb-18 [@media(max-height:760px)]:sm:pb-12"
                         >
                           <div className="space-y-1">
                             <p
@@ -1830,12 +1618,14 @@ export function TripReviewPanel({
                   </div>
                 </div>
 
-                {/* Subtle Swipe / Tap Hint Outside Card */}
+                {/* Subtle Swipe / Tap / Keyboard Hint Outside Card */}
                 <p
                   className="pt-0.5 text-center text-xs font-medium tracking-wide"
                   style={{ color: 'var(--muted)' }}
                 >
-                  左右滑動或點按兩側切換
+                  {isDesktopLayout
+                    ? '點按卡片兩側或按 ← → 方向鍵切換'
+                    : '左右滑動或點按兩側切換'}
                 </p>
               </div>
             )}
@@ -1858,7 +1648,7 @@ export function TripReviewPanel({
               renderGroupEmptyState(
                 '尚無團體消費總覽',
                 privateExpenses.length > 0
-                  ? '目前僅有個人私帳紀錄，可切至「我的消費」瀏覽；新增團體消費後這裡會顯示每日趨勢與分類統計。'
+                  ? '目前僅有個人私帳紀錄，可至首頁「帳目 → 我的消費」瀏覽；新增團體消費後這裡會顯示每日趨勢與分類統計。'
                   : '開始記帳後，這裡會自動整理整趟旅程的每日花費與成員統計。'
               )
             ) : (
@@ -2474,300 +2264,9 @@ export function TripReviewPanel({
           </motion.div>
         )}
 
-        {/* Tab 3: My Expenses (Always accessible — even when only private expenses exist!) */}
-        {scope === 'mine' && (
-          <motion.div
-            key="review-mine"
-            role="tabpanel"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{
-              duration: reducedMotion ? 0.01 : 0.14,
-              ease: APPLE_EASE,
-            }}
-            className="space-y-3.5"
-          >
-            <section
-              className="rounded-3xl p-4 sm:p-5 space-y-2"
-              style={{
-                background: 'var(--card)',
-                border: '1px solid var(--border)',
-              }}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span
-                  className="text-xs font-semibold"
-                  style={{ color: 'var(--muted)' }}
-                >
-                  我的消費 · 含分帳與個人
-                </span>
-                <div className="flex items-center gap-2">
-                  <span
-                    className="rounded-full px-2.5 py-1 text-[11px] font-semibold tabular-nums"
-                    style={{ background: 'var(--subtle)', color: 'var(--muted)' }}
-                  >
-                    共 {myAllExpenses.length} 筆
-                  </span>
-                  {myAllExpenses.length > 0 && (
-                    <button
-                      type="button"
-                      disabled={sharingMyExpenses}
-                      onClick={() => void handleShareMyExpenses()}
-                      className="relative inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition active:scale-95 disabled:opacity-50 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
-                      style={{
-                        background: 'var(--brand-soft)',
-                        color: 'var(--brand-text)',
-                      }}
-                    >
-                      {sharingMyExpenses ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Share className="h-3.5 w-3.5" />
-                      )}
-                      <span>{sharingMyExpenses ? '產圖中…' : '分享圖片'}</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-              <p className="text-2xl font-bold tracking-tight tabular-nums">
-                {formatTwd(myAllTotalBase)}
-              </p>
-              <p className="text-xs" style={{ color: 'var(--muted)' }}>
-                僅列出你需要負擔的消費與品項；平分項目已換算為平分後你的實際份額。
-              </p>
-            </section>
-
-            {myExpenseGroups.length === 0 ? (
-              <div
-                className="flex flex-col items-center rounded-3xl px-5 py-6 text-center space-y-2.5"
-                style={{
-                  background: 'var(--card)',
-                  border: '1px solid var(--border)',
-                  color: 'var(--muted)',
-                }}
-              >
-              <p className="text-sm font-semibold" style={{ color: 'var(--ink)' }}>
-                目前還沒有你需要負擔的消費紀錄
-              </p>
-              {onGoToExpenses && (
-                <button
-                  type="button"
-                  onClick={onGoToExpenses}
-                  className="btn-soft-brand inline-flex min-h-[44px] items-center gap-1.5 rounded-full px-5 text-sm font-semibold transition active:scale-[0.98] cursor-pointer"
-                >
-                  <Plus className="h-4 w-4" />
-                  <span>開始記一筆</span>
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {myExpenseGroups.map((group) => (
-                <div key={group.key} className="space-y-1.5">
-                  <div
-                    className="flex items-center justify-between px-1 text-xs font-semibold tabular-nums"
-                    style={{ color: 'var(--muted)' }}
-                  >
-                    <span>{group.label}</span>
-                    <span>小計 {formatTwd(group.totalBase)}</span>
-                  </div>
-                  <div
-                    className="rounded-2xl divide-y divide-[var(--border)] overflow-hidden"
-                    style={{
-                      background: 'var(--card)',
-                      border: '1px solid var(--border)',
-                    }}
-                  >
-                    {group.rows.map(
-                      ({
-                        exp,
-                        myOwedBase,
-                        myOwedForeign,
-                        isPersonal,
-                        myItems,
-                      }) => {
-                        const expanded = expandedMyExpenseIds.has(exp.id);
-                        const toggleExpand = () => {
-                          setExpandedMyExpenseIds((prev) => {
-                            const next = new Set(prev);
-                            if (next.has(exp.id)) next.delete(exp.id);
-                            else next.add(exp.id);
-                            return next;
-                          });
-                        };
-                        return (
-                          <div
-                            key={exp.id}
-                            style={{ borderColor: 'var(--border)' }}
-                          >
-                            <button
-                              type="button"
-                              aria-expanded={expanded}
-                              onClick={toggleExpand}
-                              className="w-full min-h-[56px] px-4 py-3.5 text-left transition active:opacity-80 cursor-pointer"
-                            >
-                              <div className="flex items-center justify-between gap-3">
-                                <div className="min-w-0 flex-1 space-y-1">
-                                  <div className="flex items-center gap-1.5">
-                                    <span
-                                      className={`truncate font-semibold ${textMain}`}
-                                    >
-                                      {exp.title}
-                                    </span>
-                                    {isPersonal && (
-                                      <span
-                                        className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] font-semibold"
-                                        style={{
-                                          background: 'var(--subtle)',
-                                          color: 'var(--muted)',
-                                        }}
-                                      >
-                                        <Lock className="h-2.5 w-2.5" />
-                                        私帳
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div
-                                    className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums"
-                                    style={{ color: 'var(--muted)' }}
-                                  >
-                                    <span>{formatTimeOnly(exp.spentAt)}</span>
-                                    <span>·</span>
-                                    <span>{exp.category}</span>
-                                    {myItems.length > 0 && (
-                                      <>
-                                        <span>·</span>
-                                        <span>{myItems.length} 項細項</span>
-                                      </>
-                                    )}
-                                  </div>
-                                </div>
-                                <div className="flex shrink-0 items-center gap-2 text-right">
-                                  <div>
-                                    <p
-                                      className={`font-bold tabular-nums ${textMain}`}
-                                    >
-                                      {formatTwd(myOwedBase)}
-                                    </p>
-                                    {exp.currency !== 'TWD' &&
-                                      myOwedForeign > 0 && (
-                                        <p
-                                          className="text-[11px] tabular-nums"
-                                          style={{ color: 'var(--muted)' }}
-                                        >
-                                          {formatForeign(
-                                            exp.currency,
-                                            myOwedForeign
-                                          )}
-                                        </p>
-                                      )}
-                                  </div>
-                                  <ChevronDown
-                                    className={`h-4 w-4 shrink-0 transition-transform duration-200 ${
-                                      expanded ? 'rotate-180' : ''
-                                    }`}
-                                    style={{ color: 'var(--muted)' }}
-                                  />
-                                </div>
-                              </div>
-                            </button>
-
-                            <AnimatePresence initial={false}>
-                              {expanded && (
-                                <motion.div
-                                  initial={{ height: 0, opacity: 0 }}
-                                  animate={{ height: 'auto', opacity: 1 }}
-                                  exit={{ height: 0, opacity: 0 }}
-                                  transition={{
-                                    duration: reducedMotion ? 0.01 : 0.2,
-                                    ease: APPLE_EASE,
-                                  }}
-                                  className="overflow-hidden"
-                                >
-                                  <div
-                                    className="border-t px-4 py-3 space-y-2.5"
-                                    style={{
-                                      borderColor: 'var(--border)',
-                                      background: 'var(--subtle)',
-                                    }}
-                                  >
-                                    {myItems.length > 0 ? (
-                                      <ul className="space-y-1.5 text-xs">
-                                        {myItems.map((it) => (
-                                          <li
-                                            key={it.id}
-                                            className="flex items-center justify-between gap-2"
-                                          >
-                                            <span
-                                              className="truncate"
-                                              style={{ color: 'var(--ink)' }}
-                                            >
-                                              {it.label}
-                                              {it.shareCount > 1 && (
-                                                <span
-                                                  className="ml-1.5 text-[11px]"
-                                                  style={{
-                                                    color: 'var(--muted)',
-                                                  }}
-                                                >
-                                                  · {it.shareCount} 人平分
-                                                </span>
-                                              )}
-                                            </span>
-                                            <span
-                                              className="shrink-0 font-semibold tabular-nums"
-                                              style={{ color: 'var(--ink)' }}
-                                            >
-                                              {formatForeign(
-                                                exp.currency,
-                                                it.myForeignMinor
-                                              )}
-                                            </span>
-                                          </li>
-                                        ))}
-                                      </ul>
-                                    ) : (
-                                      <p
-                                        className="text-xs"
-                                        style={{ color: 'var(--muted)' }}
-                                      >
-                                        無個別商品細項
-                                      </p>
-                                    )}
-                                    <div className="flex justify-end pt-0.5">
-                                      <button
-                                        type="button"
-                                        onClick={() => onSelectExpense(exp)}
-                                        className="relative inline-flex h-8 items-center gap-1 rounded-full px-3 text-xs font-semibold transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
-                                        style={{
-                                          background: 'var(--card)',
-                                          color: 'var(--brand-text)',
-                                          border: '1px solid var(--border)',
-                                        }}
-                                      >
-                                        <span>查看完整消費詳情</span>
-                                        <ChevronRight className="h-3.5 w-3.5" />
-                                      </button>
-                                    </div>
-                                  </div>
-                                </motion.div>
-                              )}
-                            </AnimatePresence>
-                          </div>
-                        );
-                      }
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-          </motion.div>
-        )}
-
       {/* Discreet Personal Private Spend Note */}
       <AnimatePresence initial={false}>
-        {scope !== 'mine' && privateExpenses.length > 0 && (
+        {privateExpenses.length > 0 && (
           <motion.div
             initial={{ height: 0, opacity: 0 }}
             animate={{ height: 'auto', opacity: 1 }}

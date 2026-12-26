@@ -104,7 +104,7 @@ export function JoinRoomQrModal({
     const startCamera = async () => {
       if (!navigator.mediaDevices?.getUserMedia) {
         setCameraState('denied');
-        setCameraError('此瀏覽器不支援直接開啟相機，請切換至「貼上連結」加入行程帳本。');
+        setCameraError('此瀏覽器不支援直接開啟相機，請切換至「貼上連結」加入帳本。');
         return;
       }
 
@@ -157,7 +157,7 @@ export function JoinRoomQrModal({
                   } else {
                     setCameraState('failed');
                     setCameraError(
-                      '這個 QR Code 無法加入行程帳本，可能已過期或格式不符，請重新掃描或改貼邀請連結。'
+                      '這個 QR Code 無法加入帳本，可能已過期或格式不符，請重新掃描或改貼邀請連結。'
                     );
                   }
                 });
@@ -220,7 +220,7 @@ export function JoinRoomQrModal({
     if (ok) {
       dismiss();
     } else {
-      setPasteError('無法加入行程帳本，請確認邀請連結或邀請碼是否正確且尚未過期。');
+      setPasteError('無法加入帳本，請確認邀請連結或邀請碼是否正確且尚未過期。');
     }
   }
 
@@ -304,7 +304,7 @@ export function JoinRoomQrModal({
                     className="text-base font-bold tracking-tight"
                     style={{ color: 'var(--ink)' }}
                   >
-                    加入行程帳本
+                    加入帳本
                   </h3>
                   <p
                     id={subtitleId}
@@ -330,7 +330,7 @@ export function JoinRoomQrModal({
             {/* Single-focus 2-mode segmented toggle */}
             <div
               role="tablist"
-              aria-label="加入行程帳本方式"
+              aria-label="加入帳本方式"
               className="mt-3.5 grid grid-cols-2 gap-0.5 rounded-[14px] p-[3px] text-xs font-semibold"
               style={{ background: 'var(--subtle)' }}
             >
@@ -569,11 +569,11 @@ export function JoinRoomQrModal({
                       className="text-xs leading-relaxed"
                       style={{ color: 'var(--muted)' }}
                     >
-                      貼上管理員分享的行程帳本邀請連結或邀請碼，即可申請加入。
+                      貼上管理員分享的帳本邀請連結或邀請碼，即可申請加入。
                     </p>
 
                     <label htmlFor={inputId} className="sr-only">
-                      行程帳本邀請連結或邀請碼
+                      帳本邀請連結或邀請碼
                     </label>
 
                     <div className="flex items-stretch gap-2">
@@ -585,7 +585,7 @@ export function JoinRoomQrModal({
                           setPasteError(null);
                           setManualInput(e.target.value);
                         }}
-                        placeholder="貼上行程帳本邀請連結或邀請碼"
+                        placeholder="貼上帳本邀請連結或邀請碼"
                         autoComplete="off"
                         className="min-h-[44px] min-w-0 flex-1 rounded-xl border px-3.5 py-2.5 text-sm focus:outline-none"
                         style={{

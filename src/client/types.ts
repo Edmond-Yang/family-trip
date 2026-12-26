@@ -231,6 +231,16 @@ export interface ExpenseDraftPrefill {
   aiMathCheck?: ReceiptMathCheckMeta | null;
 }
 
+export interface ProposedExpenseEdit {
+  proposalId: string;
+  expenseId: string;
+  expectedUpdatedAt?: string;
+  summary: string;
+  before: ExpenseRecord;
+  after: ExpenseRecord;
+  patchPayload: Record<string, unknown>;
+}
+
 export interface SettlementMark {
   id: string;
   from_user_id: string;

@@ -11,6 +11,7 @@ import {
   ArrowLeftRight,
   ArrowRight,
   Bell,
+  BookOpen,
   Calculator,
   Camera,
   Check,
@@ -36,6 +37,7 @@ import {
   APPLE_SPRING,
   TAP_SPRING,
 } from '../lib/motion';
+import { useDesktopLayout } from '../lib/useDesktopLayout';
 
 export interface TourStep {
   id: string;
@@ -87,12 +89,12 @@ export const DEFAULT_TOUR_STEPS: TourStep[] = [
   {
     id: 'capture',
     target: '[data-tour="quick-actions"]',
-    title: '記帳與快拍',
+    title: '記帳、快拍與自動拆品項',
     description:
-      '拍收據自動拆細項與翻譯品名，語音或文字一句話拆出多筆草稿，再搭配即時匯率計算機快速換算。',
+      '拍收據或語音快記會自動翻譯並把 2～6 件商品拆成獨立單件方便分帳，再搭配即時計算機試算匯率與退稅。',
     tips: [
-      '拍收據可連拍最多 4 張並在背景辨識不卡畫面',
-      '計算機支援 × 與 ÷ 即時換算與海外手續費試算',
+      '拍收據支援最多 4 張連拍背景辨識，並自動驗算金額平帳',
+      '語音或打字一句話即可拆出多項品名、指定分攤人或多筆草稿',
     ],
     demo: (
       <DemoFrame label="快速工具列">
@@ -162,51 +164,56 @@ export const DEFAULT_TOUR_STEPS: TourStep[] = [
   {
     id: 'expenses-search',
     target: '[data-tour="expense-list"]',
-    title: '滑動手勢與多標籤搜尋',
+    title: '三視角明細、品項解說與搜尋',
     description:
-      '卡片右滑立即釘選、左滑編輯或刪除；開啟搜尋列還能疊加多個標籤精準篩選成員、代購對象與店名。',
+      '一鍵切換「全部明細・我的消費・我的墊付」；點進明細再點任一品項，即可看 AI 外觀用途解說與 Google 商品實圖。',
     tips: [
-      '輸入部分字詞即刻出現成員、代購、分類與商店建議',
-      '同時疊加多標籤與關鍵字，即時顯示符合筆數與總金額',
+      '消費列右滑釘選、左滑編輯或刪除；我的消費可一鍵匯出圖卡',
+      '搜尋支援多標籤疊加，搜不到字面關鍵字時還能一鍵請 AI 查帳',
     ],
     demo: (
-      <DemoFrame label="滑動與多標籤篩選">
+      <DemoFrame label="三視角切換與單品解說">
         <div className="space-y-2">
-          <div
-            className="relative flex items-stretch overflow-hidden rounded-xl"
-            style={{ border: '1px solid var(--border)' }}
-          >
+          <div className="flex items-center justify-between gap-1.5">
             <div
-              className="flex w-12 shrink-0 flex-col items-center justify-center gap-0.5 text-[11px] font-bold text-white"
-              style={{ background: 'var(--brand-fill)' }}
+              className="inline-flex items-center gap-0.5 rounded-xl p-0.5 text-[11px] font-semibold"
+              style={{
+                background: 'var(--card)',
+                border: '1px solid var(--border)',
+              }}
             >
-              <Pin className="h-3.5 w-3.5" />
-              <span>釘選</span>
+              <span
+                className="rounded-lg px-2 py-1"
+                style={{ color: 'var(--muted)' }}
+              >
+                全部明細
+              </span>
+              <span
+                className="rounded-lg px-2 py-1 shadow-2xs"
+                style={{
+                  background: 'var(--brand-soft)',
+                  color: 'var(--brand-text)',
+                }}
+              >
+                我的消費
+              </span>
+              <span
+                className="rounded-lg px-2 py-1"
+                style={{ color: 'var(--muted)' }}
+              >
+                我的墊付
+              </span>
             </div>
-            <div
-              className="flex flex-1 items-center justify-between gap-2 px-2.5 py-2 min-w-0"
-              style={{ background: 'var(--card)' }}
+            <span
+              className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold"
+              style={{
+                background: 'var(--brand-soft)',
+                color: 'var(--brand-text)',
+              }}
             >
-              <div className="min-w-0">
-                <p className="truncate text-xs font-bold">唐吉訶德 澀谷店</p>
-                <p className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                  藥妝 · 含代購細項
-                </p>
-              </div>
-              <div className="shrink-0 text-right tabular-nums">
-                <p className="text-xs font-bold">¥12,800</p>
-                <p className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                  NT$2,752
-                </p>
-              </div>
-            </div>
-            <div
-              className="flex w-12 shrink-0 flex-col items-center justify-center gap-0.5 text-[11px] font-bold text-white"
-              style={{ background: 'var(--danger-fill)' }}
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>刪除</span>
-            </div>
+              <Sparkles className="h-3 w-3" />
+              點品項看解說
+            </span>
           </div>
           <div
             className="flex flex-wrap items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold"
@@ -249,8 +256,8 @@ export const DEFAULT_TOUR_STEPS: TourStep[] = [
     description:
       '下方懸浮液態玻璃導覽列支援點選平滑橫移，也能直接按住橢圓透鏡左右自由滑動切換分頁。',
     tips: [
-      '點任一分頁圖示，玻璃透鏡水平滑動至對應項目',
-      '長按或橫向拖曳透鏡，滑經處圖示會即時透出主題色',
+      '長按或橫向拖曳橢圓透鏡，即可流暢橫移切換四大分頁',
+      '重複點按目前所在分頁圖示，可一鍵平滑回到頁面最頂端',
     ],
     demo: (
       <DemoFrame label="點選或左右拖曳透鏡">
@@ -309,15 +316,15 @@ export const DEFAULT_TOUR_STEPS: TourStep[] = [
   {
     id: 'ai-assistant',
     target: '[data-tour="nav-ai"]',
-    title: 'AI 翻譯與靈感助手',
+    title: 'AI 查帳、改帳預覽與翻譯',
     description:
-      '切換到「助手」即可點選旅遊靈感卡片快速提問、拍菜單整份翻譯，或開啟雙向語音與全螢幕字卡直接給店員看。',
+      '「助手」除了拍菜單翻譯與雙向語音字卡外，還能用白話查帳或修改消費，並顯示修改前後（Before / After）差異供你確認。',
     tips: [
-      '點靈感卡片一鍵詢問當地交通、必吃美食與免稅規則',
-      '雙向翻譯字卡支援語音輸入、朗讀發音與全螢幕放大',
+      '白話查帳或改帳皆不偷改資料庫，核對修改前後預覽按確認才生效',
+      '雙向口譯與禮貌字卡支援語音輸入、發音朗讀與全螢幕出示',
     ],
     demo: (
-      <DemoFrame label="旅遊靈感與雙向字卡">
+      <DemoFrame label="智慧查帳與雙向字卡">
         <div className="space-y-2">
           <div className="grid grid-cols-2 gap-1.5 text-[11px] font-semibold">
             <div
@@ -329,7 +336,7 @@ export const DEFAULT_TOUR_STEPS: TourStep[] = [
               }}
             >
               <Sparkles className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">附近必吃推薦</span>
+              <span className="truncate">買過哪些藥妝品項？</span>
             </div>
             <div
               className="flex items-center gap-1.5 rounded-xl px-2.5 py-2"
@@ -372,12 +379,12 @@ export const DEFAULT_TOUR_STEPS: TourStep[] = [
   {
     id: 'settle-share',
     target: '[data-tour="nav-settle"]',
-    title: '結算、Replay 與多頁分享',
+    title: '預付公費、結算與 Replay 回顧',
     description:
-      '「結算」自動計算最少轉帳路徑與旅程 Replay 回顧，左滑就能確認收款或欠款，長消費明細更會自動分頁輸出高畫質圖卡。',
+      '「結算」支援先登記預付公費自動折抵，再算出最少轉帳路徑；「花費回顧」則濃縮旅程 Replay 故事卡與整趟總覽圖表。',
     tips: [
-      '左滑轉帳卡片可快速標記已收款或已付款狀態',
-      '點分享圖示可預覽全部頁數並一次分享多張高畫質圖卡',
+      '收款本人左滑或點按即可標記「✓ 已收款」或「✕ 已借款」',
+      '結算明細、代購請款單與 Replay 皆可匯出高畫質分享圖卡',
     ],
     demo: (
       <DemoFrame label="結算與多頁高畫質分享">
@@ -438,11 +445,11 @@ export const DEFAULT_TOUR_STEPS: TourStep[] = [
   {
     id: 'settings-theme',
     target: '[data-tour="nav-family"]',
-    title: '焦點化帳本與個人設定',
-    description: `在「設定」點任一帳本摘要即可獨立編輯單項設定；個人設定提供 ${ACCENT_THEMES.length} 種非紅主題色、推播提醒與 Passkey 裝置管理。`,
+    title: '帳本管理、AI 金鑰與個人設定',
+    description: `「設定」可產生一次性 QR 邀請（新成員加入即刻推播通知）；個人設定提供 ${ACCENT_THEMES.length} 種主題色、個人 AI 金鑰租借與 Passkey 管理。`,
     tips: [
-      '單項焦點編輯介面乾淨不混雜，左右滑動切換各項設定',
-      '隨時可由右上角頭像選單調整外觀或再次打開新手導覽',
+      '支援綁定個人 AI 金鑰或向同行親友申請限時額度借用',
+      '隨時可由右上角頭像選單調整外觀或再次打開快速導覽',
     ],
     demo: (
       <DemoFrame label="個人化主題色與安全設定">
@@ -512,6 +519,7 @@ interface Props {
   open?: boolean;
   steps?: TourStep[];
   onClose: () => void;
+  onOpenFeatureGuide?: () => void;
 }
 
 interface SpotlightRect {
@@ -584,10 +592,49 @@ const STEP_SLIDE_VARIANTS = {
 
 export function OnboardingTour({
   open = true,
-  steps = DEFAULT_TOUR_STEPS,
+  steps,
   onClose,
+  onOpenFeatureGuide,
 }: Props) {
   const reducedMotion = useReducedMotion();
+  const isDesktopLayout = useDesktopLayout();
+  const resolvedSteps: TourStep[] = steps
+    ? steps
+    : isDesktopLayout
+      ? DEFAULT_TOUR_STEPS.map((s) => {
+          if (s.id === 'expenses-search') {
+            return {
+              ...s,
+              title: '三視角明細、品項解說與搜尋',
+              description:
+                '切換「全部明細・我的消費・我的墊付」，支援觸控板雙指左右滑動消費列；點進明細再點品項即可看 AI 解說與商品實圖。',
+              tips: [
+                '按 ⌘K／Ctrl+K 立即搜尋，搜不到字面詞可一鍵轉交 AI 查帳',
+                '明細多頁細項支援觸控板雙指滑動、滑鼠滾輪或按住拖曳翻頁',
+              ],
+            };
+          }
+          if (s.id === 'liquid-nav') {
+            return {
+              ...s,
+              description:
+                '上方置中液態玻璃導覽列支援點選平滑橫移，也能直接按住橢圓透鏡左右自由拖曳切換分頁。',
+            };
+          }
+          if (s.id === 'settle-share') {
+            return {
+              ...s,
+              description:
+                '「結算」支援預付公費自動折抵與最少轉帳計算，點按轉帳列即可確認收款或借款；「花費回顧」提供旅程 Replay 與總覽圖表。',
+              tips: [
+                '收款本人點按轉帳列即可標記「✓ 已收款」或「✕ 已借款」',
+                '結算明細、代購請款單與 Replay 皆可儲存或分享高畫質圖卡',
+              ],
+            };
+          }
+          return s;
+        })
+      : DEFAULT_TOUR_STEPS;
   const [[stepIdx, direction], setStepState] = useState<[number, number]>([
     0, 1,
   ]);
@@ -596,17 +643,17 @@ export function OnboardingTour({
   const innerMeasureRef = useRef<HTMLDivElement | null>(null);
   const [measuredCardHeight, setMeasuredCardHeight] = useState(420);
 
-  const currentStep = steps[stepIdx];
+  const currentStep = resolvedSteps[stepIdx];
   const isNavTarget = Boolean(
     currentStep?.target.includes('[data-tour="nav-')
   );
 
   const goToStep = useCallback(
     (nextIdx: number) => {
-      const clamped = Math.max(0, Math.min(steps.length - 1, nextIdx));
+      const clamped = Math.max(0, Math.min(resolvedSteps.length - 1, nextIdx));
       setStepState(([prev]) => [clamped, clamped >= prev ? 1 : -1]);
     },
-    [steps.length]
+    [resolvedSteps.length]
   );
 
   const measure = useCallback(() => {
@@ -721,7 +768,7 @@ export function OnboardingTour({
         onClose();
       }
       if (e.key === 'ArrowRight') {
-        if (stepIdx < steps.length - 1) goToStep(stepIdx + 1);
+        if (stepIdx < resolvedSteps.length - 1) goToStep(stepIdx + 1);
         else onClose();
       }
       if (e.key === 'ArrowLeft' && stepIdx > 0) {
@@ -730,11 +777,11 @@ export function OnboardingTour({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, stepIdx, steps.length, goToStep, onClose]);
+  }, [open, stepIdx, resolvedSteps.length, goToStep, onClose]);
 
   if (!currentStep) return null;
 
-  const isLast = stepIdx === steps.length - 1;
+  const isLast = stepIdx === resolvedSteps.length - 1;
   const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
   const margin = 12;
@@ -895,19 +942,37 @@ export function OnboardingTour({
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <div
           ref={innerMeasureRef}
-          className="p-4 space-y-3"
+          className="p-4 [@media(max-height:720px)]:p-3.5 space-y-3 [@media(max-height:720px)]:space-y-2"
         >
         <div className="flex items-center justify-between gap-2">
-          <span
-            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold tabular-nums"
-            style={{
-              background: 'var(--brand-soft)',
-              color: 'var(--brand-text)',
-            }}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            快速導覽 · {stepIdx + 1} / {steps.length}
-          </span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold tabular-nums"
+              style={{
+                background: 'var(--brand-soft)',
+                color: 'var(--brand-text)',
+              }}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              快速導覽 · {stepIdx + 1} / {resolvedSteps.length}
+            </span>
+            {onOpenFeatureGuide && (
+              <motion.button
+                type="button"
+                whileTap={TAP_SPRING}
+                onClick={onOpenFeatureGuide}
+                className="inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition hover:opacity-85 cursor-pointer"
+                style={{
+                  background: 'var(--subtle)',
+                  color: 'var(--ink)',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <BookOpen className="h-3 w-3 shrink-0" />
+                <span>功能一覽</span>
+              </motion.button>
+            )}
+          </div>
           <motion.button
             type="button"
             whileTap={TAP_SPRING}
@@ -977,7 +1042,7 @@ export function OnboardingTour({
         {/* Interactive Step Dots + Sleek Controls with 44px Hit Targets */}
         <div className="flex items-center justify-between gap-2 pt-0.5">
           <div className="flex items-center">
-            {steps.map((s, idx) => (
+            {resolvedSteps.map((s, idx) => (
               <button
                 key={s.id}
                 type="button"

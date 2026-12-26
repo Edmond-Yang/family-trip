@@ -13,10 +13,13 @@ import {
   ChevronLeft,
   ChevronRight,
   Edit3,
+  ExternalLink,
   Image as ImageIcon,
+  Loader2,
   Lock,
   Pin,
   Receipt,
+  Sparkles,
   Trash2,
   Users,
   Wallet,
@@ -31,6 +34,7 @@ import {
   type SheetDetent,
 } from '../lib/useSheetSwipeDismiss';
 import { MemberAvatar } from './MemberAvatar';
+import { MarkdownMessage } from './MarkdownMessage';
 import { PhotoLightbox } from './PhotoLightbox';
 import {
   BoundedPageDeck,
@@ -128,8 +132,20 @@ export function ExpenseDetailModal({
     useState<ExpenseDetailSection>('overview');
   const [itemsViewMode, setItemsViewMode] = useState<
     'by_member' | 'receipt_order'
-  >(() => (expense.status !== 'personal' ? 'by_member' : 'receipt_order'));
+  >('receipt_order');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [inspectedItem, setInspectedItem] = useState<{
+    id: string;
+    primaryName: string;
+    originalLabel: string;
+    amountMinor: number;
+  } | null>(null);
+  const [itemExplainMap, setItemExplainMap] = useState<Record<string, string>>(
+    {}
+  );
+  const [itemExplainBusy, setItemExplainBusy] = useState(false);
+  const [itemExplainError, setItemExplainError] = useState<string | null>(null);
+  const itemExplainAbortRef = useRef<AbortController | null>(null);
   const [activeReceiptIdx, setActiveReceiptIdx] = useState(0);
   const [brokenReceipts, setBrokenReceipts] = useState<Record<string, boolean>>(
     {}
@@ -203,9 +219,7 @@ export function ExpenseDetailModal({
     if (prevExpenseResetKeyRef.current === nextKey) return;
     prevExpenseResetKeyRef.current = nextKey;
     setActiveSection('overview');
-    setItemsViewMode(
-      expense.status !== 'personal' ? 'by_member' : 'receipt_order'
-    );
+    setItemsViewMode('receipt_order');
     setActiveReceiptIdx(0);
     setItemPageIndex(0);
     setSplitMemberFilter('all');
@@ -213,7 +227,16 @@ export function ExpenseDetailModal({
     setSplitMemberItemsPageIndex(0);
     setSectionHeights({});
     setMeasuredDeckSheetHeights({});
+    setInspectedItem(null);
+    setItemExplainError(null);
   }, [expense.id, expense.status]);
+
+  useEffect(() => {
+    return () => {
+      itemExplainAbortRef.current?.abort();
+      itemExplainAbortRef.current = null;
+    };
+  }, []);
 
   const handleActiveContentHeight = useCallback(
     (sectionId: string, heightPx: number) => {
@@ -624,6 +647,144 @@ export function ExpenseDetailModal({
   dismissRef.current = dismiss;
   const lightboxOpenRef = useRef(false);
   lightboxOpenRef.current = lightboxIndex !== null;
+  const inspectedItemOpenRef = useRef(false);
+  inspectedItemOpenRef.current = inspectedItem !== null;
+
+  const openInspectedItem = useCallback(
+    (entry: {
+      id: string;
+      primaryName: string;
+      originalLabel: string;
+      amountMinor: number;
+    }) => {
+      itemExplainAbortRef.current?.abort();
+      itemExplainAbortRef.current = null;
+      setItemExplainBusy(false);
+      setItemExplainError(null);
+      setInspectedItem(entry);
+    },
+    []
+  );
+
+  const closeInspectedItem = useCallback(() => {
+    itemExplainAbortRef.current?.abort();
+    itemExplainAbortRef.current = null;
+    setItemExplainBusy(false);
+    setItemExplainError(null);
+    setInspectedItem(null);
+  }, []);
+
+  const inspectedCacheKey = inspectedItem
+    ? `${inspectedItem.originalLabel}|${inspectedItem.primaryName}|${inspectedItem.amountMinor}`
+    : '';
+  const activeItemExplanation = inspectedCacheKey
+    ? itemExplainMap[inspectedCacheKey] ?? null
+    : null;
+
+  const handleExplainInspectedItem = useCallback(async () => {
+    if (!inspectedItem || itemExplainBusy) return;
+    const cacheKey = `${inspectedItem.originalLabel}|${inspectedItem.primaryName}|${inspectedItem.amountMinor}`;
+    if (itemExplainMap[cacheKey]) return;
+
+    itemExplainAbortRef.current?.abort();
+    const ac = new AbortController();
+    itemExplainAbortRef.current = ac;
+    setItemExplainBusy(true);
+    setItemExplainError(null);
+
+    try {
+      const res = await fetch(
+        `/api/trips/${encodeURIComponent(expense.tripId)}/ai/explain-item`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: ac.signal,
+          body: JSON.stringify({
+            storeName: (expense.merchant || expense.title || '').trim(),
+            originalLabel: inspectedItem.originalLabel,
+            translatedLabel: inspectedItem.primaryName,
+            currency: expense.currency,
+            amountMinor: inspectedItem.amountMinor,
+          }),
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        explanation?: string;
+        error?: string;
+      };
+      if (ac.signal.aborted) return;
+      if (!res.ok || !data.explanation) {
+        setItemExplainError(
+          data.error || '目前無法取得 AI 解說，請稍後再試'
+        );
+        return;
+      }
+      setItemExplainMap((prev) => ({
+        ...prev,
+        [cacheKey]: data.explanation!,
+      }));
+    } catch (err) {
+      if (ac.signal.aborted) return;
+      setItemExplainError(
+        err instanceof Error ? err.message : '網路連線失敗，請稍後再試'
+      );
+    } finally {
+      if (itemExplainAbortRef.current === ac) {
+        itemExplainAbortRef.current = null;
+        setItemExplainBusy(false);
+      }
+    }
+  }, [
+    expense.currency,
+    expense.merchant,
+    expense.title,
+    expense.tripId,
+    inspectedItem,
+    itemExplainBusy,
+    itemExplainMap,
+  ]);
+
+  const inspectedGoogleImageUrl = useMemo(() => {
+    if (!inspectedItem) return '';
+    const cleanReceiptLabel = (raw: string) =>
+      raw
+        .normalize('NFKC')
+        .replace(/^[※*＊#＃軽軽減]+\s*/u, '')
+        .replace(/\s*[※*＊軽]+$/u, '')
+        .replace(/^\d{5,}\s+/u, '')
+        .trim();
+
+    const origClean = cleanReceiptLabel(inspectedItem.originalLabel || '');
+    const primaryClean = cleanReceiptLabel(inspectedItem.primaryName || '');
+    const itemQuery =
+      origClean.length >= 2 && !/^\d+$/.test(origClean)
+        ? origClean
+        : primaryClean || origClean;
+
+    // Strip trailing branch/mall location tokens (e.g. "無印良品 博多運河城店" -> "無印良品")
+    // and skip generic multi-brand drugstores/convenience stores so Google Images returns the product, not the storefront.
+    const storeRaw = (expense.merchant || expense.title || '')
+      .normalize('NFKC')
+      .trim();
+    const storeBrand = storeRaw
+      .replace(
+        /\s+[^\s]*(?:店|支店|本店|分店|門市|空港|機場|駅|站|百貨|丸井|運河城|商場)[^\s]*$/u,
+        ''
+      )
+      .trim();
+    const isGenericMultiBrandStore =
+      /藥局|薬局|藥妝|ドラッグ|drug|pharmacy|松本清|マツモトキヨシ|大國|ダイコク|sugi|スギ|ツルハ|tsuruha|ウエルシア|welcia|サンドラッグ|sundrug|唐吉訶德|驚安|ドン・?キホーテ|don\s*quijote|bic\s*camera|ビックカメラ|yodobashi|ヨドバシ|7-?eleven|セブン|familymart|ファミマ|全家|lawson|ローソン|超商|超市|aeon|イオン|loPIA|ロピア/iu.test(
+        storeBrand
+      );
+
+    const combined =
+      storeBrand &&
+      !isGenericMultiBrandStore &&
+      !itemQuery.toLowerCase().includes(storeBrand.toLowerCase())
+        ? `${itemQuery} ${storeBrand}`
+        : itemQuery;
+    return `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(combined)}`;
+  }, [expense.merchant, expense.title, inspectedItem]);
 
   // Focus dialog on open, restore previous focus on close, handle Escape cleanly
   useEffect(() => {
@@ -639,6 +800,10 @@ export function ExpenseDetailModal({
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape' && !lightboxOpenRef.current) {
         e.preventDefault();
+        if (inspectedItemOpenRef.current) {
+          closeInspectedItem();
+          return;
+        }
         dismissRef.current();
       }
     }
@@ -963,7 +1128,15 @@ export function ExpenseDetailModal({
         expense.status !== 'pending_split' && (
           <div
             data-no-swipe="true"
-            className="-my-1 flex shrink-0 items-center gap-1.5 overflow-x-auto overflow-y-hidden overscroll-x-contain touch-pan-x py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            onWheel={(e) => {
+              if (
+                Math.abs(e.deltaY) > Math.abs(e.deltaX) &&
+                e.currentTarget.scrollWidth > e.currentTarget.clientWidth
+              ) {
+                e.currentTarget.scrollLeft += e.deltaY;
+              }
+            }}
+            className="select-none -my-1 flex shrink-0 items-center gap-1.5 overflow-x-auto overflow-y-hidden overscroll-x-contain touch-pan-x py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             style={{ touchAction: 'pan-x' }}
             role="group"
             aria-label="切換查看成員分攤細項"
@@ -1159,8 +1332,17 @@ export function ExpenseDetailModal({
                 </div>
               }
               renderItem={(it) => (
-                <div
-                  className="flex items-center justify-between gap-3 rounded-2xl px-3 py-2 text-xs tabular-nums"
+                <button
+                  type="button"
+                  onClick={() =>
+                    openInspectedItem({
+                      id: it.id,
+                      primaryName: it.primaryName,
+                      originalLabel: it.secondaryOriginal || it.primaryName,
+                      amountMinor: it.totalForeignMinor,
+                    })
+                  }
+                  className="flex w-full items-center justify-between gap-3 rounded-2xl px-3 py-2 text-left text-xs tabular-nums transition active:scale-[0.99] [@media(hover:hover)_and_(pointer:fine)]:hover:border-[var(--brand)]/35 cursor-pointer"
                   style={{
                     background: 'var(--subtle)',
                     border: '1px solid var(--border)',
@@ -1205,7 +1387,7 @@ export function ExpenseDetailModal({
                       </p>
                     )}
                   </div>
-                </div>
+                </button>
               )}
             />
           </div>
@@ -1332,9 +1514,19 @@ export function ExpenseDetailModal({
                       style={{ borderColor: 'var(--border)' }}
                     >
                       {previewItems.map((it) => (
-                        <div
+                        <button
                           key={it.id}
-                          className="flex items-center justify-between gap-2 text-xs"
+                          type="button"
+                          onClick={() =>
+                            openInspectedItem({
+                              id: it.id,
+                              primaryName: it.primaryName,
+                              originalLabel:
+                                it.secondaryOriginal || it.primaryName,
+                              amountMinor: it.totalForeignMinor,
+                            })
+                          }
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-1 -mx-1 py-0.5 text-left text-xs transition hover:bg-black/[0.03] dark:hover:bg-white/[0.04] cursor-pointer"
                         >
                           <div className="flex min-w-0 flex-1 items-center gap-1.5">
                             <span
@@ -1368,7 +1560,7 @@ export function ExpenseDetailModal({
                               it.shareForeignMinor
                             )}
                           </span>
-                        </div>
+                        </button>
                       ))}
                       {hasMoreItems && (
                         <button
@@ -1463,7 +1655,7 @@ export function ExpenseDetailModal({
           key="receipt-order-deck"
           items={expense.items}
           getKey={(item) => item.id}
-          ariaLabel="依收據順序的消費細項"
+          ariaLabel="收據順序消費細項"
           allowHorizontalSwipe={true}
           freezeOnFocus={false}
           itemGapClassName="gap-1.5"
@@ -1504,8 +1696,17 @@ export function ExpenseDetailModal({
             const perPersonMinor = Math.round(item.amountMinor / splitCount);
             const itemEstTwd = Math.round(item.amountMinor * effectiveRate);
             return (
-              <div
-                className="flex items-start justify-between gap-2.5 rounded-2xl px-3 py-1.5 text-xs"
+              <button
+                type="button"
+                onClick={() =>
+                  openInspectedItem({
+                    id: item.id,
+                    primaryName,
+                    originalLabel: item.label || primaryName,
+                    amountMinor: item.amountMinor,
+                  })
+                }
+                className="flex w-full items-start justify-between gap-2.5 rounded-2xl px-3 py-1.5 text-left text-xs transition active:scale-[0.99] [@media(hover:hover)_and_(pointer:fine)]:hover:border-[var(--brand)]/35 cursor-pointer"
                 style={{
                   background: 'var(--subtle)',
                   border: '1px solid var(--border)',
@@ -1575,7 +1776,7 @@ export function ExpenseDetailModal({
                     </p>
                   )}
                 </div>
-              </div>
+              </button>
             );
           }}
         />
@@ -1583,7 +1784,7 @@ export function ExpenseDetailModal({
     </div>
   );
 
-  // Unified 明細 Tab (with clean 2-way Segmented Toggle: 按成員分組 | 依收據順序)
+  // Unified 明細 Tab (with clean 2-way Segmented Toggle: 收據順序 | 成員分組)
   const itemsContent = hasLineItems ? (
     <div
       className={`flex w-full flex-col gap-2 px-4 pt-2.5 pb-2 md:px-5 ${
@@ -1603,12 +1804,12 @@ export function ExpenseDetailModal({
           {(
             [
               {
-                id: 'by_member' as const,
-                label: isItemized ? '按成員分組' : '成員分攤',
+                id: 'receipt_order' as const,
+                label: '收據順序',
               },
               {
-                id: 'receipt_order' as const,
-                label: '依收據順序',
+                id: 'by_member' as const,
+                label: isItemized ? '成員分組' : '成員分攤',
               },
             ] as const
           ).map((tab) => {
@@ -1675,7 +1876,9 @@ export function ExpenseDetailModal({
           onClick={() => setLightboxIndex(safeReceiptIdx)}
           className={`group relative block w-full overflow-hidden rounded-2xl transition active:scale-[0.99] motion-reduce:transition-none motion-reduce:active:scale-100 cursor-pointer ${
             isDesktop
-              ? 'h-[min(66dvh,580px)] min-h-[380px] flex-none'
+              ? receiptUrls.length > 1
+                ? 'h-[clamp(248px,calc(86dvh-12.5rem),560px)] flex-none'
+                : 'h-[clamp(268px,calc(86dvh-9.25rem),580px)] flex-none'
               : 'min-h-[220px] flex-1'
           }`}
           style={{
@@ -1898,7 +2101,7 @@ export function ExpenseDetailModal({
             animate={sheetAnimate}
             exit={sheetExit}
             transition={sheetTransition}
-            className="apple-sheet-elevated apple-bottom-sheet flex max-h-[94dvh] w-full flex-col overflow-hidden rounded-t-[28px] border border-b-0 outline-none sm:max-h-[88dvh] sm:rounded-3xl sm:border-b"
+            className="apple-sheet-elevated apple-bottom-sheet flex max-h-[94dvh] w-full flex-col overflow-hidden rounded-t-[28px] border border-b-0 outline-none sm:max-h-[86dvh] sm:rounded-3xl sm:border-b"
             style={{
               background: 'var(--sheet-surface, var(--card))',
               color: 'var(--ink)',
@@ -2066,6 +2269,177 @@ export function ExpenseDetailModal({
           </motion.div>
         </div>
       </div>
+
+      {/* Tapped Line-Item Quick Card: Full Non-Truncated Names + Anonymous AI Explainer + 0-Token Google Product Image */}
+      <AnimatePresence>
+        {inspectedItem && (
+          <motion.div
+            key="inspected-item-overlay"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{
+              duration: reducedMotion ? 0.01 : 0.15,
+              ease: APPLE_EASE,
+            }}
+            onClick={closeInspectedItem}
+            className="fixed inset-0 z-[75] flex items-end justify-center bg-black/45 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-[2px] sm:items-center sm:p-4"
+          >
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-label={`品項資訊：${inspectedItem.primaryName}`}
+              initial={
+                reducedMotion
+                  ? { opacity: 0 }
+                  : { opacity: 0, y: 14, scale: 0.97 }
+              }
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={
+                reducedMotion
+                  ? { opacity: 0 }
+                  : { opacity: 0, y: 10, scale: 0.98 }
+              }
+              transition={{
+                duration: reducedMotion ? 0.01 : 0.18,
+                ease: APPLE_EASE,
+              }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-3xl p-4 sm:p-5 space-y-3.5 shadow-2xl"
+              style={{
+                background: 'var(--card)',
+                border: '1px solid var(--border)',
+                color: 'var(--ink)',
+              }}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="break-words text-base font-bold leading-snug">
+                    {inspectedItem.primaryName}
+                  </p>
+                  {inspectedItem.originalLabel &&
+                    inspectedItem.originalLabel !==
+                      inspectedItem.primaryName && (
+                      <p
+                        className="break-words text-xs font-medium leading-relaxed"
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        收據原文：{inspectedItem.originalLabel}
+                      </p>
+                    )}
+                  <p
+                    className="text-xs font-semibold tabular-nums"
+                    style={{ color: 'var(--brand-text, var(--brand))' }}
+                  >
+                    {formatForeign(expense.currency, inspectedItem.amountMinor)}
+                    {expense.currency !== 'TWD' && effectiveRate > 0 && (
+                      <span
+                        className="ml-1.5 font-normal"
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        ≈{' '}
+                        {formatTwd(
+                          Math.round(inspectedItem.amountMinor * effectiveRate)
+                        )}
+                      </span>
+                    )}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  aria-label="關閉品項小卡"
+                  onClick={closeInspectedItem}
+                  className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                  style={{
+                    background: 'var(--subtle)',
+                    color: 'var(--muted)',
+                  }}
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={itemExplainBusy || Boolean(activeItemExplanation)}
+                  onClick={() => void handleExplainInspectedItem()}
+                  className="btn-soft-brand inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-2xl px-3 text-xs font-semibold transition active:scale-[0.98] disabled:opacity-65 cursor-pointer"
+                >
+                  {itemExplainBusy ? (
+                    <Loader2
+                      className="h-3.5 w-3.5 shrink-0 animate-spin"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span className="truncate">
+                    {itemExplainBusy
+                      ? '解說中…'
+                      : activeItemExplanation
+                        ? '已完成解說'
+                        : 'AI 解說用途與外觀'}
+                  </span>
+                </button>
+
+                <a
+                  href={inspectedGoogleImageUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-2xl px-3 text-xs font-semibold transition hover:opacity-90 active:scale-[0.98] cursor-pointer"
+                  style={{
+                    background: 'var(--subtle)',
+                    color: 'var(--ink)',
+                    border: '1px solid var(--border)',
+                  }}
+                >
+                  <ExternalLink
+                    className="h-3.5 w-3.5 shrink-0"
+                    style={{ color: 'var(--brand-text, var(--brand))' }}
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">查看商品實圖</span>
+                </a>
+              </div>
+
+              {itemExplainError && (
+                <div
+                  role="alert"
+                  className="rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed"
+                  style={{
+                    background: 'var(--danger-soft)',
+                    color: 'var(--danger)',
+                  }}
+                >
+                  {itemExplainError}
+                </div>
+              )}
+
+              {activeItemExplanation ? (
+                <div
+                  className="max-h-[38dvh] overflow-y-auto rounded-2xl px-3.5 py-3 text-xs leading-relaxed"
+                  style={{
+                    background: 'var(--subtle)',
+                    border: '1px solid var(--border)',
+                  }}
+                >
+                  <MarkdownMessage text={activeItemExplanation} />
+                </div>
+              ) : (
+                !itemExplainError && (
+                  <p
+                    className="text-center text-[11px]"
+                    style={{ color: 'var(--muted)' }}
+                  >
+                    僅匿名傳送店名與商品字樣 · 查看實圖不耗額度
+                  </p>
+                )
+              )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Sibling Lightbox outside backdrop to prevent click/touch bubbling */}
       {lightboxIndex !== null && (

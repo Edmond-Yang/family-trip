@@ -282,6 +282,7 @@ interface Props {
   initialSection?: ExpenseModalInitialSection;
   initialDetent?: SheetDetent;
   fromHandoff?: boolean;
+  forceDirty?: boolean;
   onDismissStart?: () => void;
   onClose: () => void;
   onSaved: () => Promise<void>;
@@ -304,6 +305,7 @@ export function ExpenseModal({
   initialSection,
   initialDetent,
   fromHandoff = false,
+  forceDirty = false,
   onDismissStart,
   onClose,
   onSaved,
@@ -1380,7 +1382,8 @@ export function ExpenseModal({
     initialSnapshotRef.current = currentFormSnapshot;
   }
 
-  const hasFormChanged = currentFormSnapshot !== initialSnapshotRef.current;
+  const hasFormChanged =
+    Boolean(forceDirty) || currentFormSnapshot !== initialSnapshotRef.current;
   const hasMeaningfulNewContent =
     effectiveSubtotal > 0 ||
     title.trim().length > 0 ||
@@ -5202,7 +5205,7 @@ export function ExpenseModal({
             animate={sheetAnimate}
             exit={sheetExit}
             transition={sheetTransition}
-            className="apple-sheet-elevated apple-bottom-sheet flex max-h-[94dvh] w-full flex-col overflow-hidden rounded-t-[28px] border border-b-0 outline-none sm:max-h-[88dvh] sm:rounded-3xl sm:border-b"
+            className="apple-sheet-elevated apple-bottom-sheet flex max-h-[94dvh] w-full flex-col overflow-hidden rounded-t-[28px] border border-b-0 outline-none sm:max-h-[86dvh] sm:rounded-3xl sm:border-b"
             style={{
               background: 'var(--sheet-surface, var(--card))',
               color: 'var(--ink)',

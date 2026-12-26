@@ -27,7 +27,13 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { APPLE_EASE, RAIL_SPRING } from '../lib/motion';
+import {
+  APPLE_EASE,
+  RAIL_SPRING,
+  beginHorizontalMouseDrag,
+  endHorizontalMouseDrag,
+} from '../lib/motion';
+import { useDesktopLayout } from '../lib/useDesktopLayout';
 import { useEdgeSwipeBack } from '../lib/useEdgeSwipeBack';
 import {
   buildProxyInvoiceData,
@@ -112,6 +118,9 @@ function SwipeableTransferRow({
       if (Math.abs(dx) > Math.abs(dy) * 1.15) {
         axisRef.current = 'x';
         setDragging(true);
+        if (e.pointerType === 'mouse') {
+          beginHorizontalMouseDrag();
+        }
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
         } catch {
@@ -131,6 +140,9 @@ function SwipeableTransferRow({
   }
 
   function finishDrag(e: PointerEvent<HTMLDivElement>) {
+    if (e.pointerType === 'mouse') {
+      endHorizontalMouseDrag();
+    }
     if (axisRef.current !== 'x') {
       axisRef.current = 'none';
       return;
@@ -294,6 +306,9 @@ function SwipeablePrepayRow({
       if (Math.abs(dx) > Math.abs(dy) * 1.15) {
         axisRef.current = 'x';
         setDragging(true);
+        if (e.pointerType === 'mouse') {
+          beginHorizontalMouseDrag();
+        }
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
         } catch {
@@ -313,6 +328,9 @@ function SwipeablePrepayRow({
   }
 
   function finishDrag(e: PointerEvent<HTMLDivElement>) {
+    if (e.pointerType === 'mouse') {
+      endHorizontalMouseDrag();
+    }
     if (axisRef.current !== 'x') {
       axisRef.current = 'none';
       return;
@@ -989,6 +1007,7 @@ export function SettleTab({
 }: Props) {
   const uid = useId();
   const reducedMotion = useReducedMotion();
+  const isDesktopLayout = useDesktopLayout();
 
   const [subView, setSubView] = useState<'settle' | 'review'>(initialSubView);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -1459,7 +1478,7 @@ export function SettleTab({
           })
         }
       >
-        <div className="flex w-full min-h-[62px] items-center justify-between gap-2 pl-3.5 pr-3 sm:gap-2.5 sm:pl-4 sm:pr-3.5">
+        <div className="flex w-full min-h-[62px] items-center justify-between gap-2 pl-3.5 pr-3 transition-colors [@media(hover:hover)_and_(pointer:fine)]:hover:bg-black/[0.02] dark:[@media(hover:hover)_and_(pointer:fine)]:hover:bg-white/[0.025] sm:gap-2.5 sm:pl-4 sm:pr-3.5">
           <button
             type="button"
             aria-label={`${fromLabel} 轉給 ${toLabel} ${formatTwd(t.amountBaseMinor)} · ${statusAriaLabel}，開啟選項`}
@@ -1887,63 +1906,21 @@ export function SettleTab({
                   )}
                 </div>
               </section>
+
+              {/* Laptop & Desktop (>= lg): Sleek Export & Share CTA paired neatly under Summary Hero Card */}
+              <button
+                type="button"
+                disabled={!settlement}
+                onClick={() => setShowExportModal(true)}
+                className="btn-soft-brand hidden lg:inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl text-xs font-semibold transition active:scale-[0.99] disabled:opacity-45 cursor-pointer"
+              >
+                <Share className="h-4 w-4" />
+                <span>匯出與分享</span>
+              </button>
             </div>
 
-            {/* Right Column: Calm Vertical Flow — Pending Transfers -> Prepayments -> Bottom Owed & Paid Groups */}
+            {/* Right Column: Calm Vertical Flow — Prepayments -> Pending Transfers -> Bottom Owed & Paid Groups */}
             <div className="min-w-0 space-y-3.5 sm:space-y-4 lg:col-span-7 xl:col-span-8">
-              {/* Top Group: Active Pending Suggested Transfers */}
-              <section className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs px-0.5">
-                  <h3 className="font-semibold" style={{ color: 'var(--muted)' }}>
-                    建議轉帳 ·{' '}
-                    {!settlement || settlement.transfers.length === 0
-                      ? '共 0 筆'
-                      : pendingTransfers.length === settlement.transfers.length
-                        ? `共 ${settlement.transfers.length} 筆`
-                        : `待處理 ${pendingTransfers.length} / ${settlement.transfers.length} 筆`}
-                  </h3>
-                  {hasReceivableTransfer && (
-                    <span style={{ color: 'var(--muted)' }}>
-                      僅收款本人可左滑或點按標記
-                    </span>
-                  )}
-                </div>
-
-                {!settlement || settlement.transfers.length === 0 ? (
-                  <div
-                    className="rounded-2xl p-5 text-center text-sm"
-                    style={{
-                      background: 'var(--card)',
-                      border: '1px solid var(--border)',
-                      color: 'var(--muted)',
-                    }}
-                  >
-                    目前沒有需要結算的款項。
-                  </div>
-                ) : pendingTransfers.length === 0 ? (
-                  <div
-                    className="rounded-2xl px-4 py-3.5 text-center text-xs font-medium"
-                    style={{
-                      background: 'var(--card)',
-                      border: '1px solid var(--border)',
-                      color: 'var(--muted)',
-                    }}
-                  >
-                    所有轉帳皆已確認狀態，已歸類於下方群組。
-                  </div>
-                ) : (
-                  <div
-                    className="rounded-2xl divide-y divide-[var(--border)] overflow-hidden"
-                    style={{
-                      background: 'var(--card)',
-                      border: '1px solid var(--border)',
-                    }}
-                  >
-                    {pendingTransfers.map((t) => renderTransferRow(t, 'pending'))}
-                  </div>
-                )}
-              </section>
-
               {/* Collapsible Prepayments / Upfront Budget Disclosure Card */}
               {activeMembers.length >= 2 && (
                 <section
@@ -2100,7 +2077,9 @@ export function SettleTab({
                                     style={{ color: 'var(--muted)' }}
                                   >
                                     {hasDeletablePrepayment
-                                      ? '累計預付／公費 · 左滑可刪除'
+                                      ? isDesktopLayout
+                                        ? '累計預付／公費 · 點按列可顯示刪除'
+                                        : '累計預付／公費 · 左滑可刪除'
                                       : '累計預付／公費 · 不計入總花費'}
                                   </span>
                                   <button
@@ -2227,6 +2206,61 @@ export function SettleTab({
                 </section>
               )}
 
+              {/* Active Pending Suggested Transfers */}
+              <section className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs px-0.5">
+                  <h3 className="font-semibold" style={{ color: 'var(--muted)' }}>
+                    建議轉帳 ·{' '}
+                    {!settlement || settlement.transfers.length === 0
+                      ? '共 0 筆'
+                      : pendingTransfers.length === settlement.transfers.length
+                        ? `共 ${settlement.transfers.length} 筆`
+                        : `待處理 ${pendingTransfers.length} / ${settlement.transfers.length} 筆`}
+                  </h3>
+                  {hasReceivableTransfer && (
+                    <span style={{ color: 'var(--muted)' }}>
+                      {isDesktopLayout
+                        ? '僅收款本人可點按標記狀態'
+                        : '僅收款本人可左滑或點按標記'}
+                    </span>
+                  )}
+                </div>
+
+                {!settlement || settlement.transfers.length === 0 ? (
+                  <div
+                    className="rounded-2xl p-5 text-center text-sm"
+                    style={{
+                      background: 'var(--card)',
+                      border: '1px solid var(--border)',
+                      color: 'var(--muted)',
+                    }}
+                  >
+                    目前沒有需要結算的款項。
+                  </div>
+                ) : pendingTransfers.length === 0 ? (
+                  <div
+                    className="rounded-2xl px-4 py-3.5 text-center text-xs font-medium"
+                    style={{
+                      background: 'var(--card)',
+                      border: '1px solid var(--border)',
+                      color: 'var(--muted)',
+                    }}
+                  >
+                    所有轉帳皆已確認狀態，已歸類於下方群組。
+                  </div>
+                ) : (
+                  <div
+                    className="rounded-2xl divide-y divide-[var(--border)] overflow-hidden"
+                    style={{
+                      background: 'var(--card)',
+                      border: '1px solid var(--border)',
+                    }}
+                  >
+                    {pendingTransfers.map((t) => renderTransferRow(t, 'pending'))}
+                  </div>
+                )}
+              </section>
+
               {/* Bottom Group 1: Confirmed Owed / Borrowed (✕ 已借款) */}
               {owedTransfers.length > 0 && (
                 <section className="space-y-2">
@@ -2276,8 +2310,8 @@ export function SettleTab({
               )}
             </div>
 
-            {/* Single Unified Export & Share Trigger Button at Bottom */}
-            <div className="lg:col-span-12">
+            {/* Single Unified Export & Share Trigger Button at Bottom (Mobile & Tablet 1-column layout) */}
+            <div className="lg:hidden">
               <button
                 type="button"
                 disabled={!settlement}

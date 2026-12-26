@@ -10,6 +10,10 @@ import {
 } from 'react';
 import { useReducedMotion } from 'motion/react';
 import { Pencil, Trash2 } from 'lucide-react';
+import {
+  beginHorizontalMouseDrag,
+  endHorizontalMouseDrag,
+} from '../lib/motion';
 
 interface Props {
   onEdit: () => void;
@@ -75,6 +79,19 @@ export function SwipeableEditItemRow({
   const didSwipeRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
   const capturedPointerIdRef = useRef<number | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const swipeDisabledRef = useRef(swipeDisabled);
+  swipeDisabledRef.current = swipeDisabled;
+  const wheelStateRef = useRef({
+    axis: 'none' as 'none' | 'x' | 'y',
+    startOffset: 0,
+    accDx: 0,
+    peakAbs: 0,
+    lastAbs: 0,
+    lastTs: 0,
+    snapped: false,
+    settleTimer: null as number | null,
+  });
 
   // Parallel touch guard so horizontal swipes stop propagation immediately on touchmove/touchend
   const touchGuardRef = useRef({
@@ -156,6 +173,127 @@ export function SwipeableEditItemRow({
       snapTo(0);
     }
   }, [swipeDisabled, revealed, snapTo]);
+
+  // Trackpad 2-Finger Left-Swipe Support when single-page row swipe is active (`!swipeDisabled`)
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+
+    const finishWheel = () => {
+      const ws = wheelStateRef.current;
+      if (ws.settleTimer !== null) {
+        window.clearTimeout(ws.settleTimer);
+        ws.settleTimer = null;
+      }
+      ws.snapped = true;
+      const finalX =
+        rafRef.current !== null ? pendingOffsetRef.current : offsetRef.current;
+      if (ws.startOffset < -20) {
+        snapTo(
+          finalX > -RIGHT_ACTION_WIDTH + SNAP_THRESHOLD
+            ? 0
+            : -RIGHT_ACTION_WIDTH
+        );
+      } else {
+        snapTo(finalX <= -SNAP_THRESHOLD ? -RIGHT_ACTION_WIDTH : 0);
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || swipeDisabledRef.current) return;
+      const ws = wheelStateRef.current;
+      const now = performance.now();
+      const mult = e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? 240 : 1;
+      const dx = -e.deltaX * mult;
+      const dy = e.deltaY * mult;
+
+      if (now - ws.lastTs > 140) {
+        if (ws.settleTimer !== null) {
+          window.clearTimeout(ws.settleTimer);
+          ws.settleTimer = null;
+        }
+        ws.axis = 'none';
+        ws.accDx = 0;
+        ws.peakAbs = 0;
+        ws.lastAbs = 0;
+        ws.snapped = false;
+        ws.startOffset = offsetRef.current;
+      }
+      ws.lastTs = now;
+
+      if (ws.axis === 'none') {
+        if (Math.abs(dx) < 1.5 && Math.abs(dy) < 1.5) return;
+        if (
+          Math.abs(dx) > Math.abs(dy) * 1.2 &&
+          (dx < 0 || ws.startOffset < -1)
+        ) {
+          ws.axis = 'x';
+          ws.startOffset = offsetRef.current;
+          ws.accDx = 0;
+          ws.peakAbs = 0;
+          ws.snapped = false;
+        } else {
+          ws.axis = 'y';
+          return;
+        }
+      }
+
+      if (ws.axis !== 'x') return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      const absDx = Math.abs(dx);
+      if (ws.snapped) {
+        const reversed =
+          (dx > 1.5 && ws.accDx < 0) || (dx < -1.5 && ws.accDx > 0);
+        const freshSpike = absDx > Math.max(14, ws.lastAbs * 1.5);
+        if (reversed || freshSpike) {
+          ws.snapped = false;
+          ws.startOffset = offsetRef.current;
+          ws.accDx = 0;
+          ws.peakAbs = 0;
+        } else {
+          ws.lastAbs = absDx;
+          return;
+        }
+      }
+
+      ws.lastAbs = absDx;
+      ws.peakAbs = Math.max(ws.peakAbs, absDx);
+      ws.accDx += dx;
+
+      const liveX = clampOffset(ws.startOffset + ws.accDx);
+      scheduleOffset(liveX);
+
+      if (ws.settleTimer !== null) {
+        window.clearTimeout(ws.settleTimer);
+        ws.settleTimer = null;
+      }
+
+      const hitStop =
+        (ws.startOffset < -10 && liveX >= 0) || liveX <= -RIGHT_ACTION_WIDTH;
+      const enteredDecay =
+        Math.abs(ws.accDx) >= SNAP_THRESHOLD &&
+        ws.peakAbs >= 8 &&
+        absDx < ws.peakAbs * 0.35;
+
+      if (hitStop || enteredDecay) {
+        finishWheel();
+      } else {
+        ws.settleTimer = window.setTimeout(finishWheel, 110);
+      }
+    };
+
+    root.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      root.removeEventListener('wheel', onWheel);
+      if (wheelStateRef.current.settleTimer !== null) {
+        window.clearTimeout(wheelStateRef.current.settleTimer);
+        wheelStateRef.current.settleTimer = null;
+      }
+    };
+  }, [scheduleOffset, snapTo]);
 
   function handleTouchStart(e: TouchEvent<HTMLDivElement>) {
     if (swipeDisabled || e.touches.length !== 1) return;
@@ -248,6 +386,9 @@ export function SwipeableEditItemRow({
       ) {
         axisRef.current = 'x';
         didSwipeRef.current = true;
+        if (e.pointerType === 'mouse') {
+          beginHorizontalMouseDrag();
+        }
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
           capturedPointerIdRef.current = e.pointerId;
@@ -275,6 +416,9 @@ export function SwipeableEditItemRow({
   }
 
   function finishDrag(e: PointerEvent<HTMLDivElement>) {
+    if (e.pointerType === 'mouse') {
+      endHorizontalMouseDrag();
+    }
     if (activePointerIdRef.current !== e.pointerId) return;
     activePointerIdRef.current = null;
 
@@ -337,6 +481,9 @@ export function SwipeableEditItemRow({
 
   return (
     <div
+      ref={rootRef}
+      data-swipe-row-enabled={!swipeDisabled ? 'true' : undefined}
+      onDragStart={(e) => e.preventDefault()}
       className="group relative overflow-hidden rounded-2xl select-none"
       style={{ background: 'var(--subtle)' }}
     >

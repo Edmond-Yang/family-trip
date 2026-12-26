@@ -19,6 +19,7 @@ import type {
 } from '@simplewebauthn/browser';
 import {
   AlertTriangle,
+  BookOpen,
   Calculator,
   Camera,
   Check,
@@ -33,6 +34,7 @@ import {
   HelpCircle,
   KeyRound,
   Loader2,
+  Lock,
   LogOut,
   Mic,
   Monitor,
@@ -45,6 +47,7 @@ import {
   Scale,
   Search,
   Settings,
+  Share,
   ShoppingBag,
   Sparkles,
   Square,
@@ -111,15 +114,19 @@ import {
   type SheetDetent,
 } from './lib/useSheetSwipeDismiss';
 import { blobToDataUrl, pickSupportedAudioMimeType } from './lib/speech';
+import type { ShareImagePage } from './lib/share-image-utils';
 import {
   DEFAULT_SYNC_PREFS,
   formatForeign,
   formatShortVersionId,
+  formatTimeOnly,
   formatTwd,
+  isExpensePreTrip,
   type AuthStatus,
   type BackgroundSyncPrefs,
   type ExpenseDraftPrefill,
   type ExpenseRecord,
+  type ProposedExpenseEdit,
   type SettlementResponse,
   type TripDetail,
   type TripMember,
@@ -133,11 +140,14 @@ const APP_BUILD_ID =
 
 // Route- & Modal-level code splitting for faster mobile initial load,
 // paired with idle post-auth chunk prefetch so tabs and modals open with 0ms chunk wait.
+const loadAiExpenseEditConfirmModal = () =>
+  import('./components/AiExpenseEditConfirmModal');
 const loadAvatarPickerModal = () => import('./components/AvatarPickerModal');
 const loadBatchDraftsModal = () => import('./components/BatchDraftsModal');
 const loadExpenseDetailModal = () => import('./components/ExpenseDetailModal');
 const loadExpenseModal = () => import('./components/ExpenseModal');
 const loadFamilyTab = () => import('./components/FamilyTab');
+const loadFeatureGuideModal = () => import('./components/FeatureGuideModal');
 const loadJoinRoomQrModal = () => import('./components/JoinRoomQrModal');
 const loadOnboardingTour = () => import('./components/OnboardingTour');
 const loadPersonalSettingsModal = () =>
@@ -146,8 +156,15 @@ const loadPriceCalcModal = () => import('./components/PriceCalcModal');
 const loadReceiptCaptureModal = () =>
   import('./components/ReceiptCaptureModal');
 const loadSettleTab = () => import('./components/SettleTab');
+const loadShareImagePreviewModal = () =>
+  import('./components/ShareImagePreviewModal');
 const loadTranslateTab = () => import('./components/TranslateTab');
 
+const AiExpenseEditConfirmModal = lazy(() =>
+  loadAiExpenseEditConfirmModal().then((m) => ({
+    default: m.AiExpenseEditConfirmModal,
+  }))
+);
 const AvatarPickerModal = lazy(() =>
   loadAvatarPickerModal().then((m) => ({
     default: m.AvatarPickerModal,
@@ -171,6 +188,12 @@ const ExpenseModal = lazy(() =>
 const FamilyTab = lazy(() =>
   loadFamilyTab().then((m) => ({ default: m.FamilyTab }))
 );
+const FeatureGuideModal = lazy(() =>
+  loadFeatureGuideModal().then((m) => ({
+    default: m.FeatureGuideModal,
+  }))
+);
+import type { FeatureGuideJumpTarget } from './components/FeatureGuideModal';
 const JoinRoomQrModal = lazy(() =>
   loadJoinRoomQrModal().then((m) => ({
     default: m.JoinRoomQrModal,
@@ -199,6 +222,11 @@ const ReceiptCaptureModal = lazy(() =>
 );
 const SettleTab = lazy(() =>
   loadSettleTab().then((m) => ({ default: m.SettleTab }))
+);
+const ShareImagePreviewModal = lazy(() =>
+  loadShareImagePreviewModal().then((m) => ({
+    default: m.ShareImagePreviewModal,
+  }))
 );
 const TranslateTab = lazy(() =>
   loadTranslateTab().then((m) => ({ default: m.TranslateTab }))
@@ -242,6 +270,7 @@ function getExpenseInvolvedUserIds(
   }
   // Personal/private expenses belong strictly to their owner — never match stale split arrays
   if (exp.status === 'personal') {
+    if (exp.createdBy) ids.add(exp.createdBy);
     return ids;
   }
 
@@ -559,6 +588,7 @@ function MobileProfileSheet({
   onOpenPersonalSettings,
   onOpenCreateTrip,
   onOpenJoinRoom,
+  onOpenFeatureGuide,
   onStartTour,
   onLogout,
   onCopyVersion,
@@ -575,6 +605,7 @@ function MobileProfileSheet({
   onOpenPersonalSettings: () => void;
   onOpenCreateTrip: () => void;
   onOpenJoinRoom: () => void;
+  onOpenFeatureGuide: () => void;
   onStartTour: () => void;
   onLogout: () => void;
   onCopyVersion: (fullId: string) => void;
@@ -803,9 +834,30 @@ function MobileProfileSheet({
                 <div
                   role="radiogroup"
                   aria-label="外觀模式"
-                  className="grid grid-cols-3 gap-1 rounded-xl p-[3px]"
+                  className="relative grid grid-cols-3 rounded-xl p-[3px]"
                   style={{ background: 'var(--subtle)' }}
                 >
+                  <motion.span
+                    aria-hidden="true"
+                    initial={false}
+                    animate={{
+                      x: `${
+                        (themeMode === 'light'
+                          ? 1
+                          : themeMode === 'dark'
+                            ? 2
+                            : 0) * 100
+                      }%`,
+                    }}
+                    transition={
+                      reducedMotion ? { duration: 0.01 } : RAIL_SPRING
+                    }
+                    className="pointer-events-none absolute top-[3px] bottom-[3px] left-[3px] w-[calc((100%-6px)/3)] rounded-lg"
+                    style={{
+                      background: 'var(--card)',
+                      boxShadow: '0 1px 2px rgba(0,0,0,0.08)',
+                    }}
+                  />
                   {(
                     [
                       { id: 'system', label: '系統', Icon: Monitor },
@@ -821,16 +873,10 @@ function MobileProfileSheet({
                         role="radio"
                         aria-checked={active}
                         onClick={() => onChangeThemeMode(id)}
-                        className="relative inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-semibold whitespace-nowrap transition cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
-                        style={
-                          active
-                            ? {
-                                background: 'var(--card)',
-                                color: 'var(--ink)',
-                                boxShadow: '0 1px 2px rgba(0,0,0,0.08)',
-                              }
-                            : { color: 'var(--muted)' }
-                        }
+                        className="relative z-10 inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-semibold whitespace-nowrap transition-colors duration-150 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:inset-x-0"
+                        style={{
+                          color: active ? 'var(--ink)' : 'var(--muted)',
+                        }}
                       >
                         <Icon className="h-3.5 w-3.5 shrink-0" />
                         <span>{label}</span>
@@ -872,6 +918,19 @@ function MobileProfileSheet({
             >
               <button
                 type="button"
+                onClick={() => handoffTo(onOpenFeatureGuide)}
+                className="flex min-h-[46px] w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium active:opacity-80 cursor-pointer"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <BookOpen
+                  className="h-5 w-5 shrink-0"
+                  style={{ color: 'var(--muted)' }}
+                />
+                <span>功能一覽</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => closeThen(onStartTour, true)}
                 className="flex min-h-[46px] w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium active:opacity-80 cursor-pointer"
                 style={{ borderColor: 'var(--border)' }}
@@ -880,7 +939,7 @@ function MobileProfileSheet({
                   className="h-5 w-5 shrink-0"
                   style={{ color: 'var(--muted)' }}
                 />
-                <span>新手導覽</span>
+                <span>快速導覽</span>
               </button>
 
               <button
@@ -894,9 +953,9 @@ function MobileProfileSheet({
               </button>
             </div>
 
-            {/* Subtle Build & Worker Version Footer */}
+            {/* Subtle Build & Worker Version Footer (Single-Line Non-Wrapping) */}
             <div
-              className="flex items-center justify-between gap-2 px-2 pt-0.5 text-[11px] tabular-nums"
+              className="flex items-center justify-between gap-2 px-2 pt-0.5 text-[11px] tabular-nums whitespace-nowrap"
               style={{ color: 'var(--muted)' }}
             >
               <button
@@ -904,7 +963,7 @@ function MobileProfileSheet({
                 onClick={() =>
                   onCopyVersion(workerVersionId || APP_BUILD_ID)
                 }
-                className="relative inline-flex min-w-0 items-center gap-1.5 font-mono transition active:opacity-70 cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1"
+                className="relative inline-flex min-w-0 items-center gap-1 whitespace-nowrap transition active:opacity-70 cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1"
                 aria-label="複製版本代碼"
               >
                 <span className="truncate">
@@ -1419,6 +1478,7 @@ export default function App() {
   const scrubProgressRef = useRef(0);
   const scrubSettlingRef = useRef(false);
   const scrubTargetTabRef = useRef<ActiveTab | null>(null);
+  const ledgerSearchCollapseRef = useRef<HTMLDivElement | null>(null);
   const ledgerSearchBoxRef = useRef<HTMLDivElement | null>(null);
   const ledgerSearchToggleRef = useRef<HTMLButtonElement | null>(null);
 
@@ -1877,15 +1937,7 @@ export default function App() {
     tripId: string;
     tripName: string;
   } | null>(null);
-  const [authGateTab, setAuthGateTab] = useState<'login' | 'register'>(() => {
-    try {
-      return localStorage.getItem('ft_known_device_user') === '1'
-        ? 'login'
-        : 'register';
-    } catch {
-      return 'register';
-    }
-  });
+  const [authGateTab, setAuthGateTab] = useState<'login' | 'register'>('login');
 
   const markDeviceKnownUser = useCallback(() => {
     try {
@@ -2004,6 +2056,10 @@ export default function App() {
   const [ledgerSearchTags, setLedgerSearchTags] = useState<LedgerSearchTag[]>(
     []
   );
+  const [externalAiAskRequest, setExternalAiAskRequest] = useState<{
+    id: number;
+    prompt: string;
+  } | null>(null);
   const ledgerSearchInputRef = useRef<HTMLInputElement | null>(null);
   const resumePersonalSettingsAfterAvatarRef = useRef(false);
   const [prefillDraft, setPrefillDraft] = useState<ExpenseDraftPrefill | null>(
@@ -2049,10 +2105,21 @@ export default function App() {
   const quickTimerRef = useRef<number | null>(null);
   const [receiptCaptureOpen, setReceiptCaptureOpen] = useState(false);
   const [priceCalcOpen, setPriceCalcOpen] = useState(false);
-  const [ledgerView, setLedgerView] = useState<'all' | 'my_paid'>('all');
+  const [ledgerView, setLedgerView] = useState<'all' | 'mine' | 'my_paid'>('all');
   const [myPaidFilter, setMyPaidFilter] = useState<
     'all' | 'unreconciled' | 'pending'
   >('all');
+  const [expandedMyExpenseIds, setExpandedMyExpenseIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [sharingMyExpenses, setSharingMyExpenses] = useState(false);
+  const [sharingMyExpensesPreview, setSharingMyExpensesPreview] =
+    useState(false);
+  const [myExpensesPreview, setMyExpensesPreview] = useState<{
+    pages: ShareImagePage[];
+    title: string;
+    subtitle?: string;
+  } | null>(null);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [personalSettingsOpen, setPersonalSettingsOpen] = useState(false);
   const [personalSettingsSection, setPersonalSettingsSection] =
@@ -2226,6 +2293,12 @@ export default function App() {
       if (!(target instanceof Node)) return;
       if (ledgerSearchBoxRef.current?.contains(target)) return;
       if (ledgerSearchToggleRef.current?.contains(target)) return;
+      if (
+        document.activeElement instanceof HTMLElement &&
+        ledgerSearchCollapseRef.current?.contains(document.activeElement)
+      ) {
+        document.activeElement.blur();
+      }
       setLedgerSearchOpen(false);
     };
     document.addEventListener('pointerdown', onOutsidePointerDown, true);
@@ -2292,6 +2365,15 @@ export default function App() {
     };
   }, [keyboardOpen, isCompactNavViewport, clearKeyboardBlurTimer]);
   const [tourOpen, setTourOpen] = useState(false);
+  const [featureGuideOpen, setFeatureGuideOpen] = useState(false);
+  const [pendingAiEditProposal, setPendingAiEditProposal] =
+    useState<ProposedExpenseEdit | null>(null);
+  const [editingProposalId, setEditingProposalId] = useState<string | null>(
+    null
+  );
+  const [appliedProposalIds, setAppliedProposalIds] = useState<Set<string>>(
+    () => new Set()
+  );
   const [tourPromptDismissed, setTourPromptDismissed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('ft_tour_done_v1') === '1';
@@ -2351,6 +2433,16 @@ export default function App() {
   const refreshAuthAndTrips = useCallback(async (): Promise<AuthStatus | null> => {
     try {
       setAuthLoadError(null);
+      let shouldSpeculateTrips = false;
+      try {
+        shouldSpeculateTrips =
+          localStorage.getItem('ft_known_device_user') === '1';
+      } catch {
+        // ignore storage errors
+      }
+      const speculativeTripsPromise = shouldSpeculateTrips
+        ? fetch('/api/trips').catch(() => null)
+        : null;
       const res = await fetch('/api/auth/status');
       if (!res.ok) {
         throw new Error(`伺服器暫時無回應 · ${res.status}`);
@@ -2359,7 +2451,11 @@ export default function App() {
       setAuthStatus(data);
       if (data.authenticated) {
         markDeviceKnownUser();
-        const tripRes = await fetch('/api/trips');
+        const specRes = speculativeTripsPromise
+          ? await speculativeTripsPromise
+          : null;
+        const tripRes =
+          specRes && specRes.ok ? specRes : await fetch('/api/trips');
         if (!tripRes.ok) {
           throw new Error(`載入帳本列表失敗 · ${tripRes.status}`);
         }
@@ -3224,7 +3320,10 @@ export default function App() {
     }
   }
 
-  async function handleLogin() {
+  async function handleLogin(
+    joinInviteOnSuccess?: boolean | React.MouseEvent
+  ) {
+    const shouldJoinInvite = joinInviteOnSuccess === true;
     setBusy(true);
     setNotice(null);
     try {
@@ -3258,13 +3357,23 @@ export default function App() {
         throw new Error(verData.error || '登入失敗');
       }
       markDeviceKnownUser();
-      if (inviteToken) {
+      const pendingJoinToken =
+        shouldJoinInvite &&
+        inviteToken &&
+        invitePreview?.purpose !== 'rebind_passkey'
+          ? inviteToken
+          : null;
+      if (inviteToken && !pendingJoinToken) {
         window.history.replaceState({}, '', '/');
         setInviteToken(null);
         setInvitePreview(null);
       }
       setZeroTripMode('choose');
-      await refreshAuthAndTrips();
+      if (pendingJoinToken) {
+        await handleJoinRoomByToken(pendingJoinToken);
+      } else {
+        await refreshAuthAndTrips();
+      }
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '登入過程發生錯誤');
     } finally {
@@ -3325,7 +3434,18 @@ export default function App() {
       setZeroTripMode('choose');
       await refreshAuthAndTrips();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : '註冊過程發生錯誤');
+      if (
+        err instanceof Error &&
+        (err.name === 'InvalidStateError' ||
+          /InvalidStateError|previously registered|already registered/i.test(
+            err.message
+          ))
+      ) {
+        setAuthGateTab('login');
+        setNotice('此裝置已有同步的 Passkey，已為你切換至「登入」');
+      } else {
+        setNotice(err instanceof Error ? err.message : '註冊過程發生錯誤');
+      }
     } finally {
       setBusy(false);
     }
@@ -3406,7 +3526,9 @@ export default function App() {
           ))
       ) {
         setNotice(
-          '此裝置已有同步的 Passkey，請改點「以現有 Passkey 直接登入」即可'
+          invitePreview?.purpose === 'rebind_passkey'
+            ? '此裝置已有同步的 Passkey，請改點「以現有 Passkey 直接登入」即可'
+            : '此裝置已有同步的 Passkey，請改點下方「已有帳號？以現有 Passkey 登入並加入」'
         );
       } else {
         setNotice(err instanceof Error ? err.message : '邀請處理失敗');
@@ -3542,7 +3664,7 @@ export default function App() {
         setNotice(
           purpose === 'rebind_passkey'
             ? `已產生 ${durLabel} 一次性換機重綁 QR Code`
-            : `已產生 ${durLabel} 房間邀請 QR Code`
+            : `已產生 ${durLabel} 帳本邀請 QR Code`
         );
       }
       return true;
@@ -3731,7 +3853,7 @@ export default function App() {
   async function handleJoinRoomByToken(rawInput: string): Promise<boolean> {
     const trimmed = rawInput.trim();
     if (!trimmed) {
-      setNotice('請掃描房間 QR Code 或貼上邀請連結');
+      setNotice('請掃描帳本 QR Code 或貼上邀請連結');
       return false;
     }
     let token = trimmed;
@@ -3759,7 +3881,7 @@ export default function App() {
         error?: string;
       };
       if (!res.ok || !data.ok) {
-        throw new Error(data.error || '加入房間失敗');
+        throw new Error(data.error || '加入帳本失敗');
       }
       window.history.replaceState({}, '', '/');
       setInviteToken(null);
@@ -3778,14 +3900,14 @@ export default function App() {
         if (data.tripId) {
           setPendingRoomJoin({
             tripId: data.tripId,
-            tripName: data.tripName || '行程帳本',
+            tripName: data.tripName || '帳本',
           });
         }
         setNotice(`已申請加入「${data.tripName}」，核准後會自動跳轉`);
       }
       return true;
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : '加入房間失敗');
+      setNotice(err instanceof Error ? err.message : '加入帳本失敗');
       return false;
     } finally {
       setBusy(false);
@@ -4417,9 +4539,9 @@ export default function App() {
       box.scrollHeight
     );
     const effectiveBottom = boxRect.top + fullBoxHeight;
-    const toggleHeaderEl = box.parentElement?.previousElementSibling as
-      | HTMLElement
-      | null;
+    const toggleHeaderEl = (box.closest('[data-ledger-search-collapse]')
+      ?.previousElementSibling ??
+      box.parentElement?.previousElementSibling) as HTMLElement | null;
     const anchorTop = toggleHeaderEl
       ? Math.min(boxRect.top, toggleHeaderEl.getBoundingClientRect().top)
       : boxRect.top;
@@ -4512,6 +4634,58 @@ export default function App() {
     });
   }, [clearLedgerSearchScrollTimers, scrollLedgerSearchIntoView]);
 
+  const isLedgerSearchVisible = ledgerSearchOpen || hasActiveLedgerSearch;
+
+  // Synchronous user-gesture search opener: unlocks DOM attributes & expands grid row
+  // BEFORE calling input.focus() so iPhone/iPad Safari summons the virtual keyboard
+  // immediately and Laptop/Desktop browsers place the blinking caret on the first click.
+  const openAndFocusLedgerSearch = useCallback(() => {
+    const collapseEl = ledgerSearchCollapseRef.current;
+    if (collapseEl) {
+      collapseEl.removeAttribute('inert');
+      collapseEl.removeAttribute('aria-hidden');
+      collapseEl.classList.remove('pointer-events-none');
+      collapseEl.style.gridTemplateRows = '1fr';
+      collapseEl.style.opacity = '1';
+      void collapseEl.offsetHeight;
+    }
+    const inputEl = ledgerSearchInputRef.current;
+    if (inputEl) {
+      inputEl.tabIndex = 0;
+      inputEl.focus({ preventScroll: true });
+    }
+    setLedgerSearchOpen(true);
+    scheduleLedgerSearchScroll();
+  }, [scheduleLedgerSearchScroll]);
+
+  useLayoutEffect(() => {
+    if (!ledgerSearchOpen) return;
+    const ensureFocused = () => {
+      const el = ledgerSearchInputRef.current;
+      if (el && document.activeElement !== el) {
+        el.focus({ preventScroll: true });
+      }
+    };
+    ensureFocused();
+    const rafId = window.requestAnimationFrame(ensureFocused);
+    const timerId = window.setTimeout(ensureFocused, 60);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
+  }, [ledgerSearchOpen]);
+
+  useLayoutEffect(() => {
+    if (isLedgerSearchVisible) return;
+    if (
+      typeof document !== 'undefined' &&
+      document.activeElement instanceof HTMLElement &&
+      ledgerSearchCollapseRef.current?.contains(document.activeElement)
+    ) {
+      document.activeElement.blur();
+    }
+  }, [isLedgerSearchVisible]);
+
   // Keep the entire search card (including bottom clickable suggestion chips) in view
   // whenever the card expands/grows or the mobile virtual keyboard finishes sliding up.
   useEffect(() => {
@@ -4555,6 +4729,37 @@ export default function App() {
     setLedgerSearchTags([]);
     setLedgerSearchQuery('');
   }, []);
+
+  const activeLedgerSearchSummary = useMemo(() => {
+    const parts = [
+      ...ledgerSearchTags.map((t) =>
+        t.kind === 'proxy'
+          ? `代購 ${t.label}`
+          : t.kind === 'member'
+            ? t.label
+            : t.label
+      ),
+      ledgerSearchQuery.trim(),
+    ].filter(Boolean);
+    return parts.join(' · ').slice(0, 36);
+  }, [ledgerSearchTags, ledgerSearchQuery]);
+
+  const askAiForActiveLedgerSearch = useCallback(() => {
+    const summary = activeLedgerSearchSummary.trim();
+    if (!summary) return;
+    clearLedgerSearchScrollTimers();
+    ledgerSearchInputRef.current?.blur();
+    setLedgerSearchOpen(false);
+    setExternalAiAskRequest({
+      id: Date.now(),
+      prompt: `請幫我在這趟帳本明細裡找跟「${summary}」相關的消費品項（包含同義詞或品牌名）、購買店家、金額與分攤對象。`,
+    });
+    handleTabSelect('ai');
+  }, [
+    activeLedgerSearchSummary,
+    clearLedgerSearchScrollTimers,
+    handleTabSelect,
+  ]);
 
   const matchesActiveLedgerSearch = useCallback(
     (exp: ExpenseRecord) => {
@@ -4780,6 +4985,274 @@ export default function App() {
       .reduce((sum, e) => sum + (e.breakdown?.finalBaseTotalMinor ?? 0), 0);
     return groupOwed + personalSpend;
   }, [authStatus?.user?.id, myBalance?.totalOwedBase, expenses]);
+
+  const mySpendRows = useMemo(() => {
+    const uid = authStatus?.user?.id;
+    if (!uid) return [];
+    const list: Array<{
+      exp: ExpenseRecord;
+      myOwedBase: number;
+      myOwedForeign: number;
+      isPersonal: boolean;
+      myItems: Array<{
+        id: string;
+        label: string;
+        myForeignMinor: number;
+        shareCount: number;
+      }>;
+    }> = [];
+
+    for (const exp of expenses) {
+      const isPersonal = exp.status === 'personal' && exp.createdBy === uid;
+      let myOwedBase = 0;
+      let myOwedForeign = 0;
+      let participantCount = 1;
+
+      if (isPersonal) {
+        myOwedBase =
+          exp.breakdown?.finalBaseTotalMinor ??
+          Math.round(exp.subtotalMinor * exp.fxRate);
+        myOwedForeign = exp.breakdown?.netForeignMinor ?? exp.subtotalMinor;
+      } else if (exp.status === 'settled_split' && exp.breakdown) {
+        const mySplit = exp.breakdown.splits.find((s) => s.userId === uid);
+        if (!mySplit || mySplit.owedBaseMinor <= 0) continue;
+        myOwedBase = mySplit.owedBaseMinor;
+        myOwedForeign = mySplit.owedForeignMinor;
+        participantCount = Math.max(1, exp.breakdown.splits.length);
+      } else {
+        continue;
+      }
+
+      if (myOwedBase <= 0) continue;
+
+      const myItems: Array<{
+        id: string;
+        label: string;
+        myForeignMinor: number;
+        shareCount: number;
+      }> = [];
+
+      if (exp.items && exp.items.length > 0) {
+        if (isPersonal) {
+          for (const it of exp.items) {
+            myItems.push({
+              id: it.id,
+              label: it.translatedLabel || it.label,
+              myForeignMinor: it.amountMinor,
+              shareCount: 1,
+            });
+          }
+        } else if (exp.splitMode === 'itemized') {
+          for (const it of exp.items) {
+            if (!it.participantIds.includes(uid)) continue;
+            const sc = Math.max(1, it.participantIds.length);
+            myItems.push({
+              id: it.id,
+              label: it.translatedLabel || it.label,
+              myForeignMinor: Math.round(it.amountMinor / sc),
+              shareCount: sc,
+            });
+          }
+        } else if (exp.splitMode === 'equal') {
+          for (const it of exp.items) {
+            myItems.push({
+              id: it.id,
+              label: it.translatedLabel || it.label,
+              myForeignMinor: Math.round(it.amountMinor / participantCount),
+              shareCount: participantCount,
+            });
+          }
+        }
+      }
+
+      list.push({
+        exp,
+        myOwedBase,
+        myOwedForeign,
+        isPersonal,
+        myItems,
+      });
+    }
+
+    list.sort((a, b) =>
+      (b.exp.spentAt || '').localeCompare(a.exp.spentAt || '')
+    );
+    return list;
+  }, [expenses, authStatus?.user?.id]);
+
+  const mySpendStats = useMemo(() => {
+    let totalTwd = 0;
+    let groupTwd = 0;
+    let personalTwd = 0;
+    let personalCount = 0;
+    for (const row of mySpendRows) {
+      totalTwd += row.myOwedBase;
+      if (row.isPersonal) {
+        personalTwd += row.myOwedBase;
+        personalCount += 1;
+      } else {
+        groupTwd += row.myOwedBase;
+      }
+    }
+    return { totalTwd, groupTwd, personalTwd, personalCount };
+  }, [mySpendRows]);
+
+  const filteredMySpendRows = useMemo(
+    () =>
+      hasActiveLedgerSearch
+        ? mySpendRows.filter((row) => matchesActiveLedgerSearch(row.exp))
+        : mySpendRows,
+    [mySpendRows, hasActiveLedgerSearch, matchesActiveLedgerSearch]
+  );
+
+  const filteredMySpendTotalTwd = useMemo(
+    () => filteredMySpendRows.reduce((sum, row) => sum + row.myOwedBase, 0),
+    [filteredMySpendRows]
+  );
+
+  const filteredMySpendGroups = useMemo(() => {
+    const tripStart = activeTrip?.startDate ?? null;
+    const preTripRows: typeof filteredMySpendRows = [];
+    const dateMap = new Map<
+      string,
+      {
+        key: string;
+        label: string;
+        totalTwd: number;
+        rows: typeof filteredMySpendRows;
+      }
+    >();
+    for (const row of filteredMySpendRows) {
+      if (isExpensePreTrip(row.exp, tripStart)) {
+        preTripRows.push(row);
+        continue;
+      }
+      const dateKey = (row.exp.spentAt || '').slice(0, 10) || '未標日期';
+      const entry = dateMap.get(dateKey) ?? {
+        key: dateKey,
+        label: formatDateGroupLabel(dateKey),
+        totalTwd: 0,
+        rows: [],
+      };
+      entry.totalTwd += row.myOwedBase;
+      entry.rows.push(row);
+      dateMap.set(dateKey, entry);
+    }
+    const result = Array.from(dateMap.values()).sort((a, b) =>
+      b.key.localeCompare(a.key)
+    );
+    if (preTripRows.length > 0) {
+      result.push({
+        key: 'pre-trip',
+        label: '行前準備',
+        totalTwd: preTripRows.reduce((sum, r) => sum + r.myOwedBase, 0),
+        rows: preTripRows,
+      });
+    }
+    return result;
+  }, [filteredMySpendRows, activeTrip?.startDate]);
+
+  const handleShareMyExpenses = useCallback(async () => {
+    if (sharingMyExpenses || mySpendRows.length === 0) return;
+    setSharingMyExpenses(true);
+    try {
+      const uid = authStatus?.user?.id;
+      const myName =
+        (uid ? memberNameMap.get(uid) : null) ||
+        authStatus?.user?.displayName ||
+        '我';
+      const tripTitle = activeTrip?.name?.trim() || '旅遊花費';
+      const [{ renderMyExpensesCardImages }] = await Promise.all([
+        import('./lib/my-expenses-share'),
+        loadShareImagePreviewModal(),
+      ]);
+      const pages = await renderMyExpensesCardImages({
+        tripName: tripTitle,
+        userName: myName,
+        totalBaseMinor: mySpendStats.totalTwd,
+        dark: theme === 'dark',
+        filenameBase: `${tripTitle}-我的消費.jpg`,
+        rows: mySpendRows.map((row) => ({
+          title: row.exp.title,
+          dateLabel: isExpensePreTrip(row.exp, activeTrip?.startDate)
+            ? '行前'
+            : (row.exp.spentAt || '').slice(5, 10),
+          category: row.exp.category,
+          currency: row.exp.currency,
+          myBaseMinor: row.myOwedBase,
+          isPersonal: row.isPersonal,
+          items: row.myItems.map((it) => ({
+            label: it.label,
+            myForeignMinor: it.myForeignMinor,
+            shareCount: it.shareCount,
+          })),
+        })),
+      });
+      setMyExpensesPreview({
+        pages,
+        title: '我的消費明細',
+        subtitle:
+          pages.length > 1
+            ? `共 ${mySpendRows.length} 筆 · 分為 ${pages.length} 張高畫質圖卡`
+            : undefined,
+      });
+    } catch {
+      setNotice('產生我的消費圖卡失敗，請稍後再試');
+    } finally {
+      setSharingMyExpenses(false);
+    }
+  }, [
+    sharingMyExpenses,
+    mySpendRows,
+    mySpendStats.totalTwd,
+    authStatus?.user?.id,
+    authStatus?.user?.displayName,
+    memberNameMap,
+    activeTrip?.name,
+    activeTrip?.startDate,
+    theme,
+  ]);
+
+  const handleShareMyExpensesPreview = useCallback(async () => {
+    if (!myExpensesPreview || sharingMyExpensesPreview) return;
+    setSharingMyExpensesPreview(true);
+    try {
+      const { shareImagePages } = await import('./lib/share-image-utils');
+      const outcome = await shareImagePages(
+        myExpensesPreview.pages,
+        myExpensesPreview.title
+      );
+      if (outcome === 'shared') {
+        setNotice(
+          myExpensesPreview.pages.length > 1
+            ? `已開啟系統分享全部 ${myExpensesPreview.pages.length} 張圖片`
+            : '已開啟系統分享'
+        );
+        setMyExpensesPreview(null);
+      } else if (outcome === 'downloaded') {
+        setNotice(
+          myExpensesPreview.pages.length > 1
+            ? `已下載全部 ${myExpensesPreview.pages.length} 張圖片`
+            : '已下載圖片'
+        );
+        setMyExpensesPreview(null);
+      }
+    } finally {
+      setSharingMyExpensesPreview(false);
+    }
+  }, [myExpensesPreview, sharingMyExpensesPreview]);
+
+  const handleDownloadMyExpensesPreview = useCallback(async () => {
+    if (!myExpensesPreview) return;
+    const { downloadImagePages } = await import('./lib/share-image-utils');
+    downloadImagePages(myExpensesPreview.pages);
+    setNotice(
+      myExpensesPreview.pages.length > 1
+        ? `已儲存全部 ${myExpensesPreview.pages.length} 張圖片`
+        : '已儲存圖片'
+    );
+    setMyExpensesPreview(null);
+  }, [myExpensesPreview]);
   const mobileTabItems: ReadonlyArray<LiquidGlassTabItem<ActiveTab>> = useMemo(
     () =>
       NAV_ITEMS.map(({ id, label, Icon }) => ({
@@ -5028,6 +5501,8 @@ export default function App() {
     joinRoomOpen && 'join',
     profileMenuOpen && isMobileViewport && 'profile',
     pendingDeleteExpense !== null && 'delete',
+    featureGuideOpen && 'guide',
+    pendingAiEditProposal !== null && 'ai-edit-confirm',
   ].filter(Boolean) as string[];
 
   const activeModalKey = activeModalIds.join('|');
@@ -5053,6 +5528,21 @@ export default function App() {
     keyboardOpen,
     clearKeyboardBlurTimer,
   ]);
+
+  // Laptop & Desktop keyboard shortcut: Cmd+K / Ctrl+K opens & focuses search on 帳目 tab
+  useEffect(() => {
+    if (!isAuthedShell || activeTab !== 'expenses' || anyModalOpen || tourOpen) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        openAndFocusLedgerSearch();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isAuthedShell, activeTab, anyModalOpen, tourOpen, openAndFocusLedgerSearch]);
 
   const handleModalDismissStart = useCallback(() => {
     if (activeModalIds.length === 1) {
@@ -5184,7 +5674,7 @@ export default function App() {
 
               {/* Center (Desktop >= 1024px fine pointer): Unified Liquid Glass Tab Bar with 120Hz Draggable Oval Lens */}
               {!isCompactNavViewport && (
-                <div className="w-[360px] lg:w-[396px] 2xl:w-[436px] min-[2400px]:w-[476px] shrink-0">
+                <div className="w-[352px] xl:w-[388px] 2xl:w-[424px] min-[2400px]:w-[468px] shrink-0">
                   <LiquidGlassTabBar
                     variant="inline"
                     items={desktopTabItems}
@@ -5249,7 +5739,9 @@ export default function App() {
                         animate={{ opacity: 1, y: 0, scale: 1 }}
                         exit={{ opacity: 0, y: -6, scale: 0.96 }}
                         transition={APPLE_SPRING}
-                        className="apple-popover absolute right-0 mt-2 w-64 origin-top-right rounded-2xl p-2 z-50 divide-y divide-[var(--border)]"
+                        className={`apple-popover absolute right-0 mt-2 max-h-[calc(100dvh-4.75rem)] ${
+                          elderFont ? 'w-80' : 'w-72'
+                        } max-w-[calc(100vw-1.5rem)] origin-top-right overflow-y-auto overscroll-contain rounded-2xl p-2 z-50 divide-y divide-[var(--border)]`}
                       >
                         <div className="flex items-center gap-3 px-3 py-2.5">
                           <MemberAvatar
@@ -5295,7 +5787,7 @@ export default function App() {
                               setProfileMenuOpen(false);
                               openPersonalSettings(null);
                             }}
-                            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                            className="flex min-h-[44px] lg:min-h-[38px] w-full items-center gap-3 rounded-xl px-3 py-2 lg:py-1.5 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
                           >
                             <Settings
                               className="h-[18px] w-[18px] shrink-0"
@@ -5310,7 +5802,7 @@ export default function App() {
                               setProfileMenuOpen(false);
                               setCreateTripOpen(true);
                             }}
-                            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                            className="flex min-h-[44px] lg:min-h-[38px] w-full items-center gap-3 rounded-xl px-3 py-2 lg:py-1.5 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
                           >
                             <SquarePlus
                               className="h-[18px] w-[18px] shrink-0"
@@ -5325,7 +5817,7 @@ export default function App() {
                               setProfileMenuOpen(false);
                               setJoinRoomOpen(true);
                             }}
-                            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                            className="flex min-h-[44px] lg:min-h-[38px] w-full items-center gap-3 rounded-xl px-3 py-2 lg:py-1.5 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
                           >
                             <QrCode
                               className="h-[18px] w-[18px] shrink-0"
@@ -5338,9 +5830,32 @@ export default function App() {
                             <div
                               role="radiogroup"
                               aria-label="外觀模式"
-                              className="grid grid-cols-3 gap-1 rounded-xl p-1"
+                              className="relative grid grid-cols-3 rounded-xl p-[3px]"
                               style={{ background: 'var(--subtle)' }}
                             >
+                              <motion.span
+                                aria-hidden="true"
+                                initial={false}
+                                animate={{
+                                  x: `${
+                                    (themeMode === 'light'
+                                      ? 1
+                                      : themeMode === 'dark'
+                                        ? 2
+                                        : 0) * 100
+                                  }%`,
+                                }}
+                                transition={
+                                  prefersReducedMotion()
+                                    ? { duration: 0.01 }
+                                    : RAIL_SPRING
+                                }
+                                className="pointer-events-none absolute top-[3px] bottom-[3px] left-[3px] w-[calc((100%-6px)/3)] rounded-[9px]"
+                                style={{
+                                  background: 'var(--card)',
+                                  boxShadow: '0 1px 2px rgba(0,0,0,0.08)',
+                                }}
+                              />
                               {(
                                 [
                                   { id: 'system', label: '系統', Icon: Monitor },
@@ -5356,15 +5871,10 @@ export default function App() {
                                     role="radio"
                                     aria-checked={active}
                                     onClick={() => setThemeMode(id)}
-                                    className="inline-flex min-h-[34px] items-center justify-center gap-1 rounded-lg text-[11px] font-semibold transition cursor-pointer"
-                                    style={
-                                      active
-                                        ? {
-                                            background: 'var(--card)',
-                                            color: 'var(--ink)',
-                                          }
-                                        : { color: 'var(--muted)' }
-                                    }
+                                    className="relative z-10 inline-flex min-h-[34px] items-center justify-center gap-1 rounded-[9px] text-[11px] font-semibold transition-colors duration-150 cursor-pointer"
+                                    style={{
+                                      color: active ? 'var(--ink)' : 'var(--muted)',
+                                    }}
                                   >
                                     <Icon className="h-3 w-3 shrink-0" />
                                     <span>{label}</span>
@@ -5377,7 +5887,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={toggleElderFont}
-                            className="flex min-h-[44px] w-full items-center justify-between rounded-xl px-3 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                            className="flex min-h-[44px] lg:min-h-[38px] w-full items-center justify-between rounded-xl px-3 py-2 lg:py-1.5 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
                           >
                             <span className="inline-flex items-center gap-3">
                               <Type
@@ -5402,15 +5912,30 @@ export default function App() {
                             type="button"
                             onClick={() => {
                               setProfileMenuOpen(false);
+                              setFeatureGuideOpen(true);
+                            }}
+                            className="flex min-h-[44px] lg:min-h-[38px] w-full items-center gap-3 rounded-xl px-3 py-2 lg:py-1.5 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                          >
+                            <BookOpen
+                              className="h-[18px] w-[18px] shrink-0"
+                              style={{ color: 'var(--muted)' }}
+                            />
+                            <span>功能一覽</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProfileMenuOpen(false);
                               startTourReplay();
                             }}
-                            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                            className="flex min-h-[44px] lg:min-h-[38px] w-full items-center gap-3 rounded-xl px-3 py-2 lg:py-1.5 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
                           >
                             <HelpCircle
                               className="h-[18px] w-[18px] shrink-0"
                               style={{ color: 'var(--muted)' }}
                             />
-                            <span>新手導覽</span>
+                            <span>快速導覽</span>
                           </button>
                         </div>
 
@@ -5421,14 +5946,14 @@ export default function App() {
                               setProfileMenuOpen(false);
                               void handleLogout();
                             }}
-                            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                            className="flex min-h-[44px] lg:min-h-[38px] w-full items-center gap-3 rounded-xl px-3 py-2 lg:py-1.5 text-left transition hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
                             style={{ color: 'var(--danger)' }}
                           >
                             <LogOut className="h-[18px] w-[18px] shrink-0" />
                             <span>登出</span>
                           </button>
                           <div
-                            className="mt-1 flex items-center justify-between gap-2 px-3 py-1 text-[11px] tabular-nums"
+                            className="mt-1 flex items-center justify-between gap-2 px-2.5 py-1 text-[11px] tabular-nums whitespace-nowrap"
                             style={{ color: 'var(--muted)' }}
                           >
                             <button
@@ -5438,21 +5963,21 @@ export default function App() {
                                   authStatus?.workerVersionId || APP_BUILD_ID
                                 )
                               }
-                              className="inline-flex items-center gap-1 font-mono transition hover:opacity-80 cursor-pointer"
+                              className="inline-flex min-w-0 items-center gap-1 whitespace-nowrap transition hover:opacity-80 cursor-pointer"
                               aria-label="複製版本代碼"
                             >
-                              <span>
+                              <span className="truncate">
                                 版本 {formatShortVersionId(authStatus?.workerVersionId)} · 建置 {APP_BUILD_ID}
                               </span>
-                              <Copy className="h-3 w-3 opacity-70" aria-hidden="true" />
+                              <Copy className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
                             </button>
                             <button
                               type="button"
                               onClick={() => window.location.reload()}
-                              className="inline-flex items-center gap-1 font-semibold transition hover:opacity-80 cursor-pointer"
+                              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-semibold transition hover:opacity-80 cursor-pointer"
                               style={{ color: 'var(--brand-text, var(--brand))' }}
                             >
-                              <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                              <RotateCcw className="h-3 w-3 shrink-0" aria-hidden="true" />
                               <span>重載</span>
                             </button>
                           </div>
@@ -6449,6 +6974,15 @@ export default function App() {
                 >
                   以 Passkey 加入行程
                 </button>
+                <button
+                  type="button"
+                  disabled={busy || !clientEnv.supportsWebAuthn}
+                  onClick={() => void handleLogin(true)}
+                  className="min-h-[44px] w-full rounded-xl py-2 text-center text-xs font-medium transition hover:opacity-85 disabled:opacity-50 cursor-pointer"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  已有帳號？以現有 Passkey 登入並加入
+                </button>
               </div>
             )}
           </section>
@@ -7134,7 +7668,7 @@ export default function App() {
                             className="ml-1 font-semibold"
                             style={{ color: 'var(--brand-text)' }}
                           >
-                            6 步快速導覽
+                            快速導覽
                           </strong>
                         </span>
                       </button>
@@ -7236,7 +7770,7 @@ export default function App() {
                     </div>
                   </section>
 
-                  {/* Unified Calm 3-Action Row (Primary CTA stays on + 記一筆) */}
+                  {/* Unified Calm 3-Action Row (Primary CTA stays on + 記一筆; sleek single-line pills on Laptop/Desktop) */}
                   <section
                     data-tour="quick-actions"
                     className="grid grid-cols-3 gap-2.5"
@@ -7245,7 +7779,7 @@ export default function App() {
                       type="button"
                       whileTap={TAP_SPRING}
                       onClick={() => setReceiptCaptureOpen(true)}
-                      className="flex min-h-[54px] flex-col items-center justify-center gap-1 rounded-2xl px-2 py-2.5 text-center transition hover:opacity-90 cursor-pointer"
+                      className="flex min-h-[54px] lg:min-h-[44px] flex-col lg:flex-row items-center justify-center gap-1 lg:gap-1.5 rounded-2xl px-2 lg:px-3 py-2.5 lg:py-2 text-center transition hover:opacity-90 [@media(hover:hover)_and_(pointer:fine)]:hover:border-[var(--brand)]/35 cursor-pointer"
                       style={{
                         background: 'var(--card)',
                         color: 'var(--ink)',
@@ -7253,7 +7787,7 @@ export default function App() {
                       }}
                     >
                       <Camera
-                        className="h-[18px] w-[18px]"
+                        className="h-[18px] w-[18px] lg:h-4 lg:w-4 shrink-0"
                         style={{ color: 'var(--brand-text)' }}
                       />
                       <span className="whitespace-nowrap text-xs font-semibold">
@@ -7271,7 +7805,7 @@ export default function App() {
                         );
                         setQuickTextOpen(true);
                       }}
-                      className="flex min-h-[54px] flex-col items-center justify-center gap-1 rounded-2xl px-2 py-2.5 text-center transition hover:opacity-90 cursor-pointer"
+                      className="flex min-h-[54px] lg:min-h-[44px] flex-col lg:flex-row items-center justify-center gap-1 lg:gap-1.5 rounded-2xl px-2 lg:px-3 py-2.5 lg:py-2 text-center transition hover:opacity-90 [@media(hover:hover)_and_(pointer:fine)]:hover:border-[var(--brand)]/35 cursor-pointer"
                       style={{
                         background: 'var(--card)',
                         color: 'var(--ink)',
@@ -7279,7 +7813,7 @@ export default function App() {
                       }}
                     >
                       <PenLine
-                        className="h-[18px] w-[18px]"
+                        className="h-[18px] w-[18px] lg:h-4 lg:w-4 shrink-0"
                         style={{ color: 'var(--brand-text)' }}
                       />
                       <span className="whitespace-nowrap text-xs font-semibold">
@@ -7291,7 +7825,7 @@ export default function App() {
                       type="button"
                       whileTap={TAP_SPRING}
                       onClick={() => setPriceCalcOpen(true)}
-                      className="flex min-h-[54px] flex-col items-center justify-center gap-1 rounded-2xl px-2 py-2.5 text-center transition hover:opacity-90 cursor-pointer"
+                      className="flex min-h-[54px] lg:min-h-[44px] flex-col lg:flex-row items-center justify-center gap-1 lg:gap-1.5 rounded-2xl px-2 lg:px-3 py-2.5 lg:py-2 text-center transition hover:opacity-90 [@media(hover:hover)_and_(pointer:fine)]:hover:border-[var(--brand)]/35 cursor-pointer"
                       style={{
                         background: 'var(--card)',
                         color: 'var(--ink)',
@@ -7299,7 +7833,7 @@ export default function App() {
                       }}
                     >
                       <Calculator
-                        className="h-[18px] w-[18px]"
+                        className="h-[18px] w-[18px] lg:h-4 lg:w-4 shrink-0"
                         style={{ color: 'var(--brand-text)' }}
                       />
                       <span className="whitespace-nowrap text-xs font-semibold">
@@ -7348,7 +7882,7 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Right Column on iPad/Mac/Desktop: All Expenses vs My Paid View */}
+                {/* Right Column on iPad/Mac/Desktop: All Expenses vs My Spend vs My Paid View */}
                 <section
                   className={`lg:col-span-7 xl:col-span-8 ${
                     ledgerSearchOpen ? 'min-h-[62dvh] lg:min-h-0' : ''
@@ -7361,7 +7895,7 @@ export default function App() {
                     <div
                       role="tablist"
                       aria-label="明細檢視切換"
-                      className="relative inline-flex rounded-2xl p-[3px] text-xs font-semibold"
+                      className="relative inline-flex min-w-0 rounded-2xl p-[3px] text-xs font-semibold"
                       style={{
                         background: 'var(--subtle)',
                         border: '1px solid var(--border)',
@@ -7372,7 +7906,7 @@ export default function App() {
                         role="tab"
                         aria-selected={ledgerView === 'all'}
                         onClick={() => setLedgerView('all')}
-                        className="relative h-8 rounded-xl px-3 transition-colors cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                        className="relative h-8 whitespace-nowrap rounded-xl px-2.5 sm:px-3.5 transition-colors cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
                         style={{
                           color:
                             ledgerView === 'all' ? 'var(--ink)' : 'var(--muted)',
@@ -7391,11 +7925,34 @@ export default function App() {
                       <button
                         type="button"
                         role="tab"
+                        aria-selected={ledgerView === 'mine'}
+                        onClick={() => setLedgerView('mine')}
+                        className="relative h-8 whitespace-nowrap rounded-xl px-2.5 sm:px-3.5 transition-colors cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                        style={{
+                          color:
+                            ledgerView === 'mine'
+                              ? 'var(--brand-text)'
+                              : 'var(--muted)',
+                        }}
+                      >
+                        {ledgerView === 'mine' && (
+                          <motion.span
+                            layoutId="ledger-view-pill"
+                            transition={RAIL_SPRING}
+                            className="absolute inset-0 rounded-xl shadow-xs"
+                            style={{ background: 'var(--card)' }}
+                          />
+                        )}
+                        <span className="relative z-10">我的消費</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
                         aria-selected={ledgerView === 'my_paid'}
                         onClick={() => {
                           setLedgerView('my_paid');
                         }}
-                        className="relative inline-flex h-8 items-center gap-1.5 rounded-xl px-3 transition-colors cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                        className="relative inline-flex h-8 items-center gap-1 sm:gap-1.5 whitespace-nowrap rounded-xl px-2.5 sm:px-3.5 transition-colors cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
                         style={{
                           color:
                             ledgerView === 'my_paid'
@@ -7427,7 +7984,7 @@ export default function App() {
                     <div className="flex shrink-0 items-center gap-1.5">
                       {hasActiveLedgerSearch && (
                         <span
-                          className="inline-flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11px] font-bold tabular-nums"
+                          className="hidden sm:inline-flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11px] font-bold tabular-nums"
                           style={{
                             background: 'var(--brand-soft)',
                             color: 'var(--brand-text)',
@@ -7436,8 +7993,10 @@ export default function App() {
                           符合{' '}
                           {ledgerView === 'my_paid'
                             ? filteredMyPaidExpenses.length
-                            : filteredRegularExpenses.length +
-                              filteredPendingExpenses.length}{' '}
+                            : ledgerView === 'mine'
+                              ? filteredMySpendRows.length
+                              : filteredRegularExpenses.length +
+                                filteredPendingExpenses.length}{' '}
                           筆
                         </span>
                       )}
@@ -7445,25 +8004,21 @@ export default function App() {
                         ref={ledgerSearchToggleRef}
                         type="button"
                         aria-label={ledgerSearchOpen ? '收合搜尋' : '搜尋消費明細'}
-                        aria-expanded={ledgerSearchOpen || hasActiveLedgerSearch}
+                        aria-expanded={isLedgerSearchVisible}
+                        title={ledgerSearchOpen ? '收合搜尋' : '搜尋消費明細 (⌘K)'}
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={() => {
                           if (ledgerSearchOpen) {
                             clearLedgerSearchScrollTimers();
                             ledgerSearchInputRef.current?.blur();
                             setLedgerSearchOpen(false);
                           } else {
-                            setLedgerSearchOpen(true);
-                            window.requestAnimationFrame(() => {
-                              ledgerSearchInputRef.current?.focus({
-                                preventScroll: true,
-                              });
-                              scheduleLedgerSearchScroll();
-                            });
+                            openAndFocusLedgerSearch();
                           }
                         }}
                         className="relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-1"
                         style={
-                          ledgerSearchOpen || hasActiveLedgerSearch
+                          isLedgerSearchVisible
                             ? {
                                 background: 'var(--brand-soft)',
                                 color: 'var(--brand-text)',
@@ -7481,20 +8036,21 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Expandable iOS Multi-Tag Smart Search Panel (Triggered by Search Icon, Works on 全部明細 & 我的墊付) */}
-                  <AnimatePresence initial={false}>
-                    {(ledgerSearchOpen || hasActiveLedgerSearch) && (
-                      <motion.div
-                        key="ledger-search-panel"
-                        initial={{ opacity: 0, height: 0 }}
-                        animate={{ opacity: 1, height: 'auto' }}
-                        exit={{ opacity: 0, height: 0 }}
-                        transition={{
-                          duration: prefersReducedMotion() ? 0.01 : 0.18,
-                          ease: APPLE_EASE,
-                        }}
-                        className="overflow-hidden"
-                      >
+                  {/* Always-Mounted Collapsible Multi-Tag Smart Search Panel (Enables 0ms synchronous focus & iOS keyboard summon on first tap/click) */}
+                  <div
+                    ref={ledgerSearchCollapseRef}
+                    data-ledger-search-collapse="true"
+                    aria-hidden={!isLedgerSearchVisible || undefined}
+                    inert={!isLedgerSearchVisible || undefined}
+                    className={`grid transition-[grid-template-rows,opacity] duration-[180ms] ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none ${
+                      isLedgerSearchVisible ? '' : 'pointer-events-none'
+                    }`}
+                    style={{
+                      gridTemplateRows: isLedgerSearchVisible ? '1fr' : '0fr',
+                      opacity: isLedgerSearchVisible ? 1 : 0,
+                    }}
+                  >
+                    <div className="min-h-0 overflow-hidden">
                         <div
                           ref={ledgerSearchBoxRef}
                           className="px-0.5 pt-0.5 pb-3"
@@ -7530,16 +8086,20 @@ export default function App() {
                     >
                       {/* Input Row */}
                       <div
-                        className="flex items-center gap-2 rounded-xl px-3 py-0.5"
+                        onClick={() =>
+                          ledgerSearchInputRef.current?.focus({
+                            preventScroll: true,
+                          })
+                        }
+                        className="flex items-center gap-2 rounded-xl px-3 py-0.5 cursor-text"
                         style={{ background: 'var(--subtle)' }}
                       >
                         <Search
                           className="h-4 w-4 shrink-0"
                           style={{
-                            color:
-                              ledgerSearchOpen || hasActiveLedgerSearch
-                                ? 'var(--brand-text)'
-                                : 'var(--muted)',
+                            color: isLedgerSearchVisible
+                              ? 'var(--brand-text)'
+                              : 'var(--muted)',
                           }}
                         />
                         <label
@@ -7552,6 +8112,8 @@ export default function App() {
                           ref={ledgerSearchInputRef}
                           id="ledger-search-input"
                           type="search"
+                          autoComplete="off"
+                          tabIndex={isLedgerSearchVisible ? 0 : -1}
                           value={ledgerSearchQuery}
                           onFocus={() => {
                             setLedgerSearchOpen(true);
@@ -7878,13 +8440,17 @@ export default function App() {
                             符合{' '}
                             {ledgerView === 'my_paid'
                               ? filteredMyPaidExpenses.length
-                              : filteredRegularExpenses.length +
-                                filteredPendingExpenses.length}{' '}
+                              : ledgerView === 'mine'
+                                ? filteredMySpendRows.length
+                                : filteredRegularExpenses.length +
+                                  filteredPendingExpenses.length}{' '}
                             筆 ·{' '}
                             {formatTwd(
                               ledgerView === 'my_paid'
                                 ? filteredMyPaidTotalTwd
-                                : filteredRegularTotalTwd
+                                : ledgerView === 'mine'
+                                  ? filteredMySpendTotalTwd
+                                  : filteredRegularTotalTwd
                             )}
                           </span>
                           <button
@@ -7908,12 +8474,376 @@ export default function App() {
                       )}
                         </div>
                         </div>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
+                    </div>
+                  </div>
 
                   <AnimatePresence mode="popLayout" initial={false}>
-                    {ledgerView === 'my_paid' ? (
+                    {ledgerView === 'mine' ? (
+                      <motion.div
+                        key="ledger-mine"
+                        initial={{ opacity: 0, y: 4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -4 }}
+                        transition={{
+                          duration: prefersReducedMotion() ? 0.01 : 0.15,
+                          ease: APPLE_EASE,
+                        }}
+                        className="space-y-3"
+                      >
+                        {/* Compact Summary Strip + Share Image Action (Matches My Paid Proportions) */}
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-2xl px-4 py-2.5 text-xs tabular-nums"
+                          style={{
+                            background: 'var(--card)',
+                            border: '1px solid var(--border)',
+                          }}
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="font-semibold">
+                              共 {mySpendRows.length} 筆 ·{' '}
+                              {formatTwd(mySpendStats.totalTwd)}
+                            </p>
+                            <p
+                              className="text-[11px]"
+                              style={{ color: 'var(--muted)' }}
+                            >
+                              {mySpendStats.personalCount > 0
+                                ? `分帳份額 ${formatTwd(mySpendStats.groupTwd)} · 私帳 ${formatTwd(mySpendStats.personalTwd)}`
+                                : '僅列個人實際負擔份額 · 點按可展開細項'}
+                            </p>
+                          </div>
+                          {mySpendRows.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={sharingMyExpenses}
+                              onClick={() => void handleShareMyExpenses()}
+                              className="relative inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition active:scale-95 disabled:opacity-50 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                              style={{
+                                background: 'var(--brand-soft)',
+                                color: 'var(--brand-text)',
+                              }}
+                            >
+                              {sharingMyExpenses ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Share className="h-3.5 w-3.5" />
+                              )}
+                              <span>
+                                {sharingMyExpenses ? '產圖中…' : '分享圖片'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+
+                        {filteredMySpendGroups.length === 0 ? (
+                          <div
+                            className="rounded-2xl p-5 text-center space-y-2.5 text-sm"
+                            style={{
+                              background: 'var(--card)',
+                              border: '1px solid var(--border)',
+                              color: 'var(--muted)',
+                            }}
+                          >
+                            <p>
+                              {hasActiveLedgerSearch
+                                ? '找不到符合搜尋條件的我的消費紀錄'
+                                : '目前還沒有你需要負擔的消費紀錄。'}
+                            </p>
+                            {hasActiveLedgerSearch && (
+                              <div className="flex flex-wrap items-center justify-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={clearLedgerSearch}
+                                  className="relative inline-flex h-8 items-center rounded-full px-3.5 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                                  style={{
+                                    background: 'var(--subtle)',
+                                    color: 'var(--ink)',
+                                  }}
+                                >
+                                  清除搜尋條件
+                                </button>
+                                {activeLedgerSearchSummary && (
+                                  <button
+                                    type="button"
+                                    onClick={askAiForActiveLedgerSearch}
+                                    className="relative inline-flex h-8 max-w-full items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                                    style={{
+                                      background: 'var(--brand-soft)',
+                                      color: 'var(--brand-text)',
+                                    }}
+                                  >
+                                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                                    <span className="truncate">
+                                      請 AI 在帳本裡找「{activeLedgerSearchSummary}」
+                                    </span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="space-y-3">
+                            {filteredMySpendGroups.map((group) => (
+                              <div key={group.key} className="space-y-1.5">
+                                <div
+                                  className="flex items-center justify-between px-1 text-xs font-semibold tabular-nums"
+                                  style={{ color: 'var(--muted)' }}
+                                >
+                                  <span>{group.label}</span>
+                                  <span>小計 {formatTwd(group.totalTwd)}</span>
+                                </div>
+                                <div
+                                  className="rounded-2xl divide-y divide-[var(--border)] overflow-hidden"
+                                  style={{
+                                    background: 'var(--card)',
+                                    border: '1px solid var(--border)',
+                                  }}
+                                >
+                                  {group.rows.map(
+                                    ({
+                                      exp,
+                                      myOwedBase,
+                                      myOwedForeign,
+                                      isPersonal,
+                                      myItems,
+                                    }) => {
+                                      const expanded =
+                                        expandedMyExpenseIds.has(exp.id);
+                                      const rowTextCls = elderFont
+                                        ? 'text-base'
+                                        : 'text-sm';
+                                      return (
+                                        <div
+                                          key={exp.id}
+                                          style={{
+                                            borderColor: 'var(--border)',
+                                          }}
+                                        >
+                                          <button
+                                            type="button"
+                                            aria-expanded={expanded}
+                                            onClick={() => {
+                                              setExpandedMyExpenseIds((prev) => {
+                                                const next = new Set(prev);
+                                                if (next.has(exp.id)) {
+                                                  next.delete(exp.id);
+                                                } else {
+                                                  next.add(exp.id);
+                                                }
+                                                return next;
+                                              });
+                                            }}
+                                            className="w-full min-h-[56px] px-4 py-3.5 text-left transition active:opacity-80 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[var(--subtle)]/55 cursor-pointer"
+                                          >
+                                            <div className="flex items-center justify-between gap-3">
+                                              <div className="min-w-0 flex-1 space-y-1">
+                                                <div className="flex items-center gap-1.5">
+                                                  <span
+                                                    className={`truncate font-semibold ${rowTextCls}`}
+                                                  >
+                                                    {exp.title}
+                                                  </span>
+                                                  {isPersonal && (
+                                                    <span
+                                                      className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                                                      style={{
+                                                        background:
+                                                          'var(--subtle)',
+                                                        color: 'var(--muted)',
+                                                      }}
+                                                    >
+                                                      <Lock className="h-2.5 w-2.5" />
+                                                      私帳
+                                                    </span>
+                                                  )}
+                                                </div>
+                                                <div
+                                                  className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums"
+                                                  style={{
+                                                    color: 'var(--muted)',
+                                                  }}
+                                                >
+                                                  {formatTimeOnly(
+                                                    exp.spentAt
+                                                  ) && (
+                                                    <>
+                                                      <span>
+                                                        {formatTimeOnly(
+                                                          exp.spentAt
+                                                        )}
+                                                      </span>
+                                                      <span>·</span>
+                                                    </>
+                                                  )}
+                                                  <span>{exp.category}</span>
+                                                  {myItems.length > 0 && (
+                                                    <>
+                                                      <span>·</span>
+                                                      <span>
+                                                        {myItems.length} 項細項
+                                                      </span>
+                                                    </>
+                                                  )}
+                                                </div>
+                                              </div>
+                                              <div className="flex shrink-0 items-center gap-2 text-right">
+                                                <div>
+                                                  <p
+                                                    className={`font-bold tabular-nums ${rowTextCls}`}
+                                                  >
+                                                    {formatTwd(myOwedBase)}
+                                                  </p>
+                                                  {exp.currency !== 'TWD' &&
+                                                    myOwedForeign > 0 && (
+                                                      <p
+                                                        className="text-[11px] tabular-nums"
+                                                        style={{
+                                                          color: 'var(--muted)',
+                                                        }}
+                                                      >
+                                                        {formatForeign(
+                                                          exp.currency,
+                                                          myOwedForeign
+                                                        )}
+                                                      </p>
+                                                    )}
+                                                </div>
+                                                <ChevronDown
+                                                  className={`h-4 w-4 shrink-0 transition-transform duration-200 ${
+                                                    expanded ? 'rotate-180' : ''
+                                                  }`}
+                                                  style={{
+                                                    color: 'var(--muted)',
+                                                  }}
+                                                />
+                                              </div>
+                                            </div>
+                                          </button>
+
+                                          <AnimatePresence initial={false}>
+                                            {expanded && (
+                                              <motion.div
+                                                initial={{
+                                                  height: 0,
+                                                  opacity: 0,
+                                                }}
+                                                animate={{
+                                                  height: 'auto',
+                                                  opacity: 1,
+                                                }}
+                                                exit={{
+                                                  height: 0,
+                                                  opacity: 0,
+                                                }}
+                                                transition={{
+                                                  duration:
+                                                    prefersReducedMotion()
+                                                      ? 0.01
+                                                      : 0.18,
+                                                  ease: APPLE_EASE,
+                                                }}
+                                                className="overflow-hidden"
+                                              >
+                                                <div
+                                                  className="border-t px-4 py-3 space-y-2.5"
+                                                  style={{
+                                                    borderColor:
+                                                      'var(--border)',
+                                                    background: 'var(--subtle)',
+                                                  }}
+                                                >
+                                                  {myItems.length > 0 ? (
+                                                    <ul className="space-y-1.5 text-xs">
+                                                      {myItems.map((it) => (
+                                                        <li
+                                                          key={it.id}
+                                                          className="flex items-center justify-between gap-2"
+                                                        >
+                                                          <span
+                                                            className="truncate"
+                                                            style={{
+                                                              color:
+                                                                'var(--ink)',
+                                                            }}
+                                                          >
+                                                            {it.label}
+                                                            {it.shareCount >
+                                                              1 && (
+                                                              <span
+                                                                className="ml-1.5 text-[11px]"
+                                                                style={{
+                                                                  color:
+                                                                    'var(--muted)',
+                                                                }}
+                                                              >
+                                                                ·{' '}
+                                                                {it.shareCount}{' '}
+                                                                人平分
+                                                              </span>
+                                                            )}
+                                                          </span>
+                                                          <span
+                                                            className="shrink-0 font-semibold tabular-nums"
+                                                            style={{
+                                                              color:
+                                                                'var(--ink)',
+                                                            }}
+                                                          >
+                                                            {formatForeign(
+                                                              exp.currency,
+                                                              it.myForeignMinor
+                                                            )}
+                                                          </span>
+                                                        </li>
+                                                      ))}
+                                                    </ul>
+                                                  ) : (
+                                                    <p
+                                                      className="text-xs"
+                                                      style={{
+                                                        color: 'var(--muted)',
+                                                      }}
+                                                    >
+                                                      無個別商品細項
+                                                    </p>
+                                                  )}
+                                                  <div className="flex justify-end pt-0.5">
+                                                    <button
+                                                      type="button"
+                                                      onClick={() =>
+                                                        setDetailExpense(exp)
+                                                      }
+                                                      className="relative inline-flex h-8 items-center gap-1 rounded-full px-3 text-xs font-semibold transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                                                      style={{
+                                                        background:
+                                                          'var(--card)',
+                                                        color:
+                                                          'var(--brand-text)',
+                                                        border:
+                                                          '1px solid var(--border)',
+                                                      }}
+                                                    >
+                                                      <span>
+                                                        查看完整消費詳情
+                                                      </span>
+                                                      <ChevronRight className="h-3.5 w-3.5" />
+                                                    </button>
+                                                  </div>
+                                                </div>
+                                              </motion.div>
+                                            )}
+                                          </AnimatePresence>
+                                        </div>
+                                      );
+                                    }
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </motion.div>
+                    ) : ledgerView === 'my_paid' ? (
                       <motion.div
                         key="ledger-my-paid"
                         initial={{ opacity: 0, y: 4 }}
@@ -8009,17 +8939,35 @@ export default function App() {
                                     : '目前還沒有由你墊付的消費紀錄。'}
                             </p>
                             {hasActiveLedgerSearch && (
-                              <button
-                                type="button"
-                                onClick={clearLedgerSearch}
-                                className="relative inline-flex h-8 items-center rounded-full px-3.5 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
-                                style={{
-                                  background: 'var(--subtle)',
-                                  color: 'var(--ink)',
-                                }}
-                              >
-                                清除搜尋條件
-                              </button>
+                              <div className="flex flex-wrap items-center justify-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={clearLedgerSearch}
+                                  className="relative inline-flex h-8 items-center rounded-full px-3.5 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                                  style={{
+                                    background: 'var(--subtle)',
+                                    color: 'var(--ink)',
+                                  }}
+                                >
+                                  清除搜尋條件
+                                </button>
+                                {activeLedgerSearchSummary && (
+                                  <button
+                                    type="button"
+                                    onClick={askAiForActiveLedgerSearch}
+                                    className="relative inline-flex h-8 max-w-full items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                                    style={{
+                                      background: 'var(--brand-soft)',
+                                      color: 'var(--brand-text)',
+                                    }}
+                                  >
+                                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                                    <span className="truncate">
+                                      請 AI 在帳本裡找「{activeLedgerSearchSummary}」
+                                    </span>
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </div>
                         ) : (
@@ -8119,17 +9067,35 @@ export default function App() {
                                 ? `找不到符合「${ledgerSearchQuery.trim()}」的消費紀錄`
                                 : '找不到符合目前篩選條件的消費紀錄'}
                             </p>
-                            <button
-                              type="button"
-                              onClick={clearLedgerSearch}
-                              className="relative inline-flex h-8 items-center rounded-full px-3.5 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
-                              style={{
-                                background: 'var(--subtle)',
-                                color: 'var(--ink)',
-                              }}
-                            >
-                              清除搜尋條件
-                            </button>
+                            <div className="flex flex-wrap items-center justify-center gap-2">
+                              <button
+                                type="button"
+                                onClick={clearLedgerSearch}
+                                className="relative inline-flex h-8 items-center rounded-full px-3.5 text-xs font-semibold cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                                style={{
+                                  background: 'var(--subtle)',
+                                  color: 'var(--ink)',
+                                }}
+                              >
+                                清除搜尋條件
+                              </button>
+                              {activeLedgerSearchSummary && (
+                                <button
+                                  type="button"
+                                  onClick={askAiForActiveLedgerSearch}
+                                  className="relative inline-flex h-8 max-w-full items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                                  style={{
+                                    background: 'var(--brand-soft)',
+                                    color: 'var(--brand-text)',
+                                  }}
+                                >
+                                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                                  <span className="truncate">
+                                    請 AI 在帳本裡找「{activeLedgerSearchSummary}」
+                                  </span>
+                                </button>
+                              )}
+                            </div>
                           </div>
                         ) : (
                           <div className="space-y-3">
@@ -8232,6 +9198,16 @@ export default function App() {
                   onGoToAiSettings={() => openPersonalSettings('personal_ai')}
                   keyboardOpen={keyboardOpen}
                   compactNav={isCompactNavViewport}
+                  externalAskRequest={externalAiAskRequest}
+                  onExternalAskConsumed={(id) =>
+                    setExternalAiAskRequest((prev) =>
+                      prev?.id === id ? null : prev
+                    )
+                  }
+                  onReviewProposedEdit={(proposal) =>
+                    setPendingAiEditProposal(proposal)
+                  }
+                  appliedProposalIds={appliedProposalIds}
                 />
               </Suspense>
               </div>
@@ -8430,6 +9406,7 @@ export default function App() {
             onOpenPersonalSettings={() => openPersonalSettings(null)}
             onOpenCreateTrip={() => setCreateTripOpen(true)}
             onOpenJoinRoom={() => setJoinRoomOpen(true)}
+            onOpenFeatureGuide={() => setFeatureGuideOpen(true)}
             onStartTour={startTourReplay}
             onLogout={() => void handleLogout()}
             onCopyVersion={handleCopyVersionId}
@@ -8446,6 +9423,10 @@ export default function App() {
               key="onboarding-tour"
               open={true}
               onClose={finishTour}
+              onOpenFeatureGuide={() => {
+                finishTour();
+                setFeatureGuideOpen(true);
+              }}
             />
           )}
         </AnimatePresence>
@@ -8564,6 +9545,109 @@ export default function App() {
               onDismissStart={handleModalDismissStart}
               onClose={() => setJoinRoomOpen(false)}
               onJoin={handleJoinRoomByToken}
+            />
+          )}
+        </AnimatePresence>
+
+        {/* 0-Token Searchable Feature Guide Modal */}
+        <AnimatePresence>
+          {featureGuideOpen && isAuthedShell && (
+            <FeatureGuideModal
+              key="feature-guide-modal"
+              onDismissStart={handleModalDismissStart}
+              onClose={() => setFeatureGuideOpen(false)}
+              onJump={(target: FeatureGuideJumpTarget) => {
+                if (target === 'tour') {
+                  startTourReplay();
+                  return;
+                }
+                if (target === 'tab:expenses') {
+                  handleTabSelect('expenses');
+                  return;
+                }
+                if (target === 'tab:ai') {
+                  handleTabSelect('ai');
+                  return;
+                }
+                if (target === 'tab:settle') {
+                  handleTabSelect('settle');
+                  return;
+                }
+                if (target === 'tab:family') {
+                  handleTabSelect('family');
+                  return;
+                }
+                if (target === 'modal:receipt') {
+                  handleTabSelect('expenses');
+                  setReceiptCaptureOpen(true);
+                  return;
+                }
+                if (target === 'modal:quick') {
+                  handleTabSelect('expenses');
+                  if (activeTrip) {
+                    setQuickDefaultCurrency(
+                      authStatus?.user?.personalDefaultCurrency ||
+                        activeTrip.defaultForeignCurrency
+                    );
+                  }
+                  setQuickTextOpen(true);
+                  return;
+                }
+                if (target === 'modal:calc') {
+                  setPriceCalcOpen(true);
+                  return;
+                }
+                if (target === 'modal:personal_ai') {
+                  openPersonalSettings('personal_ai');
+                }
+              }}
+            />
+          )}
+        </AnimatePresence>
+
+        {/* AI Proposed Expense Edit Before / After Confirmation Modal */}
+        <AnimatePresence>
+          {pendingAiEditProposal && activeTrip && authStatus?.user && (
+            <AiExpenseEditConfirmModal
+              key={`ai-edit-${pendingAiEditProposal.proposalId}`}
+              proposal={pendingAiEditProposal}
+              members={members}
+              currentUserId={authStatus.user.id}
+              onDismissStart={handleModalDismissStart}
+              onClose={() => setPendingAiEditProposal(null)}
+              onConfirmApply={async (proposal) => {
+                const res = await fetch(
+                  `/api/trips/${encodeURIComponent(activeTrip.id)}/expenses/${encodeURIComponent(proposal.expenseId)}`,
+                  {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(proposal.patchPayload),
+                  }
+                );
+                const data = (await res.json().catch(() => ({}))) as {
+                  error?: string;
+                };
+                if (!res.ok) {
+                  throw new Error(data.error || `更新失敗 · ${res.status}`);
+                }
+                setAppliedProposalIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(proposal.proposalId);
+                  return next;
+                });
+                markSelfMutation();
+                await refreshTripData(activeTrip.id);
+                setNotice(`已更新「${proposal.after.title}」`);
+              }}
+              onOpenFullEditor={(proposal) => {
+                setEditingProposalId(proposal.proposalId);
+                setEditingExpense(proposal.after);
+                setPrefillDraft(null);
+                setExpenseModalInitialSection(undefined);
+                setExpenseModalInitialDetent(undefined);
+                setExpenseEditFromHandoff(true);
+                setExpenseModalOpen(true);
+              }}
             />
           )}
         </AnimatePresence>
@@ -8800,6 +9884,7 @@ export default function App() {
             initialSection={expenseModalInitialSection}
             initialDetent={expenseModalInitialDetent}
             fromHandoff={expenseEditFromHandoff}
+            forceDirty={editingProposalId !== null}
             onDismissStart={
               batchDrafts && batchDrafts.length > 0
                 ? undefined
@@ -8809,18 +9894,39 @@ export default function App() {
               setExpenseModalOpen(false);
               setExpenseEditFromHandoff(false);
               setEditingExpense(null);
+              setEditingProposalId(null);
               setPrefillDraft(null);
               setExpenseModalInitialSection(undefined);
               setExpenseModalInitialDetent(undefined);
               setEditingBatchIndex(null);
             }}
-            onQueueSave={enqueueExpenseSave}
+            onQueueSave={(job) => {
+              if (editingProposalId) {
+                const pid = editingProposalId;
+                setAppliedProposalIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(pid);
+                  return next;
+                });
+                setEditingProposalId(null);
+              }
+              enqueueExpenseSave(job);
+            }}
             onNotify={setNotice}
             onDeleted={async () => {
               markSelfMutation();
               await refreshTripData(activeTrip.id);
             }}
             onSaved={async () => {
+              if (editingProposalId) {
+                const pid = editingProposalId;
+                setAppliedProposalIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(pid);
+                  return next;
+                });
+                setEditingProposalId(null);
+              }
               markSelfMutation();
               await refreshTripData(activeTrip.id);
               if (editingBatchIndex !== null) {
@@ -8917,6 +10023,24 @@ export default function App() {
           )}
         </AnimatePresence>
       </Suspense>
+
+      {/* Lazy-Loaded My Expenses Share Image Preview Modal */}
+      {myExpensesPreview && (
+        <Suspense fallback={null}>
+          <ShareImagePreviewModal
+            open={Boolean(myExpensesPreview)}
+            title={myExpensesPreview.title}
+            subtitle={myExpensesPreview.subtitle}
+            pages={myExpensesPreview.pages}
+            sharing={sharingMyExpensesPreview}
+            shareLabel="分享圖片"
+            downloadLabel="儲存圖片"
+            onClose={() => setMyExpensesPreview(null)}
+            onShare={handleShareMyExpensesPreview}
+            onDownload={() => void handleDownloadMyExpensesPreview()}
+          />
+        </Suspense>
+      )}
     </MotionConfig>
   );
 }

@@ -39,6 +39,7 @@ import {
 import { getInFlightDeviceLabelRefresh } from '../lib/device-label-refresh';
 import { detectDetailedDeviceLabel } from '../lib/env-detect';
 import { APPLE_EASE, RAIL_SPRING } from '../lib/motion';
+import { useDesktopLayout } from '../lib/useDesktopLayout';
 import { useEdgeSwipeBack } from '../lib/useEdgeSwipeBack';
 import { useSheetSwipeDismiss } from '../lib/useSheetSwipeDismiss';
 import {
@@ -363,6 +364,7 @@ function SwipeableSettingsRow({
   children: React.ReactNode;
 }) {
   const reducedMotion = useReducedMotion();
+  const isDesktopLayout = useDesktopLayout();
   const [offsetX, setOffsetX] = useState(0);
   const [dragging, setDragging] = useState(false);
 
@@ -372,7 +374,7 @@ function SwipeableSettingsRow({
   const axisRef = useRef<'none' | 'x' | 'y'>('none');
   const didSwipeRef = useRef(false);
 
-  const canSwipe = actions.length > 0;
+  const canSwipe = actions.length > 0 && !isDesktopLayout;
   const actionWidth = actions.length > 1 ? 148 : 84;
   const snapThreshold = Math.min(44, actionWidth / 2);
 
@@ -511,9 +513,10 @@ function SwipeableSettingsRow({
         onPointerUp={finishDrag}
         onPointerCancel={finishDrag}
         onClick={handleRowClick}
-        className="relative flex items-center justify-between gap-3 bg-white px-4 py-3 touch-pan-y dark:bg-[#1f2430]"
+        className="relative flex items-center justify-between gap-3 px-4 py-3 touch-pan-y"
         style={{
-          transform: `translate3d(${offsetX}px, 0, 0)`,
+          background: 'var(--card)',
+          transform: canSwipe ? `translate3d(${offsetX}px, 0, 0)` : undefined,
           transition:
             dragging || reducedMotion
               ? 'none'
@@ -521,13 +524,42 @@ function SwipeableSettingsRow({
         }}
       >
         {children}
+        {isDesktopLayout && actions.length > 0 && (
+          <div className="flex shrink-0 items-center gap-1.5">
+            {actions.map((action) => (
+              <button
+                key={action.id}
+                type="button"
+                disabled={action.disabled}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  action.onClick();
+                }}
+                className="relative inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition hover:opacity-85 active:scale-95 cursor-pointer disabled:opacity-45 before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-0.5"
+                style={
+                  action.tone === 'warn'
+                    ? {
+                        background: 'var(--warn-soft)',
+                        color: 'var(--warn)',
+                      }
+                    : {
+                        background: 'var(--danger-soft)',
+                        color: 'var(--danger)',
+                      }
+                }
+              >
+                {action.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     </li>
   );
 }
 
 const THEME_MODE_LABELS: Record<'system' | 'light' | 'dark', string> = {
-  system: '跟隨系統',
+  system: '系統',
   light: '淺色',
   dark: '深色',
 };
@@ -616,7 +648,6 @@ export function PersonalSettingsModal({
   const notifyUpdateExpSwitchId = useId();
   const notifyUpdateExpLabelId = useId();
   const notifyPrefsPanelId = useId();
-  const passkeysPanelId = useId();
   const deleteAccountPanelId = useId();
   const adminAccessPanelId = useId();
   const adminMaintPanelId = useId();
@@ -630,6 +661,7 @@ export function PersonalSettingsModal({
   const adminMaintLabelId = useId();
 
   const reducedMotion = useReducedMotion();
+  const isDesktopLayout = useDesktopLayout();
   const [isDesktop] = useState<boolean>(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return false;
     return window.matchMedia('(min-width: 640px)').matches;
@@ -645,8 +677,8 @@ export function PersonalSettingsModal({
   );
   const [navDir, setNavDir] = useState<1 | -1>(1);
   const [activeDeviceDisclosure, setActiveDeviceDisclosure] = useState<
-    'notify' | 'passkeys' | null
-  >(() => (initialSection === 'passkeys' ? 'passkeys' : null));
+    'notify' | null
+  >(null);
   const [myCardTipExpanded, setMyCardTipExpanded] = useState(false);
   const [deleteAccountExpanded, setDeleteAccountExpanded] = useState(false);
   const [activeAdminSection, setActiveAdminSection] = useState<
@@ -705,9 +737,11 @@ export function PersonalSettingsModal({
   // Sync initialSection if parent opens directly to a specific section
   useEffect(() => {
     setActiveView(mapInitialSectionToView(initialSection));
-    if (initialSection === 'passkeys') {
-      setActiveDeviceDisclosure('passkeys');
-    } else if (initialSection === 'sync' || initialSection === 'devices') {
+    if (
+      initialSection === 'passkeys' ||
+      initialSection === 'sync' ||
+      initialSection === 'devices'
+    ) {
       setActiveDeviceDisclosure(null);
     }
   }, [initialSection]);
@@ -1149,7 +1183,6 @@ export function PersonalSettingsModal({
         throw new Error(data.error || '無法產生新增裝置 QR Code');
       }
       setDeviceAddLink({ url: data.inviteUrl, expiresAt: data.expiresAt });
-      setActiveDeviceDisclosure('passkeys');
       onNotify('已產生 30 秒一次性新增裝置 QR Code');
       window.setTimeout(() => {
         deviceQrCardRef.current?.scrollIntoView({
@@ -1433,9 +1466,7 @@ export function PersonalSettingsModal({
         : Boolean(user.personalCashbackShared);
 
   const notifyPrefsExpanded = activeDeviceDisclosure === 'notify';
-  const passkeysExpanded =
-    activeDeviceDisclosure === 'passkeys' || Boolean(deviceAddLink);
-  const hasActiveDeviceDisclosure = notifyPrefsExpanded || passkeysExpanded;
+  const hasActiveDeviceDisclosure = notifyPrefsExpanded;
 
   const groupCardClass =
     'rounded-3xl overflow-hidden divide-y divide-[var(--border)] bg-white/95 dark:bg-white/[0.045]';
@@ -1585,7 +1616,7 @@ export function PersonalSettingsModal({
             ease: APPLE_EASE,
           }}
           onClick={(e) => e.stopPropagation()}
-          className="apple-sheet-elevated apple-bottom-sheet flex h-[82dvh] max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-[28px] border-t outline-none sm:h-[620px] sm:rounded-[28px] sm:border"
+          className="apple-sheet-elevated apple-bottom-sheet flex h-[82dvh] max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-[28px] border-t outline-none sm:h-[min(600px,84dvh)] sm:rounded-[28px] sm:border"
           style={{
             background: 'var(--sheet-surface)',
             color: 'var(--ink)',
@@ -2039,9 +2070,9 @@ export function PersonalSettingsModal({
                     </div>
                   )}
 
-                  {/* Subtle Version & Build Footer (Apple Settings style) */}
+                  {/* Subtle Version & Build Footer (Apple Settings style — Single-Line Non-Wrapping) */}
                   <div
-                    className="flex items-center justify-between gap-2 px-2 pt-1 text-[11px] tabular-nums"
+                    className="flex items-center justify-between gap-2 px-2 pt-1 text-[11px] tabular-nums whitespace-nowrap"
                     style={{ color: 'var(--muted)' }}
                   >
                     <button
@@ -2065,24 +2096,24 @@ export function PersonalSettingsModal({
                           onNotify(`目前版本 ${fullId.slice(0, 8)}`);
                         }
                       }}
-                      className="relative inline-flex items-center gap-1.5 font-mono transition active:opacity-70 cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1"
+                      className="relative inline-flex min-w-0 items-center gap-1 whitespace-nowrap transition active:opacity-70 cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1"
                       aria-label="複製版本代碼"
                     >
-                      <span>
+                      <span className="truncate">
                         版本 {formatShortVersionId(workerVersionId)} · 建置{' '}
                         {typeof __APP_BUILD_ID__ === 'string' && __APP_BUILD_ID__
                           ? __APP_BUILD_ID__
                           : 'dev'}
                       </span>
-                      <Copy className="h-3 w-3 opacity-70" aria-hidden="true" />
+                      <Copy className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
                     </button>
                     <button
                       type="button"
                       onClick={() => window.location.reload()}
-                      className="relative inline-flex items-center gap-1 font-semibold transition active:opacity-70 cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1.5"
+                      className="relative inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-semibold transition active:opacity-70 cursor-pointer before:content-[''] before:absolute before:-inset-y-2 before:-inset-x-1.5"
                       style={{ color: 'var(--brand-text, var(--brand))' }}
                     >
-                      <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                      <RefreshCw className="h-3 w-3 shrink-0" aria-hidden="true" />
                       <span>重新載入</span>
                     </button>
                   </div>
@@ -2116,12 +2147,32 @@ export function PersonalSettingsModal({
                           <div
                             role="radiogroup"
                             aria-label="外觀模式"
-                            className="grid grid-cols-3 gap-0.5 rounded-[14px] p-[3px]"
+                            className="relative grid grid-cols-3 rounded-[14px] p-[3px]"
                             style={{ background: 'var(--subtle)' }}
                           >
+                            <motion.span
+                              aria-hidden="true"
+                              initial={false}
+                              animate={{
+                                x: `${
+                                  ((themeMode ?? 'system') === 'light'
+                                    ? 1
+                                    : (themeMode ?? 'system') === 'dark'
+                                      ? 2
+                                      : 0) * 100
+                                }%`,
+                              }}
+                              transition={
+                                reducedMotion
+                                  ? { duration: 0.01 }
+                                  : RAIL_SPRING
+                              }
+                              className="pointer-events-none absolute top-[3px] bottom-[3px] left-[3px] w-[calc((100%-6px)/3)] rounded-[11px] shadow-xs"
+                              style={{ background: 'var(--card)' }}
+                            />
                             {(
                               [
-                                { id: 'system', label: '跟隨系統', Icon: Monitor },
+                                { id: 'system', label: '系統', Icon: Monitor },
                                 { id: 'light', label: '淺色', Icon: Sun },
                                 { id: 'dark', label: '深色', Icon: Moon },
                               ] as const
@@ -2134,25 +2185,13 @@ export function PersonalSettingsModal({
                                   role="radio"
                                   aria-checked={selected}
                                   onClick={() => onChangeThemeMode(id)}
-                                  className="relative inline-flex h-8 items-center justify-center gap-1.5 rounded-[11px] px-2 text-xs font-semibold transition-colors cursor-pointer before:content-[''] before:absolute before:-inset-y-1 before:inset-x-0"
+                                  className="relative z-10 inline-flex h-8 items-center justify-center gap-1.5 rounded-[11px] px-2 text-xs font-semibold transition-colors duration-150 cursor-pointer before:content-[''] before:absolute before:-inset-y-1 before:inset-x-0"
                                   style={{
                                     color: selected ? 'var(--ink)' : 'var(--muted)',
                                   }}
                                 >
-                                  {selected && (
-                                    <motion.span
-                                      layoutId="settings-theme-mode-pill"
-                                      transition={
-                                        reducedMotion
-                                          ? { duration: 0.01 }
-                                          : RAIL_SPRING
-                                      }
-                                      className="absolute inset-0 rounded-[11px] shadow-xs"
-                                      style={{ background: 'var(--card)' }}
-                                    />
-                                  )}
-                                  <Icon className="relative z-10 h-3.5 w-3.5 shrink-0" />
-                                  <span className="relative z-10">{label}</span>
+                                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                                  <span>{label}</span>
                                 </button>
                               );
                             })}
@@ -3070,7 +3109,7 @@ export function PersonalSettingsModal({
                           ? `已綁定裝置 · ${totalBoundDeviceCount} 台`
                           : '已綁定裝置'}
                       </p>
-                      {hasSwipeableBoundDevice && (
+                      {hasSwipeableBoundDevice && !isDesktopLayout && (
                         <span
                           className="text-[11px] font-medium"
                           style={{ color: 'var(--muted)' }}
@@ -3308,371 +3347,280 @@ export function PersonalSettingsModal({
                     </section>
                   </div>
 
-                  {/* Card 3: Passkey 通行密鑰 (Mutually Exclusive + Elevated Focus!) */}
+                  {/* Card 3: Passkey 通行密鑰 (Direct Flat List Matching 已綁定裝置 Above) */}
                   <div
                     className={`space-y-1.5 transition-opacity duration-200 ${
-                      hasActiveDeviceDisclosure && !passkeysExpanded
+                      hasActiveDeviceDisclosure
                         ? 'opacity-75 hover:opacity-100'
                         : ''
                     }`}
                   >
-                    <p
-                      className="px-2 text-xs font-semibold tracking-wide"
-                      style={{ color: 'var(--muted)' }}
-                    >
-                      Passkey 通行密鑰
-                    </p>
-                    <section
-                      className={`${flatCardClass} overflow-hidden transition-all duration-200 ${
-                        passkeysExpanded
-                          ? 'ring-1 ring-[var(--brand)]/35 shadow-md'
-                          : ''
-                      }`}
-                      style={{
-                        background: passkeysExpanded ? 'var(--card)' : undefined,
-                        border: '1px solid var(--border)',
-                      }}
-                    >
-                      <div
-                        className="flex items-center justify-between gap-2 px-4 py-3 transition-colors duration-200"
-                        style={
-                          passkeysExpanded
-                            ? { background: 'var(--brand-soft)' }
-                            : undefined
-                        }
+                    <div className="flex items-center justify-between gap-2 px-2">
+                      <p
+                        className="text-xs font-semibold tracking-wide tabular-nums"
+                        style={{ color: 'var(--muted)' }}
                       >
-                        <button
-                          type="button"
-                          aria-expanded={passkeysExpanded}
-                          aria-controls={passkeysPanelId}
-                          onClick={() => {
-                            if (passkeysExpanded) {
-                              setActiveDeviceDisclosure(null);
-                              setDeviceAddLink(null);
-                            } else {
-                              setActiveDeviceDisclosure('passkeys');
-                            }
-                          }}
-                          className="flex min-w-0 flex-1 items-center gap-3 text-left cursor-pointer"
+                        {devicesLoaded || activeMyDevices.length > 0
+                          ? `Passkey 通行密鑰 · ${activeMyDevices.length} / ${maxDevices}`
+                          : 'Passkey 通行密鑰'}
+                      </p>
+                      {deviceBindPaused ? (
+                        <span
+                          className="text-[11px] font-medium"
+                          style={{ color: 'var(--muted)' }}
                         >
-                          <div
-                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl"
-                            style={{
-                              background: passkeysExpanded
-                                ? 'var(--card)'
-                                : 'var(--brand-soft)',
-                              color: 'var(--brand-text)',
-                            }}
-                          >
-                            <KeyRound className="h-4 w-4" />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <p className="text-sm font-semibold">
-                                通行密鑰平台 · {activeMyDevices.length} /{' '}
-                                {maxDevices}
-                              </p>
-                              {passkeysExpanded && (
-                                <span
-                                  className="inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[11px] font-semibold"
-                                  style={{
-                                    background: 'var(--card)',
-                                    color: 'var(--brand-text)',
-                                    border: '1px solid var(--border)',
-                                  }}
-                                >
-                                  編輯中
-                                </span>
-                              )}
-                            </div>
-                            <p
-                              className="mt-0.5 truncate text-xs"
-                              style={{ color: 'var(--muted)' }}
-                            >
-                              {deviceBindPaused
-                                ? '目前已暫停新增平台綁定'
-                                : hasRevocablePasskey
-                                  ? '點此查看已綁定平台 · 左滑可撤銷'
-                                  : '支援跨系統登入與生物辨識驗證'}
-                            </p>
-                          </div>
-                          <ChevronRight
-                            className={`h-4 w-4 shrink-0 transition-transform duration-200 ${
-                              passkeysExpanded ? 'rotate-90' : ''
-                            }`}
-                            style={{
-                              color: passkeysExpanded
-                                ? 'var(--brand-text)'
-                                : 'var(--muted)',
-                            }}
-                          />
-                        </button>
-
-                        {!deviceBindPaused &&
-                          activeMyDevices.length < maxDevices && (
-                            <button
-                              type="button"
-                              disabled={devicesBusy}
-                              onClick={() => void handleCreateMyDeviceLink()}
-                              className="btn-soft-brand relative inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-3 text-xs font-semibold transition active:scale-95 cursor-pointer disabled:opacity-50 before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
-                            >
-                              <QrCode className="h-3.5 w-3.5" />
-                              <span>{devicesBusy ? '產生中' : '新增'}</span>
-                            </button>
-                          )}
-                      </div>
-
-                      <AnimatePresence initial={false}>
-                        {passkeysExpanded && (
-                          <motion.div
-                            id={passkeysPanelId}
-                            initial={
-                              reducedMotion
-                                ? { opacity: 0 }
-                                : { height: 0, opacity: 0 }
-                            }
-                            animate={
-                              reducedMotion
-                                ? { opacity: 1 }
-                                : { height: 'auto', opacity: 1 }
-                            }
-                            exit={
-                              reducedMotion
-                                ? { opacity: 0 }
-                                : { height: 0, opacity: 0 }
-                            }
-                            transition={{
-                              duration: reducedMotion ? 0.01 : 0.22,
-                              ease: APPLE_EASE,
-                            }}
-                            className="overflow-hidden border-t"
-                            style={{ borderColor: 'var(--border)' }}
-                          >
-                            {activeMyDevices.length > 0 && (
-                              <ul
-                                className="divide-y divide-[var(--border)]"
-                                style={{ borderColor: 'var(--border)' }}
+                          目前已暫停新增平台綁定
+                        </span>
+                      ) : hasRevocablePasskey && !isDesktopLayout ? (
+                        <span
+                          className="text-[11px] font-medium"
+                          style={{ color: 'var(--muted)' }}
+                        >
+                          左滑撤銷
+                        </span>
+                      ) : null}
+                    </div>
+                    <section
+                      className={`${flatCardClass} overflow-hidden`}
+                      style={{ border: '1px solid var(--border)' }}
+                    >
+                      {!devicesLoaded && activeMyDevices.length === 0 ? (
+                        <p
+                          className="px-4 py-4 text-center text-xs"
+                          style={{ color: 'var(--muted)' }}
+                        >
+                          載入通行密鑰平台中…
+                        </p>
+                      ) : activeMyDevices.length === 0 ? (
+                        <p
+                          className="px-4 py-4 text-center text-xs"
+                          style={{ color: 'var(--muted)' }}
+                        >
+                          尚無已綁定的通行密鑰平台
+                        </p>
+                      ) : (
+                        <ul
+                          className="divide-y divide-[var(--border)]"
+                          style={{ borderColor: 'var(--border)' }}
+                        >
+                          {activeMyDevices.map((d) => {
+                            const platformName =
+                              d.device_label || '已綁定平台';
+                            const canRevoke =
+                              activeMyDevices.length > 1 &&
+                              (currentIsPrimary || !d.is_primary);
+                            const rowActions: SwipeActionItem[] = canRevoke
+                              ? [
+                                  {
+                                    id: 'revoke-passkey',
+                                    label: '撤銷',
+                                    icon: <Trash2 className="h-4 w-4" />,
+                                    tone: 'danger',
+                                    disabled: devicesBusy,
+                                    onClick: () =>
+                                      setConfirmState({
+                                        title: `撤銷「${platformName}」的 Passkey？`,
+                                        description:
+                                          '撤銷後將無法再以該平台的 Passkey 登入此帳號。確認後需驗證目前的 Passkey。',
+                                        confirmLabel: '確認撤銷',
+                                        confirmTone: 'danger',
+                                        onConfirm: () =>
+                                          handleRevokeMyDevice(d.id),
+                                      }),
+                                  },
+                                ]
+                              : [];
+                            return (
+                              <SwipeableSettingsRow
+                                key={d.id}
+                                actions={rowActions}
                               >
-                                {activeMyDevices.map((d) => {
-                                  const platformName =
-                                    d.device_label || '已綁定平台';
-                                  const canRevoke =
-                                    activeMyDevices.length > 1 &&
-                                    (currentIsPrimary || !d.is_primary);
-                                  const rowActions: SwipeActionItem[] =
-                                    canRevoke
-                                      ? [
-                                          {
-                                            id: 'revoke-passkey',
-                                            label: '撤銷',
-                                            icon: (
-                                              <Trash2 className="h-4 w-4" />
-                                            ),
-                                            tone: 'danger',
-                                            disabled: devicesBusy,
-                                            onClick: () =>
-                                              setConfirmState({
-                                                title: `撤銷「${platformName}」的 Passkey？`,
-                                                description:
-                                                  '撤銷後將無法再以該平台的 Passkey 登入此帳號。確認後需驗證目前的 Passkey。',
-                                                confirmLabel: '確認撤銷',
-                                                confirmTone: 'danger',
-                                                onConfirm: () =>
-                                                  handleRevokeMyDevice(d.id),
-                                              }),
-                                          },
-                                        ]
-                                      : [];
-                                  return (
-                                    <SwipeableSettingsRow
-                                      key={d.id}
-                                      actions={rowActions}
-                                    >
-                                      <div className="flex items-center gap-3 min-w-0 flex-1">
-                                        <div
-                                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl"
+                                <div className="flex items-center gap-3 min-w-0 flex-1">
+                                  <div
+                                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl"
+                                    style={{
+                                      background: d.is_primary
+                                        ? 'var(--brand-soft)'
+                                        : 'var(--subtle)',
+                                      color: 'var(--brand-text)',
+                                    }}
+                                  >
+                                    <KeyRound className="h-4 w-4" />
+                                  </div>
+                                  <div className="min-w-0 flex-1 space-y-0.5">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <p className="text-sm font-semibold leading-snug break-words">
+                                        {platformName}
+                                      </p>
+                                      {d.is_primary && (
+                                        <span
+                                          className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
                                           style={{
-                                            background: 'var(--subtle)',
+                                            background: 'var(--brand-soft)',
                                             color: 'var(--brand-text)',
                                           }}
                                         >
-                                          <KeyRound className="h-4 w-4" />
-                                        </div>
-                                        <div className="min-w-0 flex-1 space-y-0.5">
-                                          <div className="flex flex-wrap items-center gap-1.5">
-                                            <p className="text-sm font-semibold leading-snug break-words">
-                                              {platformName}
-                                            </p>
-                                            {d.is_primary && (
-                                              <span
-                                                className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
-                                                style={{
-                                                  background:
-                                                    'var(--brand-soft)',
-                                                  color: 'var(--brand-text)',
-                                                }}
-                                              >
-                                                主要平台
-                                              </span>
-                                            )}
-                                          </div>
-                                          <p
-                                            className="truncate text-xs tabular-nums"
-                                            style={{ color: 'var(--muted)' }}
-                                          >
-                                            綁定於 {d.created_at.slice(0, 10)}
-                                            {canRevoke ? ' · 左滑可撤銷' : ''}
-                                          </p>
-                                        </div>
-                                      </div>
-                                    </SwipeableSettingsRow>
-                                  );
-                                })}
-                              </ul>
-                            )}
-
-                            <div
-                              className={`p-3.5 ${activeMyDevices.length > 0 ? 'border-t' : ''}`}
-                              style={{ borderColor: 'var(--border)' }}
-                            >
-                              {deviceBindPaused ? (
-                                <ServicePausedCard
-                                  kind="device_bind_paused"
-                                  compact
-                                />
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={
-                                    devicesBusy ||
-                                    activeMyDevices.length >= maxDevices
-                                  }
-                                  onClick={() => void handleCreateMyDeviceLink()}
-                                  className="btn-soft-brand inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                                >
-                                  <QrCode className="h-4 w-4" />
-                                  {devicesBusy
-                                    ? '驗證並產生 QR Code 中…'
-                                    : activeMyDevices.length >= maxDevices
-                                      ? `已達 ${maxDevices} 個平台上限 · 請先左滑撤銷舊平台`
-                                      : '新增跨平台 Passkey · 30 秒 QR'}
-                                </button>
-                              )}
-
-                              {deviceAddError && (
-                                <p
-                                  className="mt-2.5 rounded-xl px-3.5 py-2.5 text-xs font-medium"
-                                  style={{
-                                    background: 'var(--danger-soft)',
-                                    color: 'var(--danger)',
-                                  }}
-                                >
-                                  {deviceAddError}
-                                </p>
-                              )}
-
-                              <AnimatePresence initial={false}>
-                                {deviceAddLink && (
-                                  <motion.div
-                                    initial={
-                                      reducedMotion
-                                        ? { opacity: 0 }
-                                        : { height: 0, opacity: 0 }
-                                    }
-                                    animate={
-                                      reducedMotion
-                                        ? { opacity: 1 }
-                                        : { height: 'auto', opacity: 1 }
-                                    }
-                                    exit={
-                                      reducedMotion
-                                        ? { opacity: 0 }
-                                        : { height: 0, opacity: 0 }
-                                    }
-                                    transition={{
-                                      duration: reducedMotion ? 0.01 : 0.22,
-                                      ease: APPLE_EASE,
-                                    }}
-                                    className="overflow-hidden"
-                                  >
-                                    <div className="pt-2.5">
-                                      <div
-                                        ref={deviceQrCardRef}
-                                        className="relative rounded-2xl p-4 flex flex-col items-center gap-3 text-center"
-                                        style={{
-                                          background: 'var(--subtle)',
-                                          border: '1px solid var(--border)',
-                                        }}
-                                      >
-                                        <button
-                                          type="button"
-                                          aria-label="關閉新增平台 QR"
-                                          onClick={() => setDeviceAddLink(null)}
-                                          className="absolute right-2.5 top-2.5 flex h-7 w-7 items-center justify-center rounded-full transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-2"
-                                          style={{
-                                            background: 'var(--card)',
-                                            color: 'var(--muted)',
-                                          }}
-                                        >
-                                          <X className="h-3.5 w-3.5" />
-                                        </button>
-                                        <div className="flex items-center gap-1.5 pt-1 text-xs font-semibold tabular-nums">
-                                          <Clock
-                                            className="h-4 w-4"
-                                            style={{
-                                              color:
-                                                deviceAddRemainingSec <= 10
-                                                  ? 'var(--warn)'
-                                                  : 'var(--brand-text)',
-                                            }}
-                                          />
-                                          <span>
-                                            新增跨平台 QR · 剩餘{' '}
-                                            {deviceAddRemainingSec} 秒
-                                          </span>
-                                        </div>
-                                        {deviceAddQr && (
-                                          <div className="rounded-2xl bg-white p-2.5 shadow-sm">
-                                            <img
-                                              src={deviceAddQr}
-                                              alt="新增跨平台 Passkey QR Code"
-                                              className="h-48 w-48 block"
-                                            />
-                                          </div>
-                                        )}
-                                        <p
-                                          className="text-xs leading-relaxed"
-                                          style={{ color: 'var(--muted)' }}
-                                        >
-                                          同 Apple ID 或 Google 帳號的裝置會優先直接登入；跨系統裝置如 iPhone 與 Android 則會自動引導建立新通行密鑰。
-                                        </p>
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            void navigator.clipboard.writeText(
-                                              deviceAddLink.url
-                                            );
-                                            onNotify('已複製新增平台連結');
-                                          }}
-                                          className="relative inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
-                                          style={{
-                                            background: 'var(--card)',
-                                            color: 'var(--ink)',
-                                            border: '1px solid var(--border)',
-                                          }}
-                                        >
-                                          <Copy className="h-3.5 w-3.5" />
-                                          複製連結
-                                        </button>
-                                      </div>
+                                          主要平台
+                                        </span>
+                                      )}
                                     </div>
-                                  </motion.div>
-                                )}
-                              </AnimatePresence>
-                            </div>
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
+                                    <p
+                                      className="truncate text-xs tabular-nums"
+                                      style={{ color: 'var(--muted)' }}
+                                    >
+                                      綁定於 {d.created_at.slice(0, 10)}
+                                      {canRevoke ? ' · 左滑可撤銷' : ''}
+                                    </p>
+                                  </div>
+                                </div>
+                              </SwipeableSettingsRow>
+                            );
+                          })}
+                        </ul>
+                      )}
+
+                      {(!deviceBindPaused || deviceAddError || deviceAddLink) && (
+                        <div
+                          className={`p-3.5 ${
+                            activeMyDevices.length > 0 || !devicesLoaded
+                              ? 'border-t'
+                              : ''
+                          }`}
+                          style={{ borderColor: 'var(--border)' }}
+                        >
+                          {!deviceBindPaused && (
+                            <button
+                              type="button"
+                              disabled={
+                                devicesBusy ||
+                                activeMyDevices.length >= maxDevices
+                              }
+                              onClick={() => void handleCreateMyDeviceLink()}
+                              className="btn-soft-brand inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                              <QrCode className="h-4 w-4" />
+                              {devicesBusy
+                                ? '驗證並產生 QR Code 中…'
+                                : activeMyDevices.length >= maxDevices
+                                  ? `已達 ${maxDevices} 個平台上限 · 請先左滑撤銷舊平台`
+                                  : '新增跨平台 Passkey · 30 秒 QR'}
+                            </button>
+                          )}
+
+                          {deviceAddError && (
+                            <p
+                              className={`${
+                                !deviceBindPaused ? 'mt-2.5' : ''
+                              } rounded-xl px-3.5 py-2.5 text-xs font-medium`}
+                              style={{
+                                background: 'var(--danger-soft)',
+                                color: 'var(--danger)',
+                              }}
+                            >
+                              {deviceAddError}
+                            </p>
+                          )}
+
+                          <AnimatePresence initial={false}>
+                            {deviceAddLink && (
+                              <motion.div
+                                initial={
+                                  reducedMotion
+                                    ? { opacity: 0 }
+                                    : { height: 0, opacity: 0 }
+                                }
+                                animate={
+                                  reducedMotion
+                                    ? { opacity: 1 }
+                                    : { height: 'auto', opacity: 1 }
+                                }
+                                exit={
+                                  reducedMotion
+                                    ? { opacity: 0 }
+                                    : { height: 0, opacity: 0 }
+                                }
+                                transition={{
+                                  duration: reducedMotion ? 0.01 : 0.22,
+                                  ease: APPLE_EASE,
+                                }}
+                                className="overflow-hidden"
+                              >
+                                <div className="pt-2.5">
+                                  <div
+                                    ref={deviceQrCardRef}
+                                    className="relative rounded-2xl p-4 flex flex-col items-center gap-3 text-center"
+                                    style={{
+                                      background: 'var(--subtle)',
+                                      border: '1px solid var(--border)',
+                                    }}
+                                  >
+                                    <button
+                                      type="button"
+                                      aria-label="關閉新增平台 QR"
+                                      onClick={() => setDeviceAddLink(null)}
+                                      className="absolute right-2.5 top-2.5 flex h-7 w-7 items-center justify-center rounded-full transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-2"
+                                      style={{
+                                        background: 'var(--card)',
+                                        color: 'var(--muted)',
+                                      }}
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                    <div className="flex items-center gap-1.5 pt-1 text-xs font-semibold tabular-nums">
+                                      <Clock
+                                        className="h-4 w-4"
+                                        style={{
+                                          color:
+                                            deviceAddRemainingSec <= 10
+                                              ? 'var(--warn)'
+                                              : 'var(--brand-text)',
+                                        }}
+                                      />
+                                      <span>
+                                        新增跨平台 QR · 剩餘{' '}
+                                        {deviceAddRemainingSec} 秒
+                                      </span>
+                                    </div>
+                                    {deviceAddQr && (
+                                      <div className="rounded-2xl bg-white p-2.5 shadow-sm">
+                                        <img
+                                          src={deviceAddQr}
+                                          alt="新增跨平台 Passkey QR Code"
+                                          className="h-48 w-48 block"
+                                        />
+                                      </div>
+                                    )}
+                                    <p
+                                      className="text-xs leading-relaxed"
+                                      style={{ color: 'var(--muted)' }}
+                                    >
+                                      同 Apple ID 或 Google 帳號的裝置會優先直接登入；跨系統裝置如 iPhone 與 Android 則會自動引導建立新通行密鑰。
+                                    </p>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        void navigator.clipboard.writeText(
+                                          deviceAddLink.url
+                                        );
+                                        onNotify('已複製新增平台連結');
+                                      }}
+                                      className="relative inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition active:scale-95 cursor-pointer before:content-[''] before:absolute before:-inset-y-1.5 before:-inset-x-1"
+                                      style={{
+                                        background: 'var(--card)',
+                                        color: 'var(--ink)',
+                                        border: '1px solid var(--border)',
+                                      }}
+                                    >
+                                      <Copy className="h-3.5 w-3.5" />
+                                      複製連結
+                                    </button>
+                                  </div>
+                                </div>
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
+                        </div>
+                      )}
                     </section>
                   </div>
                 </motion.div>

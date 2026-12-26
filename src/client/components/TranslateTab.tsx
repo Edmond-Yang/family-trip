@@ -3,8 +3,10 @@ import { createPortal } from 'react-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   AlertCircle,
+  ArrowRight,
   ArrowUp,
   Camera,
+  Check,
   Images,
   Languages,
   Lock,
@@ -46,6 +48,7 @@ import {
 import type {
   CustomPhrase,
   ExpenseDraftPrefill,
+  ProposedExpenseEdit,
   TargetLang,
   TripDetail,
 } from '../types';
@@ -73,12 +76,17 @@ interface Props {
   onGoToAiSettings?: () => void;
   keyboardOpen?: boolean;
   compactNav?: boolean;
+  externalAskRequest?: { id: number; prompt: string } | null;
+  onExternalAskConsumed?: (id: number) => void;
+  onReviewProposedEdit?: (proposal: ProposedExpenseEdit) => void;
+  appliedProposalIds?: ReadonlySet<string>;
 }
 
 interface ChatMsg {
   role: 'user' | 'assistant';
   text: string;
   images?: string[];
+  proposedEdit?: ProposedExpenseEdit;
 }
 
 interface ChatErrorState {
@@ -220,6 +228,10 @@ export function TranslateTab({
   onGoToAiSettings,
   keyboardOpen = false,
   compactNav = true,
+  externalAskRequest = null,
+  onExternalAskConsumed,
+  onReviewProposedEdit,
+  appliedProposalIds,
 }: Props) {
   const reducedMotion = useReducedMotion();
   const aiAvailable = Boolean(trip.aiStatus?.available);
@@ -449,7 +461,11 @@ export function TranslateTab({
         localStorage.setItem(
           storageKey,
           JSON.stringify({
-            messages: messages.map(({ role, text }) => ({ role, text })),
+            messages: messages.map(({ role, text, proposedEdit }) => ({
+              role,
+              text,
+              ...(proposedEdit ? { proposedEdit } : {}),
+            })),
             updatedAt: lastActivityRef.current,
           })
         );
@@ -616,6 +632,13 @@ export function TranslateTab({
         prompt: `請簡明整理${countryName}免稅退稅門檻、必備證件與包裝規定。`,
         intent: 'general',
       },
+      {
+        id: 'ledger_edit',
+        label: '查帳或修改消費',
+        prompt:
+          '請幫我列出最近 3 筆消費紀錄，我想確認或修改其中一筆的付款人與分攤對象。',
+        intent: 'general',
+      },
     ];
   }, [lang, countryName, headingRegion, singleDestLabel, homeCountry]);
 
@@ -736,6 +759,30 @@ export function TranslateTab({
     }
   }
 
+  const handledExternalAskIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!externalAskRequest) return;
+    if (handledExternalAskIdRef.current === externalAskRequest.id) return;
+    handledExternalAskIdRef.current = externalAskRequest.id;
+
+    setSubMode('chat');
+    setAttachedPhotos([]);
+    setPendingIntent('general');
+    setAttachMenuOpen(false);
+    setInspirationOpen(false);
+    onExternalAskConsumed?.(externalAskRequest.id);
+
+    const promptText = externalAskRequest.prompt.trim();
+    if (!promptText) return;
+    if (aiAvailable && !chatBusy && !parsingReceipt) {
+      void handleSendChat(promptText);
+    } else {
+      setChatInput(promptText);
+      window.setTimeout(() => focusComposerAtEnd(promptText.length), 80);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalAskRequest, aiAvailable]);
+
   async function handleAttachPhotos(e: React.ChangeEvent<HTMLInputElement>) {
     const inputEl = e.currentTarget;
     const rawFiles = Array.from(inputEl.files ?? []);
@@ -827,15 +874,26 @@ export function TranslateTab({
           ...(audioToSend ? { audioDataUrl: audioToSend } : {}),
         }),
       });
-      const data = (await res.json()) as { reply?: string; error?: string };
+      const data = (await res.json()) as {
+        reply?: string;
+        error?: string;
+        proposedEdit?: ProposedExpenseEdit;
+      };
       if (!res.ok || !data.reply) {
         throw new Error(data.error || 'AI 暫時無法回應，請稍後再試');
       }
       setMessages((prev) => [
         ...prev,
-        { role: 'assistant', text: data.reply! },
+        {
+          role: 'assistant',
+          text: data.reply!,
+          ...(data.proposedEdit ? { proposedEdit: data.proposedEdit } : {}),
+        },
       ]);
       scrollChatToBottom();
+      if (data.proposedEdit && onReviewProposedEdit) {
+        onReviewProposedEdit(data.proposedEdit);
+      }
     } catch (err) {
       // Restore unsent user input/photos and roll back optimistic user turn
       const isAborted =
@@ -1372,8 +1430,14 @@ export function TranslateTab({
 
   return (
     <div className="flex flex-1 min-h-0 flex-col gap-2">
-      {/* Crisp Apple Unified 34px Top Bar: 2-Segment Control + Local/English Switcher + New Chat */}
-      <div className="flex shrink-0 items-center justify-between gap-1.5 sm:gap-2">
+      {/* Crisp Apple Unified 34px Top Bar: Aligned pixel-for-pixel with active stage width (kairos-chat-container in Chat mode on Laptop/Desktop) */}
+      <div
+        className={`flex shrink-0 items-center justify-between gap-1.5 sm:gap-2 ${
+          !compactNav && subMode === 'chat'
+            ? 'kairos-chat-container mx-auto w-full'
+            : 'w-full'
+        }`}
+      >
         {/* 2-Segment Control: 對話 | 翻譯字卡 */}
         <div
           role="tablist"
@@ -1626,10 +1690,10 @@ export function TranslateTab({
                       duration: reducedMotion ? 0.01 : 0.16,
                       ease: APPLE_EASE,
                     }}
-                    className="my-auto w-full max-w-2xl 2xl:max-w-4xl min-[2400px]:max-w-5xl py-1 text-center space-y-2.5 sm:space-y-3.5 [@media(max-height:680px)]:space-y-2"
+                    className="my-auto w-full max-w-2xl 2xl:max-w-4xl min-[2400px]:max-w-5xl py-1 text-center space-y-2.5 sm:space-y-3.5 [@media(max-height:740px)]:space-y-2"
                   >
                     <div
-                      className="mx-auto flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-2xl [@media(max-height:680px)]:hidden"
+                      className="mx-auto flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-2xl [@media(max-height:700px)]:hidden"
                       style={{
                         background: 'var(--brand-soft)',
                         color: 'var(--brand-text, var(--brand))',
@@ -1638,11 +1702,11 @@ export function TranslateTab({
                       <Sparkles className="h-5 w-5" />
                     </div>
                     <div className="space-y-1">
-                      <p className="text-base sm:text-lg font-bold tracking-tight md:text-xl lg:text-2xl [@media(max-height:600px)]:text-[15px]">
+                      <p className="text-base sm:text-lg font-bold tracking-tight md:text-xl lg:text-2xl [@media(max-height:640px)]:text-[15px]">
                         這趟去{headingRegion}，想問什麼或拍什麼？
                       </p>
                       <p
-                        className={`${textMain} leading-snug line-clamp-3 [@media(max-height:560px)]:hidden`}
+                        className={`${textMain} leading-snug line-clamp-3 [@media(max-height:580px)]:hidden`}
                         style={{ color: 'var(--muted)' }}
                       >
                         {messages[0]?.text}
@@ -1675,7 +1739,7 @@ export function TranslateTab({
                             disabled={chatBusy || !aiAvailable}
                             onMouseDown={(e) => e.preventDefault()}
                             onClick={() => fillPromptIntoComposer(preset)}
-                            className={`group relative flex min-h-[60px] sm:min-h-[74px] [@media(max-height:680px)]:min-h-[50px] flex-col items-start justify-between gap-1.5 rounded-2xl p-2.5 sm:p-3 [@media(max-height:680px)]:py-2 text-left font-semibold leading-snug transition-all duration-150 hover:-translate-y-0.5 active:scale-[0.98] motion-reduce:transition-none motion-reduce:hover:translate-y-0 motion-reduce:active:scale-100 disabled:opacity-45 cursor-pointer ${
+                            className={`group relative flex min-h-[60px] sm:min-h-[72px] [@media(max-height:740px)]:min-h-[54px] flex-col items-start justify-between gap-1.5 rounded-2xl p-2.5 sm:p-3 [@media(max-height:740px)]:py-2 text-left font-semibold leading-snug transition-all duration-150 hover:-translate-y-0.5 active:scale-[0.98] motion-reduce:transition-none motion-reduce:hover:translate-y-0 motion-reduce:active:scale-100 disabled:opacity-45 cursor-pointer ${
                               elderFont ? 'text-sm' : 'text-xs'
                             }`}
                             style={
@@ -1782,6 +1846,68 @@ export function TranslateTab({
                           ) : (
                             <div className="whitespace-pre-wrap">{m.text}</div>
                           )}
+                          {m.role === 'assistant' && m.proposedEdit && (() => {
+                            const proposal = m.proposedEdit;
+                            const isApplied = Boolean(
+                              appliedProposalIds?.has(proposal.proposalId)
+                            );
+                            return (
+                              <div
+                                className="mt-2 rounded-xl p-2.5 space-y-2 text-xs"
+                                style={{
+                                  background: 'var(--card)',
+                                  border: '1px solid var(--border)',
+                                }}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <p className="font-bold truncate">
+                                      {proposal.after.title}
+                                    </p>
+                                    <p
+                                      className="text-[11px] truncate"
+                                      style={{ color: 'var(--muted)' }}
+                                    >
+                                      {proposal.summary}
+                                    </p>
+                                  </div>
+                                  <span
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold"
+                                    style={
+                                      isApplied
+                                        ? {
+                                            background: 'var(--pos-soft, var(--brand-soft))',
+                                            color: 'var(--pos-fill, var(--brand-text))',
+                                          }
+                                        : {
+                                            background: 'var(--brand-soft)',
+                                            color: 'var(--brand-text)',
+                                          }
+                                    }
+                                  >
+                                    {isApplied ? (
+                                      <>
+                                        <Check className="h-3 w-3" />
+                                        <span>已套用修改</span>
+                                      </>
+                                    ) : (
+                                      <span>待確認修改</span>
+                                    )}
+                                  </span>
+                                </div>
+                                {!isApplied && onReviewProposedEdit && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onReviewProposedEdit(proposal)}
+                                    className="btn-soft-brand inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition active:scale-[0.99] cursor-pointer"
+                                  >
+                                    <span>檢視修改前後並確認</span>
+                                    <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </div>
                     ))}
@@ -2970,7 +3096,7 @@ export function TranslateTab({
                             lang: p.lang,
                           })
                         }
-                        className="rounded-2xl p-3 text-left space-y-1 transition active:scale-[0.98] motion-reduce:transition-none cursor-pointer"
+                        className="rounded-2xl p-3 text-left space-y-1 transition-all duration-150 active:scale-[0.98] [@media(hover:hover)_and_(pointer:fine)]:hover:-translate-y-0.5 [@media(hover:hover)_and_(pointer:fine)]:hover:border-[var(--brand)]/35 motion-reduce:transition-none motion-reduce:hover:translate-y-0 cursor-pointer"
                         style={{
                           background: 'var(--card)',
                           border: '1px solid var(--border)',

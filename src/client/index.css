@@ -392,6 +392,26 @@
   .divide-x > :not(:last-child) {
     border-color: var(--border);
   }
+
+  /* Lock out accidental text selection across horizontal swipe decks, rows, and active mouse drags
+     while preserving normal text selection inside form inputs and textareas */
+  :root[data-dragging-x='true'],
+  :root[data-dragging-x='true'] * {
+    -webkit-user-select: none !important;
+    user-select: none !important;
+  }
+
+  .kairos-no-select {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  .kairos-no-select input,
+  .kairos-no-select textarea,
+  .kairos-no-select [contenteditable='true'] {
+    -webkit-user-select: text;
+    user-select: text;
+  }
 }
 
 @utility safe-main-pad {
@@ -402,27 +422,27 @@
   padding-bottom: calc(3.85rem + var(--mobile-tabbar-bottom));
 }
 
-/* Responsive Wide-Display Shell System: Laptop (13"–16") -> 24" -> 27" 5K (2560px) -> 32" 6K/4K (3008px–3840px) */
+/* Responsive Shell System: Calm editorial margins on Laptops (13"–16") -> Fluid expansion on 24" -> 27" 5K (2560px) -> 32" 6K/4K (3008px–3840px) */
 .kairos-shell-container {
   width: 100%;
-  max-width: 72rem;
+  max-width: min(68rem, 100%);
 }
 
 @media (min-width: 1280px) {
   .kairos-shell-container {
-    max-width: min(84rem, calc(100vw - 3rem));
+    max-width: min(75rem, calc(100vw - 4.5rem));
   }
 }
 
-@media (min-width: 1536px) {
+@media (min-width: 1512px) {
   .kairos-shell-container {
-    max-width: min(98rem, calc(100vw - 5rem));
+    max-width: min(83rem, calc(100vw - 6rem));
   }
 }
 
-@media (min-width: 1920px) {
+@media (min-width: 1900px) {
   .kairos-shell-container {
-    max-width: min(114rem, calc(100vw - 7rem));
+    max-width: min(108rem, calc(100vw - 7rem));
   }
 }
 
@@ -438,27 +458,27 @@
   }
 }
 
-/* Responsive AI Chat Stage Width: scales smoothly with 13"–32" displays while preserving readable measure */
+/* Responsive AI Chat Stage Width: compact & focused on 13"–16" laptops (~38–42 CJK chars/line), scaling smoothly up to 27"–32" displays */
 .kairos-chat-container {
   width: 100%;
-  max-width: 56rem;
+  max-width: 52rem;
 }
 
 @media (min-width: 1280px) {
   .kairos-chat-container {
-    max-width: 66rem;
+    max-width: 57rem;
   }
 }
 
-@media (min-width: 1536px) {
+@media (min-width: 1512px) {
   .kairos-chat-container {
-    max-width: 76rem;
+    max-width: 63rem;
   }
 }
 
-@media (min-width: 1920px) {
+@media (min-width: 1900px) {
   .kairos-chat-container {
-    max-width: 88rem;
+    max-width: 80rem;
   }
 }
 

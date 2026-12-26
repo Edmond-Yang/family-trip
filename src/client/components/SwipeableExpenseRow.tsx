@@ -8,7 +8,11 @@ import {
   PinOff,
   Trash2,
 } from 'lucide-react';
-import { prefersReducedMotion } from '../lib/motion';
+import {
+  beginHorizontalMouseDrag,
+  endHorizontalMouseDrag,
+  prefersReducedMotion,
+} from '../lib/motion';
 import {
   formatForeign,
   formatShortDateTime,
@@ -85,13 +89,33 @@ export function SwipeableExpenseRow({
   const longPressTimerRef = useRef<number | null>(null);
   const onPeekRef = useRef(onPeek);
   onPeekRef.current = onPeek;
+  const onTogglePinRef = useRef(onTogglePin);
+  onTogglePinRef.current = onTogglePin;
+  const canEditRef = useRef(canEdit);
+  canEditRef.current = canEdit;
+  const rightWidthRef = useRef(rightActionWidth);
+  rightWidthRef.current = rightActionWidth;
+  const offsetXRef = useRef(offsetX);
+  offsetXRef.current = offsetX;
+
+  const wheelStateRef = useRef({
+    axis: 'none' as 'none' | 'x' | 'y',
+    startOffset: 0,
+    accDx: 0,
+    peakAbs: 0,
+    lastAbs: 0,
+    lastTs: 0,
+    snapped: false,
+    settleTimer: null as number | null,
+  });
 
   const closeRow = useCallback(() => {
     setDragging(false);
+    offsetXRef.current = 0;
     setOffsetX(0);
   }, []);
 
-  // Ensure at most one row stays swiped open, and auto-close on outside tap or list scroll
+  // Ensure at most one row stays swiped open, and auto-close on outside tap or real vertical list scroll
   useEffect(() => {
     if (offsetX === 0) {
       if (activeOpenExpenseRowCloseFn === closeRow) {
@@ -108,21 +132,42 @@ export function SwipeableExpenseRow({
     }
     activeOpenExpenseRowCloseFn = closeRow;
 
+    const initialWinY = typeof window !== 'undefined' ? window.scrollY : 0;
+    let scrollTargetBase: WeakMap<EventTarget, number> | null =
+      typeof WeakMap !== 'undefined' ? new WeakMap() : null;
+
     const onDocPointerDown = (ev: PointerEvent) => {
       const root = rowRootRef.current;
       if (root && ev.target instanceof Node && !root.contains(ev.target)) {
         closeRow();
       }
     };
-    const onDocScroll = () => {
-      if (!dragging) {
+    const onDocScroll = (ev: Event) => {
+      if (dragging || wheelStateRef.current.axis === 'x') return;
+      if (
+        ev.target === document ||
+        ev.target === window ||
+        ev.target === document.documentElement
+      ) {
+        if (Math.abs(window.scrollY - initialWinY) < 6) return;
         closeRow();
+        return;
       }
+      if (ev.target instanceof HTMLElement && scrollTargetBase) {
+        const prevTop = scrollTargetBase.get(ev.target);
+        if (prevTop === undefined) {
+          scrollTargetBase.set(ev.target, ev.target.scrollTop);
+          return;
+        }
+        if (Math.abs(ev.target.scrollTop - prevTop) < 6) return;
+      }
+      closeRow();
     };
 
     document.addEventListener('pointerdown', onDocPointerDown, true);
     window.addEventListener('scroll', onDocScroll, true);
     return () => {
+      scrollTargetBase = null;
       document.removeEventListener('pointerdown', onDocPointerDown, true);
       window.removeEventListener('scroll', onDocScroll, true);
       if (activeOpenExpenseRowCloseFn === closeRow) {
@@ -146,6 +191,174 @@ export function SwipeableExpenseRow({
   useEffect(() => {
     return () => clearLongPressTimers();
   }, [clearLongPressTimers]);
+
+  // Native macOS / Windows Trackpad 2-Finger Horizontal Swipe Support (`wheel` deltaX)
+  useEffect(() => {
+    const root = rowRootRef.current;
+    if (!root) return;
+
+    const clampForWidth = (
+      val: number,
+      startOffset: number,
+      rWidth: number
+    ) => {
+      if (startOffset < -10) {
+        return Math.max(-rWidth - 12, Math.min(0, val));
+      }
+      if (startOffset > 10) {
+        return Math.max(0, Math.min(LEFT_ACTION_WIDTH + 12, val));
+      }
+      return Math.max(-rWidth - 12, Math.min(LEFT_ACTION_WIDTH + 12, val));
+    };
+
+    const snapWheel = () => {
+      const ws = wheelStateRef.current;
+      if (ws.settleTimer !== null) {
+        window.clearTimeout(ws.settleTimer);
+        ws.settleTimer = null;
+      }
+      ws.snapped = true;
+      setDragging(false);
+      suppressClickUntilRef.current = performance.now() + 220;
+
+      const rWidth = rightWidthRef.current;
+      const startOffset = ws.startOffset;
+      const liveX = clampForWidth(startOffset + ws.accDx, startOffset, rWidth);
+
+      let nextX = 0;
+      if (startOffset < -10) {
+        nextX =
+          liveX >= startOffset + CLOSE_DRAG_THRESHOLD ? 0 : -rWidth;
+      } else if (startOffset > 10) {
+        if (ws.accDx > 18 && liveX >= FULL_PIN_THRESHOLD) {
+          offsetXRef.current = 0;
+          setOffsetX(0);
+          onTogglePinRef.current();
+          return;
+        }
+        nextX =
+          liveX <= startOffset - CLOSE_DRAG_THRESHOLD ? 0 : LEFT_ACTION_WIDTH;
+      } else {
+        if (liveX >= FULL_PIN_THRESHOLD) {
+          offsetXRef.current = 0;
+          setOffsetX(0);
+          onTogglePinRef.current();
+          return;
+        }
+        if (liveX >= SNAP_THRESHOLD) {
+          nextX = LEFT_ACTION_WIDTH;
+        } else if (liveX <= -SNAP_THRESHOLD) {
+          nextX = -rWidth;
+        } else {
+          nextX = 0;
+        }
+      }
+      offsetXRef.current = nextX;
+      setOffsetX(nextX);
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || !canEditRef.current) return;
+      const ws = wheelStateRef.current;
+      const now = performance.now();
+      const mult = e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? 240 : 1;
+      const dx = -e.deltaX * mult;
+      const dy = e.deltaY * mult;
+
+      if (now - ws.lastTs > 140) {
+        if (ws.settleTimer !== null) {
+          window.clearTimeout(ws.settleTimer);
+          ws.settleTimer = null;
+        }
+        ws.axis = 'none';
+        ws.accDx = 0;
+        ws.peakAbs = 0;
+        ws.lastAbs = 0;
+        ws.snapped = false;
+        ws.startOffset = offsetXRef.current;
+      }
+      ws.lastTs = now;
+
+      if (ws.axis === 'none') {
+        if (Math.abs(dx) < 1.5 && Math.abs(dy) < 1.5) return;
+        if (Math.abs(dx) > Math.abs(dy) * 1.2) {
+          ws.axis = 'x';
+          ws.startOffset = offsetXRef.current;
+          ws.accDx = 0;
+          ws.peakAbs = 0;
+          ws.snapped = false;
+        } else {
+          ws.axis = 'y';
+          return;
+        }
+      }
+
+      if (ws.axis !== 'x') return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      const absDx = Math.abs(dx);
+      if (ws.snapped) {
+        const reversed =
+          (dx > 1.5 && ws.accDx < 0) || (dx < -1.5 && ws.accDx > 0);
+        const freshSpike = absDx > Math.max(14, ws.lastAbs * 1.5);
+        if (reversed || freshSpike) {
+          ws.snapped = false;
+          ws.startOffset = offsetXRef.current;
+          ws.accDx = 0;
+          ws.peakAbs = 0;
+        } else {
+          ws.lastAbs = absDx;
+          return;
+        }
+      }
+
+      ws.lastAbs = absDx;
+      ws.peakAbs = Math.max(ws.peakAbs, absDx);
+      ws.accDx += dx;
+
+      const rWidth = rightWidthRef.current;
+      const liveX = clampForWidth(
+        ws.startOffset + ws.accDx,
+        ws.startOffset,
+        rWidth
+      );
+      offsetXRef.current = liveX;
+      setDragging(true);
+      setOffsetX(liveX);
+
+      if (ws.settleTimer !== null) {
+        window.clearTimeout(ws.settleTimer);
+        ws.settleTimer = null;
+      }
+
+      const hitTerminalStop =
+        (ws.startOffset < -10 && liveX >= 0) ||
+        (ws.startOffset > 10 && liveX <= 0) ||
+        (ws.startOffset >= -10 && liveX <= -rWidth) ||
+        (ws.startOffset <= 10 && liveX >= FULL_PIN_THRESHOLD);
+      const enteredMomentumDecay =
+        Math.abs(ws.accDx) >= SNAP_THRESHOLD &&
+        ws.peakAbs >= 8 &&
+        absDx < ws.peakAbs * 0.35;
+
+      if (hitTerminalStop || enteredMomentumDecay) {
+        snapWheel();
+      } else {
+        ws.settleTimer = window.setTimeout(snapWheel, 110);
+      }
+    };
+
+    root.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      root.removeEventListener('wheel', onWheel);
+      if (wheelStateRef.current.settleTimer !== null) {
+        window.clearTimeout(wheelStateRef.current.settleTimer);
+        wheelStateRef.current.settleTimer = null;
+      }
+    };
+  }, []);
 
   function clampOffset(val: number, startOffset: number) {
     // Directional zero-crossing lock:
@@ -223,6 +436,9 @@ export function SwipeableExpenseRow({
         axisRef.current = 'x';
         didSwipeRef.current = true;
         setDragging(true);
+        if (e.pointerType === 'mouse') {
+          beginHorizontalMouseDrag();
+        }
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
           capturedPointerIdRef.current = e.pointerId;
@@ -252,6 +468,9 @@ export function SwipeableExpenseRow({
 
   function finishDrag(e: React.PointerEvent<HTMLDivElement>) {
     clearLongPressTimers();
+    if (e.pointerType === 'mouse') {
+      endHorizontalMouseDrag();
+    }
 
     if (capturedPointerIdRef.current !== null) {
       try {
@@ -276,6 +495,9 @@ export function SwipeableExpenseRow({
     }
     axisRef.current = 'none';
     setDragging(false);
+    // Suppress immediate click after pointer drag release; never leave didSwipeRef stuck true
+    suppressClickUntilRef.current = performance.now() + 280;
+    didSwipeRef.current = false;
 
     // 1. Closing from an already-open right tray ([編輯 | 刪除], startOffset < -10):
     // Any gentle right drag (>= 22px), right flick, or tap-with-wobble closes straight to 0 (never opens Pin).
@@ -532,6 +754,7 @@ export function SwipeableExpenseRow({
 
       {/* Foreground Swipeable Content */}
       <div
+        onDragStart={(e) => e.preventDefault()}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishDrag}
@@ -556,7 +779,7 @@ export function SwipeableExpenseRow({
         <button
           type="button"
           onClick={handleRowClick}
-          className="flex min-h-[56px] w-full min-w-0 items-center justify-between gap-3 px-4 py-2.5 text-left cursor-pointer active:opacity-80 select-none"
+          className="flex min-h-[56px] w-full min-w-0 items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors cursor-pointer active:opacity-80 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-black/[0.022] dark:[@media(hover:hover)_and_(pointer:fine)]:hover:bg-white/[0.03] select-none"
           style={{ WebkitTouchCallout: 'none' }}
         >
           <div className="flex min-w-0 flex-1 items-center gap-3">

@@ -12,7 +12,13 @@ import {
 } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { DESKTOP_LAYOUT_MEDIA_QUERY } from '../lib/env-detect';
-import { APPLE_EASE, APPLE_SPRING } from '../lib/motion';
+import {
+  APPLE_EASE,
+  APPLE_SPRING,
+  beginHorizontalMouseDrag,
+  clearBrowserTextSelection,
+  endHorizontalMouseDrag,
+} from '../lib/motion';
 import {
   findPageIndexForItem,
   getPackedPagesSignature,
@@ -2090,6 +2096,37 @@ export function BoundedPageDeck<T>({
   });
 
   const deckSuppressClickUntilRef = useRef(0);
+  const mouseGestureRef = useRef({
+    active: false,
+    pointerId: -1,
+    captured: false,
+    axisLock: null as 'x' | 'y' | null,
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastTime: 0,
+    velocityX: 0,
+    rawDx: 0,
+  });
+  const wheelGestureRef = useRef({
+    acc: 0,
+    lockedDir: 0 as -1 | 0 | 1,
+    lastAbs: 0,
+    lastEventTs: 0,
+    lastStepTs: 0,
+  });
+  const wheelDeckStateRef = useRef({
+    safePageIndex,
+    totalPages,
+    needsCompactScrollFallback,
+    setPage,
+  });
+  wheelDeckStateRef.current = {
+    safePageIndex,
+    totalPages,
+    needsCompactScrollFallback,
+    setPage,
+  };
 
   useEffect(() => {
     onTotalPagesChange?.(totalPages);
@@ -2134,6 +2171,7 @@ export function BoundedPageDeck<T>({
     }
     if (
       gestureRef.current.axisLock === 'x' ||
+      mouseGestureRef.current.axisLock === 'x' ||
       capsuleScrubRef.current.moved
     ) {
       return;
@@ -2357,6 +2395,252 @@ export function BoundedPageDeck<T>({
       setPage(nextIdx);
     }
   }
+
+  // Desktop Mouse Click-and-Drag Horizontal Page Swipe (mirrors mobile 1:1 GPU touch paging)
+  function handleDeckPointerDown(e: PointerEvent<HTMLDivElement>) {
+    if (
+      !allowHorizontalSwipe ||
+      totalPages <= 1 ||
+      e.pointerType !== 'mouse' ||
+      e.button !== 0
+    ) {
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        '[data-no-swipe="true"], [data-swipe-row-enabled="true"], input, textarea, select, a'
+      )
+    ) {
+      return;
+    }
+    if (isFocusedFormControl(target)) return;
+
+    clearBrowserTextSelection();
+    if (
+      !target?.closest(
+        'button, a, input, textarea, select, label, [role="button"], [tabindex]'
+      )
+    ) {
+      e.preventDefault();
+    }
+
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    mouseGestureRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      captured: false,
+      axisLock: null,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastTime: performance.now(),
+      velocityX: 0,
+      rawDx: 0,
+    };
+  }
+
+  function handleDeckPointerMove(e: PointerEvent<HTMLDivElement>) {
+    const mg = mouseGestureRef.current;
+    if (
+      !allowHorizontalSwipe ||
+      totalPages <= 1 ||
+      !mg.active ||
+      e.pointerType !== 'mouse' ||
+      mg.pointerId !== e.pointerId
+    ) {
+      return;
+    }
+    if (e.buttons !== 1) {
+      handleDeckPointerEnd(e);
+      return;
+    }
+
+    const dx = e.clientX - mg.startX;
+    const dy = e.clientY - mg.startY;
+
+    if (!mg.axisLock) {
+      if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+      if (Math.abs(dy) > Math.abs(dx) * 1.15) {
+        mg.axisLock = 'y';
+        mg.active = false;
+        return;
+      }
+      mg.axisLock = 'x';
+      beginHorizontalMouseDrag();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        mg.captured = true;
+      } catch {
+        // Ignore synthetic events without active pointerId
+      }
+    }
+
+    if (mg.axisLock === 'x') {
+      e.stopPropagation();
+      const now = performance.now();
+      const dt = now - mg.lastTime;
+      if (dt > 0) {
+        const instV = (e.clientX - mg.lastX) / dt;
+        mg.velocityX = mg.velocityX * 0.35 + instV * 0.65;
+        mg.lastX = e.clientX;
+        mg.lastTime = now;
+      }
+      mg.rawDx = dx;
+      const vw = viewportRef.current?.clientWidth || 340;
+      const atStart = safePageIndex === 0 && dx > 0;
+      const atEnd = safePageIndex === totalPages - 1 && dx < 0;
+      const resisted = atStart || atEnd ? dx * 0.26 : dx;
+      const clamped = Math.max(-vw * 0.94, Math.min(vw * 0.94, resisted));
+      gestureRef.current.pendingDx = clamped;
+      if (rafRef.current === null) {
+        rafRef.current = window.requestAnimationFrame(flushDeckDrag);
+      }
+    }
+  }
+
+  function handleDeckPointerEnd(e: PointerEvent<HTMLDivElement>) {
+    const mg = mouseGestureRef.current;
+    if (!mg.active && mg.axisLock !== 'x') return;
+
+    if (mg.captured) {
+      try {
+        if (e.currentTarget.hasPointerCapture(mg.pointerId)) {
+          e.currentTarget.releasePointerCapture(mg.pointerId);
+        }
+      } catch {
+        // Ignore release errors
+      }
+      mg.captured = false;
+    }
+
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+
+    let nextIdx = safePageIndex;
+    if (mg.axisLock === 'x') {
+      e.stopPropagation();
+      deckSuppressClickUntilRef.current = performance.now() + 360;
+      const vw = viewportRef.current?.clientWidth || 340;
+      const dx = mg.rawDx;
+      const vx = mg.velocityX;
+      const distThreshold = Math.min(44, vw * 0.12);
+
+      const shouldNext =
+        (dx <= -distThreshold || (vx < -0.2 && dx < -12)) &&
+        safePageIndex < totalPages - 1;
+      const shouldPrev =
+        (dx >= distThreshold || (vx > 0.2 && dx > 12)) && safePageIndex > 0;
+
+      if (shouldNext) nextIdx = safePageIndex + 1;
+      else if (shouldPrev) nextIdx = safePageIndex - 1;
+
+      applyDeckPosition(nextIdx, true);
+    }
+
+    mg.active = false;
+    mg.pointerId = -1;
+    mg.axisLock = null;
+    mg.rawDx = 0;
+    mg.velocityX = 0;
+    gestureRef.current.pendingDx = 0;
+    endHorizontalMouseDrag();
+
+    if (nextIdx !== safePageIndex) {
+      setPage(nextIdx);
+    }
+  }
+
+  // MacBook / Desktop Trackpad 2-Finger Swipe (deltaX) & Mouse Wheel Paging (deltaY) with Inertia Guard
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || totalPages <= 1) return;
+
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) return;
+      const state = wheelDeckStateRef.current;
+      if (state.totalPages <= 1) return;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          '[data-no-swipe="true"], textarea, select'
+        )
+      ) {
+        return;
+      }
+      if (
+        typeof document !== 'undefined' &&
+        document.activeElement instanceof HTMLInputElement &&
+        document.activeElement.type === 'number' &&
+        target === document.activeElement
+      ) {
+        return;
+      }
+
+      const useX = Math.abs(e.deltaX) >= Math.abs(e.deltaY);
+      if (!useX && state.needsCompactScrollFallback) {
+        return;
+      }
+
+      const mult = e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? 240 : 1;
+      const delta = (useX ? e.deltaX : e.deltaY) * mult;
+      if (Math.abs(delta) < 0.6) return;
+
+      // Prevent browser Back/Forward swipe navigation & modal overscroll bounce
+      e.preventDefault();
+      e.stopPropagation();
+
+      const wg = wheelGestureRef.current;
+      const now = performance.now();
+      const dir: -1 | 1 = delta > 0 ? 1 : -1;
+      const abs = Math.abs(delta);
+
+      if (now - wg.lastEventTs > 140) {
+        wg.acc = 0;
+        wg.lockedDir = 0;
+        wg.lastAbs = 0;
+      }
+      wg.lastEventTs = now;
+
+      if (wg.lockedDir !== 0) {
+        const reversed = dir !== wg.lockedDir;
+        const secondDistinctSwipe =
+          now - wg.lastStepTs > 130 && abs > Math.max(14, wg.lastAbs * 1.45);
+        if (reversed || secondDistinctSwipe) {
+          wg.lockedDir = 0;
+          wg.acc = 0;
+        } else {
+          wg.lastAbs = abs;
+          return;
+        }
+      }
+
+      wg.lastAbs = abs;
+      wg.acc += delta;
+
+      const threshold = e.deltaMode === 1 || (!useX && abs >= 40) ? 24 : 36;
+      if (Math.abs(wg.acc) >= threshold) {
+        wg.acc = 0;
+        wg.lockedDir = dir;
+        wg.lastStepTs = now;
+        const nextPage = state.safePageIndex + dir;
+        if (nextPage >= 0 && nextPage < state.totalPages) {
+          state.setPage(nextPage);
+        }
+      }
+    };
+
+    viewport.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      viewport.removeEventListener('wheel', onWheel);
+    };
+  }, [totalPages]);
 
   // Interactive Apple UIPageControl capsule: tap left/right half to step, drag horizontally to scrub
   function resolveCapsuleProgress(clientX: number): number | null {
@@ -2608,7 +2892,7 @@ export function BoundedPageDeck<T>({
       aria-label={ariaLabel}
       onFocusCapture={handleFocusCapture}
       onBlurCapture={handleBlurCapture}
-      className={`flex h-full min-h-0 w-full flex-col justify-start overflow-hidden ${className}`}
+      className={`kairos-no-select select-none flex h-full min-h-0 w-full flex-col justify-start overflow-hidden ${className}`}
     >
       {/* Always-mounted continuous GPU horizontal track with 24px inter-page breathing whitespace */}
       <div
@@ -2634,6 +2918,15 @@ export function BoundedPageDeck<T>({
           touchAction:
             allowHorizontalSwipe && totalPages > 1 ? 'pan-y' : 'auto',
         }}
+        onDragStart={
+          allowHorizontalSwipe ? (e) => e.preventDefault() : undefined
+        }
+        onPointerDown={allowHorizontalSwipe ? handleDeckPointerDown : undefined}
+        onPointerMove={allowHorizontalSwipe ? handleDeckPointerMove : undefined}
+        onPointerUp={allowHorizontalSwipe ? handleDeckPointerEnd : undefined}
+        onPointerCancel={
+          allowHorizontalSwipe ? handleDeckPointerEnd : undefined
+        }
         onTouchStart={allowHorizontalSwipe ? handleDeckTouchStart : undefined}
         onTouchMove={allowHorizontalSwipe ? handleDeckTouchMove : undefined}
         onTouchEnd={allowHorizontalSwipe ? handleDeckTouchEnd : undefined}

@@ -4081,7 +4081,7 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       .json<{ token?: string }>()
       .catch(() => ({ token: undefined }));
     const token = body.token?.trim();
-    if (!token) return c.json({ error: '缺少房間邀請碼' }, 400);
+    if (!token) return c.json({ error: '缺少帳本邀請碼' }, 400);
 
     const tokenHash = await hashSecretToken('invite', token, c.env, c.req.url);
     const invite = await c.env.DB.prepare(
@@ -4112,7 +4112,7 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       invite.expires_at <= nowIso ||
       invite.used_count >= invite.max_uses
     ) {
-      return c.json({ error: '房間 QR Code 無效、已過期或名額已滿' }, 410);
+      return c.json({ error: '帳本 QR Code 無效、已過期或名額已滿' }, 410);
     }
     if (await isTripJoinPaused(c.env.DB, invite.trip_id)) {
       return c.json(
@@ -4170,7 +4170,7 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
 
     if ((consumeInvite.meta.changes ?? 0) !== 1) {
       return c.json(
-        { error: '房間 QR Code 已過期或名額已滿', code: 'INVITE_EXHAUSTED' },
+        { error: '帳本 QR Code 已過期或名額已滿', code: 'INVITE_EXHAUSTED' },
         409
       );
     }
@@ -5382,6 +5382,8 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
     );
     if (contentType.includes('text/html')) {
       out.headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+    } else if (c.req.path.startsWith('/assets/') && res.status === 200) {
+      out.headers.set('Cache-Control', 'public, max-age=31536000, immutable');
     }
     return out;
   });

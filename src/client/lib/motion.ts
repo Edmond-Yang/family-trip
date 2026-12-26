@@ -43,3 +43,42 @@ export function prefersReducedMotion(): boolean {
   }
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
+
+let globalDragCleanupBound = false;
+
+export function clearBrowserTextSelection(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const sel = window.getSelection?.();
+    if (sel && sel.rangeCount > 0) {
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+      sel.removeAllRanges();
+    }
+  } catch {
+    // Ignore selection API errors
+  }
+}
+
+export function endHorizontalMouseDrag(): void {
+  if (typeof document === 'undefined') return;
+  delete document.documentElement.dataset.draggingX;
+}
+
+export function beginHorizontalMouseDrag(): void {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  clearBrowserTextSelection();
+  document.documentElement.dataset.draggingX = 'true';
+  if (!globalDragCleanupBound) {
+    globalDragCleanupBound = true;
+    const cleanup = () => endHorizontalMouseDrag();
+    window.addEventListener('pointerup', cleanup, true);
+    window.addEventListener('pointercancel', cleanup, true);
+    window.addEventListener('blur', cleanup);
+  }
+}

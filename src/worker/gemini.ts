@@ -411,8 +411,9 @@ async function generateWithGemini(
         round + 1 >= maxRounds
           ? {
               toolBudgetExhausted: true,
-              instruction:
-                '工具驗算已達上限，請依目前已確認結果直接輸出最終嚴格 JSON，不要再呼叫工具。',
+              instruction: params.expectJson
+                ? '工具驗算已達上限，請依目前已確認結果直接輸出最終嚴格 JSON，不要再呼叫工具。'
+                : '工具查詢已完成，請直接依查詢結果用自然台灣繁體中文回答旅客，不要再呼叫工具。',
             }
           : null;
       for (const part of functionCalls) {
@@ -652,8 +653,9 @@ async function generateWithOpenAi(
       if (round + 1 >= maxRounds) {
         messages.push({
           role: 'user',
-          content:
-            '工具驗算已達上限，請依目前已確認結果直接輸出最終嚴格 JSON，不要再呼叫工具。',
+          content: params.expectJson
+            ? '工具驗算已達上限，請依目前已確認結果直接輸出最終嚴格 JSON，不要再呼叫工具。'
+            : '工具查詢已完成，請直接依查詢結果用自然台灣繁體中文回答旅客，不要再呼叫工具。',
         });
       }
 
@@ -842,7 +844,9 @@ async function generateWithAnthropic(
       if (round + 1 >= maxRounds) {
         toolResultBlocks.push({
           type: 'text',
-          text: '工具驗算已達上限，請依目前已確認結果直接輸出最終嚴格 JSON，不要再呼叫工具。',
+          text: params.expectJson
+            ? '工具驗算已達上限，請依目前已確認結果直接輸出最終嚴格 JSON，不要再呼叫工具。'
+            : '工具查詢已完成，請直接依查詢結果用自然台灣繁體中文回答旅客，不要再呼叫工具。',
         });
       }
 

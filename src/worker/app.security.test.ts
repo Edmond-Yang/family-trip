@@ -215,6 +215,41 @@ function createTestGeminiClient(): GeminiClient {
   return {
     async generate(params) {
       if (!params.expectJson) {
+        const firstText =
+          params.parts.find((p): p is { text: string } => 'text' in p)?.text ??
+          '';
+        if (
+          params.onToolCall &&
+          params.tools?.some((t) => t.name === 'search_trip_expenses') &&
+          firstText.includes('查帳測試')
+        ) {
+          const toolOut = await params.onToolCall('search_trip_expenses', {
+            query: '禮物',
+            broadScan: true,
+          });
+          return {
+            text: JSON.stringify(toolOut),
+            promptTokens: 120,
+            outputTokens: 60,
+          };
+        }
+        const editMatch = firstText.match(/改帳測試:(\{.+\})/);
+        if (
+          editMatch &&
+          params.onToolCall &&
+          params.tools?.some((t) => t.name === 'propose_expense_edit')
+        ) {
+          const parsedArgs = JSON.parse(editMatch[1]!) as Record<string, unknown>;
+          const toolOut = await params.onToolCall(
+            'propose_expense_edit',
+            parsedArgs
+          );
+          return {
+            text: JSON.stringify(toolOut),
+            promptTokens: 140,
+            outputTokens: 70,
+          };
+        }
         return {
           text: '推薦伊勢丹 7 樓和食區，座位寬敞適合 6 位家人。',
           promptTokens: 80,
@@ -3304,6 +3339,227 @@ describe('M1 Security & Auth Foundation', () => {
     const exhaustedCalls = concurrentCalls.filter((r) => r.status === 403).length;
     expect(okCalls).toBe(2);
     expect(exhaustedCalls).toBe(2);
+
+    // [AI Privacy & Anonymous Item Explainer]
+    // 1) Owner creates a private personal expense ('秘密禮物私帳' / '秘密鑽戒') + sensitive note
+    const secretPrivRes = await req(`/api/trips/${owner.trip.id}/expenses`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        title: '秘密禮物私帳',
+        status: 'personal',
+        visibility: 'private',
+        subtotalMinor: 15800,
+        fxRate: 0.2,
+        note: '絕不可外洩的私密備註999',
+        items: [
+          {
+            id: 'sec-1',
+            label: 'ﾋﾐﾂﾉﾕﾋﾞﾜ',
+            translatedLabel: '秘密鑽戒',
+            amountMinor: 15800,
+            participantIds: [owner.user.id],
+          },
+        ],
+      },
+    });
+    expect(secretPrivRes.status).toBe(201);
+    const secretPrivBody = (await secretPrivRes.json()) as {
+      expense: { id: string };
+    };
+
+    // Grant Dad temporary AI access from Owner -> Dad MUST NOT see Owner's private expense or any note via AI tool!
+    const dadGrantPush = await req('/api/ai/grants/push', {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: { borrowerUserId: dad.user.id, durationHours: 48, maxCalls: 10 },
+    });
+    expect(dadGrantPush.status).toBe(201);
+    const dadAiLedgerRes = await req(`/api/trips/${owner.trip.id}/ai/chat`, {
+      method: 'POST',
+      cookie: dad.cookie,
+      body: {
+        messages: [{ role: 'user', text: '查帳測試：列出所有禮物與私帳' }],
+      },
+    });
+    expect(dadAiLedgerRes.status).toBe(200);
+    const dadAiBody = (await dadAiLedgerRes.json()) as { reply: string };
+    expect(dadAiBody.reply).not.toContain('秘密禮物私帳');
+    expect(dadAiBody.reply).not.toContain('秘密鑽戒');
+    expect(dadAiBody.reply).not.toContain('絕不可外洩的私密備註999');
+    expect(dadAiBody.reply).toContain('無印良品 博多運河城店');
+
+    // Owner querying his own AI chat ledger tool CAN see his own personal expense (still without sensitive raw note)
+    const ownerAiLedgerRes = await req(`/api/trips/${owner.trip.id}/ai/chat`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        messages: [{ role: 'user', text: '查帳測試：找我買的禮物' }],
+      },
+    });
+    expect(ownerAiLedgerRes.status).toBe(200);
+    const ownerAiBody = (await ownerAiLedgerRes.json()) as { reply: string };
+    expect(ownerAiBody.reply).toContain('秘密禮物私帳');
+    expect(ownerAiBody.reply).toContain('秘密鑽戒');
+    expect(ownerAiBody.reply).not.toContain('絕不可外洩的私密備註999');
+
+    // 2) Anonymous /ai/explain-item works for trip member (200)
+    const explainRes = await req(`/api/trips/${owner.trip.id}/ai/explain-item`, {
+      method: 'POST',
+      cookie: dad.cookie,
+      body: {
+        storeName: '松本清',
+        originalLabel: 'ｱﾘﾅﾐﾝEXﾌﾟﾗｽ 270T',
+        translatedLabel: '合利他命 EX Plus',
+        currency: 'JPY',
+        amountMinor: 5980,
+      },
+    });
+    expect(explainRes.status).toBe(200);
+    const explainBody = (await explainRes.json()) as { explanation: string };
+    expect(explainBody.explanation.length).toBeGreaterThan(0);
+
+    // 3) Read-only propose_expense_edit: RBAC enforcement + Before/After diff + zero silent DB mutation
+    const filmExpRes = await req(`/api/trips/${owner.trip.id}/expenses`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        title: '底片專賣店',
+        category: '購物藥妝',
+        status: 'settled_split',
+        visibility: 'trip',
+        paidBy: owner.user.id,
+        splitMode: 'equal',
+        participantIds: [owner.user.id, dad.user.id],
+        currency: 'JPY',
+        subtotalMinor: 6930,
+        fxRate: 0.2,
+      },
+    });
+    expect(filmExpRes.status).toBe(201);
+    const filmExpBody = (await filmExpRes.json()) as {
+      expense: { id: string };
+    };
+    const filmExpId = filmExpBody.expense.id;
+
+    // 3a) Dad (regular member, neither payer nor creator) CANNOT propose edit on Owner's expense
+    const dadUnauthorizedProposal = await req(
+      `/api/trips/${owner.trip.id}/ai/chat`,
+      {
+        method: 'POST',
+        cookie: dad.cookie,
+        body: {
+          messages: [
+            {
+              role: 'user',
+              text: `改帳測試:${JSON.stringify({
+                expenseId: filmExpId,
+                subtotalMinor: 100,
+              })}`,
+            },
+          ],
+        },
+      }
+    );
+    expect(dadUnauthorizedProposal.status).toBe(200);
+    const dadUnauthJson = (await dadUnauthorizedProposal.json()) as {
+      reply: string;
+      proposedEdit?: unknown;
+    };
+    expect(dadUnauthJson.proposedEdit).toBeUndefined();
+    expect(dadUnauthJson.reply).toContain('無法修改此筆消費');
+
+    // 3b) Dad CANNOT probe or propose edit on Owner's private expense
+    const dadPrivateProbe = await req(`/api/trips/${owner.trip.id}/ai/chat`, {
+      method: 'POST',
+      cookie: dad.cookie,
+      body: {
+        messages: [
+          {
+            role: 'user',
+            text: `改帳測試:${JSON.stringify({
+              expenseId: secretPrivBody.expense.id,
+              title: '偷改私帳',
+            })}`,
+          },
+        ],
+      },
+    });
+    expect(dadPrivateProbe.status).toBe(200);
+    const dadPrivProbeJson = (await dadPrivateProbe.json()) as {
+      reply: string;
+      proposedEdit?: unknown;
+    };
+    expect(dadPrivProbeJson.proposedEdit).toBeUndefined();
+    expect(dadPrivProbeJson.reply).not.toContain('秘密禮物私帳');
+
+    // 3c) Owner proposes edit -> receives exact Before/After without mutating D1 until PATCH confirm
+    const ownerProposalRes = await req(`/api/trips/${owner.trip.id}/ai/chat`, {
+      method: 'POST',
+      cookie: owner.cookie,
+      body: {
+        messages: [
+          {
+            role: 'user',
+            text: `改帳測試:${JSON.stringify({
+              expenseId: filmExpId,
+              paidByMember: dad.user.displayName,
+              category: '伴手禮',
+              subtotalMinor: 7200,
+              summary: '改由爸爸先付並更新金額',
+            })}`,
+          },
+        ],
+      },
+    });
+    expect(ownerProposalRes.status).toBe(200);
+    const ownerProposalJson = (await ownerProposalRes.json()) as {
+      reply: string;
+      proposedEdit?: {
+        expenseId: string;
+        summary: string;
+        before: { paidBy: string | null; category: string; subtotalMinor: number };
+        after: { paidBy: string | null; category: string; subtotalMinor: number };
+        patchPayload: Record<string, unknown>;
+      };
+    };
+    expect(ownerProposalJson.proposedEdit).toBeDefined();
+    expect(ownerProposalJson.proposedEdit!.before.paidBy).toBe(owner.user.id);
+    expect(ownerProposalJson.proposedEdit!.before.category).toBe('購物藥妝');
+    expect(ownerProposalJson.proposedEdit!.before.subtotalMinor).toBe(6930);
+    expect(ownerProposalJson.proposedEdit!.after.paidBy).toBe(dad.user.id);
+    expect(ownerProposalJson.proposedEdit!.after.category).toBe('伴手禮');
+    expect(ownerProposalJson.proposedEdit!.after.subtotalMinor).toBe(7200);
+
+    // D1 MUST remain untouched prior to explicit user confirmation!
+    const verifyUnchangedRes = await req(
+      `/api/trips/${owner.trip.id}/expenses/${filmExpId}`,
+      { cookie: owner.cookie }
+    );
+    expect(verifyUnchangedRes.status).toBe(200);
+    const verifyUnchangedBody = (await verifyUnchangedRes.json()) as {
+      expense: { paidBy: string | null; category: string; subtotalMinor: number };
+    };
+    expect(verifyUnchangedBody.expense.paidBy).toBe(owner.user.id);
+    expect(verifyUnchangedBody.expense.category).toBe('購物藥妝');
+    expect(verifyUnchangedBody.expense.subtotalMinor).toBe(6930);
+
+    // User clicks Confirm -> PATCH applies patchPayload cleanly
+    const applyPatchRes = await req(
+      `/api/trips/${owner.trip.id}/expenses/${filmExpId}`,
+      {
+        method: 'PATCH',
+        cookie: owner.cookie,
+        body: ownerProposalJson.proposedEdit!.patchPayload,
+      }
+    );
+    expect(applyPatchRes.status).toBe(200);
+    const appliedBody = (await applyPatchRes.json()) as {
+      expense: { paidBy: string | null; category: string; subtotalMinor: number };
+    };
+    expect(appliedBody.expense.paidBy).toBe(dad.user.id);
+    expect(appliedBody.expense.category).toBe('伴手禮');
+    expect(appliedBody.expense.subtotalMinor).toBe(7200);
 
     // [H-02] After 24h rotation, an old in-flight token returns 401 WITHOUT Set-Cookie: Max-Age=0
     advanceMs(25 * 60 * 60 * 1000);

@@ -2726,7 +2726,7 @@ function TripSettingsSpotlightSheet({
                         {(
                           [
                             { id: 'fixed', label: '固定匯率' },
-                            { id: 'live', label: '跟隨即時匯率' },
+                            { id: 'live', label: '即時匯率' },
                           ] as const
                         ).map((opt) => {
                           const active = fxRateMode === opt.id;
@@ -3982,7 +3982,7 @@ export function FamilyTab({
   const aiSettingsSummary = `僅套用於 Gemini 金鑰 · ${
     trip.aiModels && isUnifiedModelConfig(trip.aiModels)
       ? `統一 ${getModelDisplayName(trip.aiModels.chat)}`
-      : '按功能分開'
+      : '分別指定'
   } · 思考 ${
     THINKING_LEVEL_OPTIONS.find(
       (o) => o.id === (trip.aiModels?.thinkingLevel ?? 'off')
@@ -5019,7 +5019,7 @@ export function FamilyTab({
                         className="text-[11px] font-semibold"
                         style={{ color: 'var(--muted)' }}
                       >
-                        {trip.fxRateMode === 'live' ? '跟隨即時匯率' : '固定匯率'}
+                        {trip.fxRateMode === 'live' ? '即時匯率' : '固定匯率'}
                       </span>
                     </div>
                     <p
@@ -5366,7 +5366,7 @@ export function FamilyTab({
             aiPage === 0
               ? '管理 Gemini 全團權限與思考深度'
               : aiPage === 1
-                ? '統一指定或依功能分別選擇 Gemini 模型'
+                ? '統一或分別指定各功能 Gemini 模型'
                 : '檢視本趟累計呼叫次數與 Token 消耗'
           }
           icon={<Sparkles className="h-4 w-4" />}
@@ -5622,7 +5622,7 @@ export function FamilyTab({
                     {(
                       [
                         { id: 'unified', label: '統一指定' },
-                        { id: 'per_feature', label: '按功能分開' },
+                        { id: 'per_feature', label: '分別指定' },
                       ] as const
                     ).map((opt) => {
                       const active = aiAssignMode === opt.id;

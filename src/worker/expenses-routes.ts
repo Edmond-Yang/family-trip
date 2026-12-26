@@ -26,7 +26,7 @@ import {
   encryptNullableField,
 } from './crypto';
 
-interface ExpenseDbRow {
+export interface ExpenseDbRow {
   id: string;
   trip_id: string;
   created_by: string;
@@ -76,7 +76,7 @@ interface ExpenseItemDbRow {
   sort_order: number;
 }
 
-interface SplitConfig {
+export interface SplitConfig {
   participantIds?: string[];
   shares?: Record<string, number>;
   exactForeignAmounts?: Record<string, number>;
@@ -124,7 +124,7 @@ function canonicalizeExpenseItems(items: ExpenseLineItem[]): string {
   );
 }
 
-function hasExpenseChanged(
+export function hasExpenseChanged(
   current: ExpenseDbRow,
   updated: ExpenseDbRow,
   existingSplitConfig: SplitConfig,
@@ -194,7 +194,7 @@ function hasExpenseChanged(
   return false;
 }
 
-function rowToExpenseInput(
+export function rowToExpenseInput(
   row: ExpenseDbRow,
   items: ExpenseLineItem[]
 ): ExpenseInput {
@@ -234,7 +234,7 @@ function rowToExpenseInput(
   };
 }
 
-function serializeExpenseWithBreakdown(
+export function serializeExpenseWithBreakdown(
   row: ExpenseDbRow,
   items: ExpenseLineItem[],
   breakdown: ExpenseBreakdown | null
@@ -420,7 +420,7 @@ async function validateAndNormalizeReceiptR2Keys(params: {
   return { keys: deduped };
 }
 
-async function decryptExpenseRow(
+export async function decryptExpenseRow(
   row: ExpenseDbRow,
   env: Env,
   reqUrl?: string
@@ -456,29 +456,17 @@ async function encryptExpenseFields(
   return { title, merchant, note };
 }
 
-async function loadItemsByExpenseIds(
-  db: D1Database,
+async function decryptExpenseItemsRows(
+  itemRows: ExpenseItemDbRow[],
   tripId: string,
-  expenseIds: string[],
   env: Env,
   reqUrl?: string
 ): Promise<Map<string, ExpenseLineItem[]>> {
   const map = new Map<string, ExpenseLineItem[]>();
-  if (expenseIds.length === 0) return map;
-
-  const placeholders = expenseIds.map(() => '?').join(',');
-  const rows = await db
-    .prepare(
-      `SELECT id, expense_id, label, translated_label, amount_minor, participant_ids_json, sort_order
-       FROM expense_items
-       WHERE expense_id IN (${placeholders})
-       ORDER BY sort_order ASC`
-    )
-    .bind(...expenseIds)
-    .all<ExpenseItemDbRow>();
+  if (itemRows.length === 0) return map;
 
   const decryptedItems = await Promise.all(
-    rows.results.map(async (r) => {
+    itemRows.map(async (r) => {
       const [label, translatedLabel] = await Promise.all([
         decryptField(
           r.label,
@@ -512,6 +500,36 @@ async function loadItemsByExpenseIds(
     map.set(entry.expenseId, list);
   }
   return map;
+}
+
+export async function loadItemsByExpenseIds(
+  db: D1Database,
+  tripId: string,
+  expenseIds: string[],
+  env: Env,
+  reqUrl?: string
+): Promise<Map<string, ExpenseLineItem[]>> {
+  if (expenseIds.length === 0) return new Map();
+
+  // Chunk into batches of <= 80 IDs to stay well below Cloudflare D1's 100-bind-parameter ceiling
+  const CHUNK_SIZE = 80;
+  const batches: ExpenseItemDbRow[][] = [];
+  for (let i = 0; i < expenseIds.length; i += CHUNK_SIZE) {
+    const slice = expenseIds.slice(i, i + CHUNK_SIZE);
+    const placeholders = slice.map(() => '?').join(',');
+    const rows = await db
+      .prepare(
+        `SELECT id, expense_id, label, translated_label, amount_minor, participant_ids_json, sort_order
+         FROM expense_items
+         WHERE expense_id IN (${placeholders})
+         ORDER BY sort_order ASC`
+      )
+      .bind(...slice)
+      .all<ExpenseItemDbRow>();
+    batches.push(rows.results);
+  }
+
+  return decryptExpenseItemsRows(batches.flat(), tripId, env, reqUrl);
 }
 
 async function persistExpenseItems(
@@ -580,7 +598,7 @@ async function persistExpenseItems(
   await db.batch(statements);
 }
 
-function tryComputeBreakdown(input: ExpenseInput): ExpenseBreakdown | null {
+export function tryComputeBreakdown(input: ExpenseInput): ExpenseBreakdown | null {
   if (input.status === 'pending_split') {
     const grossForeignRaw =
       input.subtotalMinor +
@@ -650,32 +668,75 @@ const checkedExtraColDbs = new WeakSet<D1Database>();
 
 async function ensureExpenseExtraColumns(db: D1Database): Promise<void> {
   if (checkedExtraColDbs.has(db)) return;
-  for (const sql of [
-    `ALTER TABLE expenses ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0`,
-    `ALTER TABLE expenses ADD COLUMN tax_refund_base_minor INTEGER NOT NULL DEFAULT 0`,
-    `ALTER TABLE expenses ADD COLUMN included_tax_minor INTEGER NOT NULL DEFAULT 0`,
-    `ALTER TABLE expenses ADD COLUMN spent_timezone TEXT`,
-    `ALTER TABLE expenses ADD COLUMN is_pre_trip INTEGER NOT NULL DEFAULT 0`,
-    `CREATE TABLE IF NOT EXISTS trip_prepayments (
-       id TEXT PRIMARY KEY,
-       trip_id TEXT NOT NULL,
-       from_user_id TEXT NOT NULL,
-       to_user_id TEXT NOT NULL,
-       amount_base_minor INTEGER NOT NULL,
-       note TEXT NOT NULL DEFAULT '',
-       paid_at TEXT NOT NULL,
-       created_by TEXT NOT NULL,
-       created_at TEXT NOT NULL,
-       idempotency_key TEXT
-     )`,
-    `ALTER TABLE trip_prepayments ADD COLUMN idempotency_key TEXT`,
+  const [expColsRes, prepayColsRes] = await Promise.all([
+    db
+      .prepare(`PRAGMA table_info(expenses)`)
+      .all<{ name: string }>()
+      .catch(() => ({ results: [] as Array<{ name: string }> })),
+    db
+      .prepare(`PRAGMA table_info(trip_prepayments)`)
+      .all<{ name: string }>()
+      .catch(() => ({ results: [] as Array<{ name: string }> })),
+  ]);
+  const expCols = new Set((expColsRes.results ?? []).map((c) => c.name));
+  const prepayCols = new Set((prepayColsRes.results ?? []).map((c) => c.name));
+
+  const alters: string[] = [];
+  if (expCols.size > 0) {
+    if (!expCols.has('is_pinned')) {
+      alters.push(
+        `ALTER TABLE expenses ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+    if (!expCols.has('tax_refund_base_minor')) {
+      alters.push(
+        `ALTER TABLE expenses ADD COLUMN tax_refund_base_minor INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+    if (!expCols.has('included_tax_minor')) {
+      alters.push(
+        `ALTER TABLE expenses ADD COLUMN included_tax_minor INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+    if (!expCols.has('spent_timezone')) {
+      alters.push(`ALTER TABLE expenses ADD COLUMN spent_timezone TEXT`);
+    }
+    if (!expCols.has('is_pre_trip')) {
+      alters.push(
+        `ALTER TABLE expenses ADD COLUMN is_pre_trip INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+  }
+  if (prepayCols.size === 0) {
+    alters.push(
+      `CREATE TABLE IF NOT EXISTS trip_prepayments (
+         id TEXT PRIMARY KEY,
+         trip_id TEXT NOT NULL,
+         from_user_id TEXT NOT NULL,
+         to_user_id TEXT NOT NULL,
+         amount_base_minor INTEGER NOT NULL,
+         note TEXT NOT NULL DEFAULT '',
+         paid_at TEXT NOT NULL,
+         created_by TEXT NOT NULL,
+         created_at TEXT NOT NULL,
+         idempotency_key TEXT
+       )`
+    );
+  } else if (!prepayCols.has('idempotency_key')) {
+    alters.push(`ALTER TABLE trip_prepayments ADD COLUMN idempotency_key TEXT`);
+  }
+  alters.push(
+    `CREATE INDEX IF NOT EXISTS idx_trip_prepayments_trip
+       ON trip_prepayments(trip_id, paid_at DESC)`,
     `CREATE UNIQUE INDEX IF NOT EXISTS idx_trip_prepayments_idem
-       ON trip_prepayments(idempotency_key) WHERE idempotency_key IS NOT NULL`,
-  ]) {
+       ON trip_prepayments(idempotency_key) WHERE idempotency_key IS NOT NULL`
+  );
+
+  for (const sql of alters) {
     try {
       await db.prepare(sql).run();
     } catch {
-      // Column or table already exists
+      // Column or index already exists
     }
   }
   checkedExtraColDbs.add(db);
@@ -1573,27 +1634,35 @@ export function registerExpenseAndSettlementRoutes(
       ensureExpenseExtraColumns(c.env.DB),
       ensureSettlementMarkStatusColumn(c.env.DB),
     ]);
-    const rows = await c.env.DB.prepare(
-      `SELECT * FROM expenses
-       WHERE trip_id = ?
-         AND deleted_at IS NULL
-         AND (visibility = 'trip' OR created_by = ?)
-       ORDER BY is_pinned DESC, spent_at DESC, created_at DESC`
-    )
-      .bind(tripId, user.id)
-      .all<ExpenseDbRow>();
+    const [rows, itemRows] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT * FROM expenses
+         WHERE trip_id = ?
+           AND deleted_at IS NULL
+           AND (visibility = 'trip' OR created_by = ?)
+         ORDER BY is_pinned DESC, spent_at DESC, created_at DESC`
+      )
+        .bind(tripId, user.id)
+        .all<ExpenseDbRow>(),
+      c.env.DB.prepare(
+        `SELECT ei.id, ei.expense_id, ei.label, ei.translated_label, ei.amount_minor, ei.participant_ids_json, ei.sort_order
+         FROM expense_items ei
+         JOIN expenses e ON e.id = ei.expense_id
+         WHERE e.trip_id = ?
+           AND e.deleted_at IS NULL
+           AND (e.visibility = 'trip' OR e.created_by = ?)
+         ORDER BY ei.sort_order ASC`
+      )
+        .bind(tripId, user.id)
+        .all<ExpenseItemDbRow>(),
+    ]);
 
-    const decryptedRows = await Promise.all(
-      rows.results.map((r) => decryptExpenseRow(r, c.env, c.req.url))
-    );
-
-    const itemsMap = await loadItemsByExpenseIds(
-      c.env.DB,
-      tripId,
-      decryptedRows.map((r) => r.id),
-      c.env,
-      c.req.url
-    );
+    const [decryptedRows, itemsMap] = await Promise.all([
+      Promise.all(
+        rows.results.map((r) => decryptExpenseRow(r, c.env, c.req.url))
+      ),
+      decryptExpenseItemsRows(itemRows.results, tripId, c.env, c.req.url),
+    ]);
 
     const expenses = decryptedRows.map((row) => {
       const items = itemsMap.get(row.id) ?? [];
@@ -2184,61 +2253,90 @@ export function registerExpenseAndSettlementRoutes(
       ensureExpenseExtraColumns(c.env.DB),
       ensureSettlementMarkStatusColumn(c.env.DB),
     ]);
-    const members = await loadTripMembers(c.env.DB, tripId, true);
-    const activeMembers = await loadTripMembers(c.env.DB, tripId, false);
+    // Execute all 5 D1 reads in 1 parallel round-trip (cuts 6 sequential D1 awaits down to 1!)
+    const [memberRows, expenseRows, rawItems, prepayments, marks] =
+      await Promise.all([
+        c.env.DB.prepare(
+          `SELECT tm.user_id AS id, u.display_name AS displayName, tm.status AS status
+           FROM trip_members tm
+           JOIN users u ON u.id = tm.user_id
+           WHERE tm.trip_id = ? AND tm.status IN ('active', 'revoked')
+           ORDER BY tm.joined_at ASC`
+        )
+          .bind(tripId)
+          .all<{ id: string; displayName: string; status: string }>(),
+        c.env.DB.prepare(
+          `SELECT * FROM expenses
+           WHERE trip_id = ?
+             AND deleted_at IS NULL
+             AND (visibility = 'trip' OR created_by = ?)`
+        )
+          .bind(tripId, user.id)
+          .all<ExpenseDbRow>(),
+        c.env.DB.prepare(
+          `SELECT ei.id, ei.expense_id, ei.amount_minor, ei.participant_ids_json
+           FROM expense_items ei
+           JOIN expenses e ON e.id = ei.expense_id
+           WHERE e.trip_id = ?
+             AND e.deleted_at IS NULL
+             AND e.split_mode = 'itemized'
+             AND (e.visibility = 'trip' OR e.created_by = ?)
+           ORDER BY ei.sort_order ASC`
+        )
+          .bind(tripId, user.id)
+          .all<{
+            id: string;
+            expense_id: string;
+            amount_minor: number;
+            participant_ids_json: string;
+          }>(),
+        loadTripPrepayments(c.env.DB, tripId, c.env, c.req.url),
+        c.env.DB.prepare(
+          `SELECT id, from_user_id, to_user_id, amount_base_minor, status, note, marked_by, marked_at
+           FROM settlement_marks
+           WHERE trip_id = ?
+           ORDER BY marked_at DESC`
+        )
+          .bind(tripId)
+          .all<{
+            id: string;
+            from_user_id: string;
+            to_user_id: string;
+            amount_base_minor: number;
+            status?: string | null;
+            note: string;
+            marked_by: string;
+            marked_at: string;
+          }>(),
+      ]);
+
+    const members: MemberProfile[] = memberRows.results.map((m) => ({
+      id: m.id,
+      displayName: m.displayName,
+    }));
+    const activeMembers: MemberProfile[] = memberRows.results
+      .filter((m) => m.status === 'active')
+      .map((m) => ({ id: m.id, displayName: m.displayName }));
     const validHubIds = new Set(members.map((m) => m.id));
     const resolvedHubUserId = validHubIds.has(hubUserId) ? hubUserId : user.id;
-    const expenseRows = await c.env.DB.prepare(
-      `SELECT * FROM expenses
-       WHERE trip_id = ?
-         AND deleted_at IS NULL
-         AND (visibility = 'trip' OR created_by = ?)`
-    )
-      .bind(tripId, user.id)
-      .all<ExpenseDbRow>();
 
     // Settlement only uses numeric/split fields; skip AES-GCM decryption of text fields.
-    const itemizedExpenseIds = expenseRows.results
-      .filter((r) => r.split_mode === 'itemized')
-      .map((r) => r.id);
     const itemsMap = new Map<string, ExpenseLineItem[]>();
-    if (itemizedExpenseIds.length > 0) {
-      const placeholders = itemizedExpenseIds.map(() => '?').join(',');
-      const rawItems = await c.env.DB.prepare(
-        `SELECT id, expense_id, amount_minor, participant_ids_json
-         FROM expense_items
-         WHERE expense_id IN (${placeholders})
-         ORDER BY sort_order ASC`
-      )
-        .bind(...itemizedExpenseIds)
-        .all<{
-          id: string;
-          expense_id: string;
-          amount_minor: number;
-          participant_ids_json: string;
-        }>();
-      for (const r of rawItems.results) {
-        const list = itemsMap.get(r.expense_id) ?? [];
-        list.push({
-          id: r.id,
-          label: '',
-          translatedLabel: null,
-          amountMinor: r.amount_minor,
-          participantIds: parseJsonSafe<string[]>(r.participant_ids_json, []),
-        });
-        itemsMap.set(r.expense_id, list);
-      }
+    for (const r of rawItems.results) {
+      const list = itemsMap.get(r.expense_id) ?? [];
+      list.push({
+        id: r.id,
+        label: '',
+        translatedLabel: null,
+        amountMinor: r.amount_minor,
+        participantIds: parseJsonSafe<string[]>(r.participant_ids_json, []),
+      });
+      itemsMap.set(r.expense_id, list);
     }
     const inputs = expenseRows.results.map((r) =>
       rowToExpenseInput(r, itemsMap.get(r.id) ?? [])
     );
 
-    const prepayments = await loadTripPrepayments(
-      c.env.DB,
-      tripId,
-      c.env,
-      c.req.url
-    );
     const prepaymentsForCalc: TripPrepayment[] = prepayments.map((p) => ({
       id: p.id,
       fromUserId: p.from_user_id,
@@ -2270,24 +2368,6 @@ export function registerExpenseAndSettlementRoutes(
       hubUserId: resolvedHubUserId,
       prepayments: prepaymentsForCalc,
     });
-
-    const marks = await c.env.DB.prepare(
-      `SELECT id, from_user_id, to_user_id, amount_base_minor, status, note, marked_by, marked_at
-       FROM settlement_marks
-       WHERE trip_id = ?
-       ORDER BY marked_at DESC`
-    )
-      .bind(tripId)
-      .all<{
-        id: string;
-        from_user_id: string;
-        to_user_id: string;
-        amount_base_minor: number;
-        status?: string | null;
-        note: string;
-        marked_by: string;
-        marked_at: string;
-      }>();
 
     const decryptedMarks = await Promise.all(
       marks.results.map(async (m) => ({
